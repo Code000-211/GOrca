@@ -19,11 +19,16 @@ import (
 // Staged-reply and capability constants matching upstream runtime-rpc-staged-reply.ts
 // and protocol-version.ts.
 const (
-	StagedReplyCapability      = "rpc.staged-reply.v1"
-	E2EEV2AES256GCMCapability  = "e2ee.v2.aes-256-gcm.v1"
-	E2EEV2TokenCapsCapability  = "e2ee.v2.token-capabilities.v1"
-	DeviceKeyCapability        = "device-key.v1"
-	RuntimeClientRelayCap      = "runtime.client-relay.v1"
+	StagedReplyCapability              = "rpc.staged-reply.v1"
+	E2EEV2AES256GCMCapability          = "e2ee.v2.aes-256-gcm.v1"
+	E2EEV2TokenCapsCapability          = "e2ee.v2.token-capabilities.v1"
+	DeviceKeyCapability                = "device-key.v1"
+	PairingDeviceKeyCapability         = "pairing.device-key.v1"
+	PairingDeviceKeyEphemeralCap       = "pairing.device-key-ephemeral.v1"
+	PairingDeviceLabelRefreshCap       = "pairing.device-label-refresh.v1"
+	PairingE2EEV2TokenCapsCapability   = "pairing.e2ee-v2-token-capabilities.v1"
+	PairingE2EEV2AES256GCMCapability   = "pairing.e2ee-v2-aes256gcm.v1"
+	RuntimeClientRelayCap              = "runtime.client-relay.v1"
 
 	MethodCallInParts     = "rpc.callInParts"
 	MethodReadStagedReply = "rpc.readStagedReply"
@@ -49,6 +54,11 @@ var DefaultServerCapabilities = []string{
 	E2EEV2AES256GCMCapability,
 	E2EEV2TokenCapsCapability,
 	DeviceKeyCapability,
+	PairingDeviceKeyCapability,
+	PairingDeviceKeyEphemeralCap,
+	PairingDeviceLabelRefreshCap,
+	PairingE2EEV2TokenCapsCapability,
+	PairingE2EEV2AES256GCMCapability,
 	RuntimeClientRelayCap,
 }
 
