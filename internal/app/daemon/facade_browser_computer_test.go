@@ -38,6 +38,7 @@ func newTestBrowserFacadeDaemon(t *testing.T, maxBrowserPages int) (*Daemon, con
 	cfg.DisableWS = true
 	cfg.DisableRelay = true
 	cfg.UseMemoryKeyring = true
+	cfg.DisableLiveBrowser = true
 	cfg.CheckLockOrder = true
 	cfg.MachineID = "test-browser-facade"
 	if maxBrowserPages > 0 {
@@ -987,6 +988,7 @@ func TestFacadeBrowserComputerCleanupOnDaemonStop(t *testing.T) {
 	cfg.DisableWS = true
 	cfg.DisableRelay = true
 	cfg.UseMemoryKeyring = true
+	cfg.DisableLiveBrowser = true
 	cfg.CheckLockOrder = true
 	cfg.MachineID = "test-browser-cleanup"
 

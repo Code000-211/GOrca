@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,6 +44,12 @@ type CDPTransport interface {
 	Close() error
 }
 
+type cdpEventEnvelope struct {
+	method    string
+	params    json.RawMessage
+	sessionID string
+}
+
 // WSCDPTransport is a thread-safe gorilla/websocket CDP JSON-RPC client.
 type WSCDPTransport struct {
 	conn    *websocket.Conn
@@ -55,6 +63,7 @@ type WSCDPTransport struct {
 	closed   bool
 	closeErr error
 	done     chan struct{}
+	events   chan cdpEventEnvelope
 }
 
 type cdpRPCRequest struct {
@@ -95,9 +104,27 @@ func DialWSCDPTransport(ctx context.Context, wsURL string) (*WSCDPTransport, err
 		conn:    conn,
 		pending: make(map[int64]chan cdpRPCResponse),
 		done:    make(chan struct{}),
+		events:  make(chan cdpEventEnvelope, 128),
 	}
+	go t.eventLoop()
 	go t.readLoop()
 	return t, nil
+}
+
+func (t *WSCDPTransport) eventLoop() {
+	for {
+		select {
+		case ev := <-t.events:
+			t.mu.Lock()
+			h := t.onEvent
+			t.mu.Unlock()
+			if h != nil {
+				h(ev.method, ev.params, ev.sessionID)
+			}
+		case <-t.done:
+			return
+		}
+	}
 }
 
 // SetEventHandler registers the callback invoked for CDP events.
@@ -136,6 +163,9 @@ func (t *WSCDPTransport) SendCommand(ctx context.Context, method string, params 
 		return nil, err
 	}
 
+	if os.Getenv("ORCA_DEBUG_CDP") == "1" {
+		slog.Info("cdp_tx", "id", id, "method", method, "sessionId", sessionID, "params", string(payload))
+	}
 	t.writeMu.Lock()
 	err = t.conn.WriteMessage(websocket.TextMessage, payload)
 	t.writeMu.Unlock()
@@ -182,6 +212,13 @@ func (t *WSCDPTransport) readLoop() {
 			readErr = err
 			break
 		}
+		if os.Getenv("ORCA_DEBUG_CDP") == "1" {
+			preview := string(msg)
+			if len(preview) > 200 {
+				preview = preview[:200] + "..."
+			}
+			slog.Info("cdp_rx", "len", len(msg), "preview", preview)
+		}
 		var env cdpRPCResponse
 		if err := json.Unmarshal(msg, &env); err != nil {
 			continue
@@ -199,11 +236,25 @@ func (t *WSCDPTransport) readLoop() {
 			continue
 		}
 		if env.Method != "" {
-			t.mu.Lock()
-			h := t.onEvent
-			t.mu.Unlock()
-			if h != nil {
-				h(env.Method, env.Params, env.SessionID)
+			ev := cdpEventEnvelope{
+				method:    env.Method,
+				params:    env.Params,
+				sessionID: env.SessionID,
+			}
+			// Deliver asynchronously on eventLoop so event handlers that call
+			// SendCommand (e.g. Page.screencastFrameAck) never deadlock readLoop.
+			select {
+			case t.events <- ev:
+			case <-t.done:
+				return
+			default:
+				// Backpressure fallback: run in a goroutine rather than stalling readLoop.
+				t.mu.Lock()
+				h := t.onEvent
+				t.mu.Unlock()
+				if h != nil {
+					go h(ev.method, ev.params, ev.sessionID)
+				}
 			}
 		}
 	}

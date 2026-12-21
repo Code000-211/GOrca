@@ -102,10 +102,10 @@ const (
 	FileMobileExplorerMutationsCapability = "files.mobile-explorer-mutations.v1"
 
 	// Verified browser capabilities matching upstream browser-runtime-capabilities.ts
-	// (only those backed by handlers in internal/app/daemon/facade_browser_computer.go).
-	// Intentionally omitting browser.screencast.v1, browser.headless.v1,
-	// browser.tab-create-known-id.v1, browser.expect-url.v1, and
-	// browser.mouse-click-expect-url.v1 pending full daemon wire compatibility.
+	// backed by handlers in internal/app/daemon/facade_browser_computer.go.
+	BrowserScreencastCapability         = "browser.screencast.v1"
+	BrowserHeadlessCapability           = "browser.headless.v1"
+	BrowserTabCreateKnownIDCapability   = "browser.tab-create-known-id.v1"
 	BrowserTabHistoryStateCapability    = "browser.tab-history-state.v1"
 	BrowserGoogleCookieClearCapability  = "browser.google-cookie-clear.v1"
 	BrowserProfileCookieClearCapability = "browser.profile-cookie-clear.v1"
@@ -220,6 +220,9 @@ var DefaultServerCapabilities = []string{
 	MobileFileWriteCapability,
 	MobileFileContentSearchCapability,
 	FileMobileExplorerMutationsCapability,
+	BrowserScreencastCapability,
+	BrowserHeadlessCapability,
+	BrowserTabCreateKnownIDCapability,
 	BrowserTabHistoryStateCapability,
 	BrowserGoogleCookieClearCapability,
 	BrowserProfileCookieClearCapability,
@@ -257,16 +260,26 @@ func NegotiateCapabilities(server, client []string) []string {
 	return out
 }
 
+// ScreencastChannelBinding binds a streaming browser.screencast RPC to either
+// an explicit 0x6d binary channel or the raw connection's 0x62 screencast lane.
+type ScreencastChannelBinding struct {
+	SendBinary         func(payload []byte) bool
+	RegisterScreencast func(fn func(ScreencastFrame)) (func(), error)
+	Release            func()
+}
+
 // CallContext carries authenticated transport metadata into RPC handlers.
 type CallContext struct {
-	RequestID       string
-	Scope           CallerScope
-	DeviceID        string
-	SocketID        string
-	Capabilities    []string
-	DelegatedMobile bool
-	SendBinary      func(payload []byte) bool
-	Emit            func(result any) bool
+	RequestID             string
+	Scope                 CallerScope
+	DeviceID              string
+	SocketID              string
+	Capabilities          []string
+	DelegatedMobile       bool
+	BinaryChannel         uint32
+	SendBinary            func(payload []byte) bool
+	Emit                  func(result any) bool
+	OpenScreencastChannel func(onClose func()) (ScreencastChannelBinding, error)
 }
 
 // MethodHandler handles one decoded RPC request.

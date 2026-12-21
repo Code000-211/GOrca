@@ -138,11 +138,22 @@ type browserCDPCommandRecord struct {
 	AtMs      int64          `json:"atMs"`
 }
 
+type browserScreencastSub struct {
+	id         string
+	pageID     string
+	sendBinary func([]byte) bool
+	emit       func(any) bool
+	unreg      func()
+	release    func()
+	closed     bool
+}
+
 type browserTabState struct {
 	pageID      string
 	pid         uint64
 	partitionID string
 	profileID   string
+	worktreeID  string
 	url         string
 	title       string
 	history     []string
@@ -195,9 +206,12 @@ type browserTabState struct {
 	cdpTransport     screencast.CDPTransport
 	cdpSessionID     string
 	cdpWSURL         string
+	cdpTargetID      string
+	subs             map[string]*browserScreencastSub
 
-	cmdMu   sync.Mutex
-	cmdLog  []browserCDPCommandRecord
+	cmdMu       sync.Mutex
+	ephemeralMu sync.Mutex
+	cmdLog      []browserCDPCommandRecord
 	clipBuf string
 }
 
@@ -281,6 +295,7 @@ type browserFacadeState struct {
 	pidToPageID    map[uint64]string
 	tabOrder       []string
 	currentPageID  string
+	screencastSubs map[string]*browserScreencastSub
 	defaultProfile string
 	profiles       map[string]*browserProfile
 	dialogs        []browserDialogEntry
@@ -368,6 +383,7 @@ func (d *Daemon) browserFacade() *browserFacadeState {
 		agentIDs:       make(map[string]uint64),
 		tabs:           make(map[string]*browserTabState),
 		pidToPageID:    make(map[uint64]string),
+		screencastSubs: make(map[string]*browserScreencastSub),
 		defaultProfile: "default",
 		profiles: map[string]*browserProfile{
 			"default": {
@@ -618,25 +634,25 @@ func (s *browserFacadeState) resolveCDPWSURL(ctx context.Context, rawURL string)
 // lazily launching the Chrome/Chromium companion window when a binary is installed.
 // When cdpURL is empty and no Chrome binary is present, returns (nil, "", false, nil)
 // so headless test environments fall back cleanly to localCDPTransport.
-func (s *browserFacadeState) connectLiveCDP(ctx context.Context, targetURL, cdpURL string) (screencast.CDPTransport, string, bool, error) {
+func (s *browserFacadeState) connectLiveCDP(ctx context.Context, targetURL, cdpURL string) (screencast.CDPTransport, string, string, bool, error) {
 	if strings.TrimSpace(cdpURL) != "" {
 		wsURL, err := s.resolveCDPWSURL(ctx, cdpURL)
 		if err != nil {
-			return nil, "", false, err
+			return nil, "", "", false, err
 		}
 		tr, err := screencast.DialWSCDPTransport(ctx, wsURL)
 		if err != nil {
-			return nil, "", false, err
+			return nil, "", "", false, err
 		}
-		return tr, wsURL, true, nil
+		return tr, wsURL, "", true, nil
 	}
 
 	bin, err := screencast.DiscoverChromeBinary("", nil, nil)
 	if err != nil {
 		if errors.Is(err, screencast.ErrChromeNotFound) {
-			return nil, "", false, nil
+			return nil, "", "", false, nil
 		}
-		return nil, "", false, err
+		return nil, "", "", false, err
 	}
 
 	s.companionMu.Lock()
@@ -646,16 +662,30 @@ func (s *browserFacadeState) connectLiveCDP(ctx context.Context, targetURL, cdpU
 	cw := s.companion
 	s.mu.Unlock()
 
+	justStarted := false
 	if cw == nil || cw.PID() == 0 {
+		justStarted = true
 		port, err := pickFreeLoopbackPort()
 		if err != nil {
-			return nil, "", false, err
+			return nil, "", "", false, err
 		}
 		profileDir := filepath.Join(s.d.cfg.DataRoot, "browser", "companion-profile")
 		_ = os.MkdirAll(profileDir, 0o700)
-		var extraArgs []string
+		extraArgs := []string{
+			"--password-store=basic",
+			"--use-mock-keychain",
+			"--disable-background-networking",
+			"--disable-component-update",
+			"--disable-default-apps",
+			"--disable-sync",
+			"--disable-crash-reporter",
+			"--disable-dev-shm-usage",
+			"--metrics-recording-only",
+			"--no-service-autorun",
+			"--disable-features=Translate,MediaRouter,OptimizationHints,DialMediaRouteProvider",
+		}
 		if strings.TrimSpace(os.Getenv("DISPLAY")) == "" && strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == "" {
-			extraArgs = append(extraArgs, "--headless=new", "--disable-gpu")
+			extraArgs = append(extraArgs, "--headless=new")
 		}
 		if os.Geteuid() == 0 {
 			extraArgs = append(extraArgs, "--no-sandbox")
@@ -672,44 +702,53 @@ func (s *browserFacadeState) connectLiveCDP(ctx context.Context, targetURL, cdpU
 			ExtraArgs:   extraArgs,
 		})
 		if err := cw.Start(s.d.LiveContext()); err != nil {
-			return nil, "", false, err
+			return nil, "", "", false, err
 		}
 		s.mu.Lock()
 		s.companion = cw
 		s.mu.Unlock()
 	}
 
+	launchURL := targetURL
+	if launchURL == "" {
+		launchURL = "about:blank"
+	}
+
 	var target screencast.CDPTarget
 	deadline := time.Now().Add(companionBootTimeout)
 	for {
-		t, terr := cw.AttachTarget(ctx, "", "")
-		if terr == nil && t.WebSocketDebuggerURL != "" {
-			target = t
+		var terr error
+		if !justStarted {
+			target, terr = cw.CreateTarget(ctx, launchURL)
+		} else {
+			target, terr = cw.AttachTarget(ctx, "", "")
+		}
+		if terr == nil && target.WebSocketDebuggerURL != "" {
 			break
 		}
 		if time.Now().After(deadline) {
 			if terr == nil {
 				terr = errors.New("screencast: companion CDP target unavailable")
 			}
-			return nil, "", false, terr
+			return nil, "", "", false, terr
 		}
 		select {
 		case <-ctx.Done():
-			return nil, "", false, ctx.Err()
+			return nil, "", "", false, ctx.Err()
 		case <-s.d.LiveContext().Done():
-			return nil, "", false, s.d.LiveContext().Err()
+			return nil, "", "", false, s.d.LiveContext().Err()
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
 
 	tr, err := screencast.DialWSCDPTransport(ctx, target.WebSocketDebuggerURL)
 	if err != nil {
-		return nil, "", false, err
+		return nil, "", "", false, err
 	}
 	if targetURL != "" && targetURL != "about:blank" && target.URL != targetURL {
 		_, _ = tr.SendCommand(ctx, "Page.navigate", map[string]any{"url": targetURL}, "")
 	}
-	return tr, target.WebSocketDebuggerURL, true, nil
+	return tr, target.WebSocketDebuggerURL, target.ID, true, nil
 }
 
 func (t *browserTabState) recordCMD(method string, params map[string]any, sessionID string) {
@@ -818,11 +857,29 @@ func (s *browserFacadeState) pageInfoLocked(tab *browserTabState, snap browserpo
 			break
 		}
 	}
+	idx := 0
+	for i, id := range s.tabOrder {
+		if id == tab.pageID {
+			idx = i
+			break
+		}
+	}
+	profileLabel := "Default"
+	if prof := s.profiles[tab.profileID]; prof != nil && prof.Name != "" {
+		profileLabel = prof.Name
+	}
 	return map[string]any{
 		"pageId":          tab.pageID,
+		"browserPageId":   tab.pageID,
+		"index":           idx,
+		"active":          tab.pageID == s.currentPageID,
+		"loaded":          true,
+		"isLoading":       tab.loading,
 		"pid":             tab.pid,
 		"partitionId":     tab.partitionID,
+		"worktreeId":      tab.worktreeID,
 		"profileId":       tab.profileID,
+		"profileLabel":    profileLabel,
 		"url":             tab.url,
 		"title":           tab.title,
 		"status":          status,
@@ -876,6 +933,7 @@ func (s *browserFacadeState) newTabLocked(pageID, partitionID, profileID, rawURL
 		certProceedHosts: make(map[string]bool),
 		metadata:         make(map[string]any),
 		grabMode:         "off",
+		subs:             make(map[string]*browserScreencastSub),
 	}
 	s.tabs[pageID] = tab
 	s.pidToPageID[pid] = pageID
@@ -919,9 +977,21 @@ func (s *browserFacadeState) ensureStreamCtrlLocked(tab *browserTabState, p *bro
 			if uint64(seq) > tab.screencastSeq {
 				tab.screencastSeq = uint64(seq)
 			}
+			senders := make([]func([]byte) bool, 0, len(tab.subs))
+			for _, sub := range tab.subs {
+				if sub != nil && !sub.closed && sub.sendBinary != nil {
+					senders = append(senders, sub.sendBinary)
+				}
+			}
 			ev := s.events
 			s.mu.Unlock()
-			s.d.BroadcastScreencastFrame(frameCopy)
+			if len(senders) > 0 {
+				for _, send := range senders {
+					send(frameCopy)
+				}
+			} else {
+				s.d.BroadcastScreencastFrame(frameCopy)
+			}
 			if ev != nil {
 				ev.Publish("browser.screencast.frame", map[string]any{
 					"pageId": pageID,
@@ -940,6 +1010,320 @@ func (s *browserFacadeState) ensureStreamCtrlLocked(tab *browserTabState, p *bro
 	})
 	tab.streamCtrl = ctrl
 	return ctrl
+}
+
+// syncTabMetaFromCDP reads live location.href and document.title from the attached CDP target.
+func (s *browserFacadeState) syncTabMetaFromCDP(ctx context.Context, pageID string, cdpTr screencast.CDPTransport, cdpSID string) {
+	if cdpTr == nil {
+		return
+	}
+	tctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	raw, err := cdpTr.SendCommand(tctx, "Runtime.evaluate", map[string]any{
+		"expression":    `JSON.stringify({url: String(location.href || ""), title: String(document.title || "")})`,
+		"returnByValue": true,
+	}, cdpSID)
+	if err != nil {
+		return
+	}
+	var evalResp struct {
+		Result struct {
+			Value string `json:"value"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(raw, &evalResp); err != nil || evalResp.Result.Value == "" {
+		return
+	}
+	var meta struct {
+		URL   string `json:"url"`
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal([]byte(evalResp.Result.Value), &meta); err != nil {
+		return
+	}
+	s.mu.Lock()
+	if cur, ok := s.tabs[pageID]; ok {
+		if meta.URL != "" && (meta.URL != "about:blank" || cur.url == "" || cur.url == "about:blank") {
+			cur.url = meta.URL
+		}
+		if meta.Title != "" && (meta.URL != "about:blank" || cur.url == "about:blank") {
+			cur.title = meta.Title
+		}
+	}
+	s.mu.Unlock()
+}
+
+// waitForNavigationSettle polls briefly after Page.navigate so location.href and
+// document.title reflect the newly committed document instead of the prior about:blank.
+func (s *browserFacadeState) waitForNavigationSettle(ctx context.Context, pageID string, targetURL string, cdpTr screencast.CDPTransport, cdpSID string) {
+	if cdpTr == nil || targetURL == "" || targetURL == "about:blank" {
+		return
+	}
+	deadline := time.Now().Add(1200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		tctx, cancel := context.WithTimeout(ctx, 400*time.Millisecond)
+		raw, err := cdpTr.SendCommand(tctx, "Runtime.evaluate", map[string]any{
+			"expression":    `JSON.stringify({url: String(location.href || ""), title: String(document.title || ""), ready: String(document.readyState || "")})`,
+			"returnByValue": true,
+		}, cdpSID)
+		cancel()
+		if err == nil {
+			var evalResp struct {
+				Result struct {
+					Value string `json:"value"`
+				} `json:"result"`
+			}
+			var meta struct {
+				URL   string `json:"url"`
+				Title string `json:"title"`
+				Ready string `json:"ready"`
+			}
+			if json.Unmarshal(raw, &evalResp) == nil && json.Unmarshal([]byte(evalResp.Result.Value), &meta) == nil {
+				if meta.URL != "" && meta.URL != "about:blank" {
+					s.mu.Lock()
+					if cur, ok := s.tabs[pageID]; ok {
+						cur.url = meta.URL
+						if meta.Title != "" {
+							cur.title = meta.Title
+						}
+					}
+					s.mu.Unlock()
+					if meta.Ready == "interactive" || meta.Ready == "complete" {
+						return
+					}
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(60 * time.Millisecond):
+		}
+	}
+}
+
+// handleScreencastSubControl processes client-to-host 0x62 Ack and UpdateViewport frames
+// for a bound browser.screencast streaming subscription.
+func (s *browserFacadeState) handleScreencastSubControl(pageID string, sub *browserScreencastSub, frame rpc.ScreencastFrame) {
+	s.mu.Lock()
+	tab, ok := s.tabs[pageID]
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	ctrl := tab.streamCtrl
+	s.mu.Unlock()
+	if ctrl == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.d.LiveContext(), 5*time.Second)
+	defer cancel()
+
+	switch frame.Opcode {
+	case rpc.ScreencastOpcodeAck:
+		s.mu.Lock()
+		if cur, ok := s.tabs[pageID]; ok && uint64(frame.Seq) > cur.screencastSeq {
+			cur.screencastSeq = uint64(frame.Seq)
+		}
+		s.mu.Unlock()
+		_ = ctrl.HandleControlMessage(ctx, screencast.ControlMessage{
+			Opcode: screencast.OpcodeAck,
+			Seq:    frame.Seq,
+		})
+	case rpc.ScreencastOpcodeUpdateViewport:
+		numInt := func(key string) int {
+			if frame.Metadata == nil {
+				return 0
+			}
+			if v, ok := frame.Metadata[key].(float64); ok {
+				return int(v)
+			}
+			return 0
+		}
+		numFloat := func(key string) float64 {
+			if frame.Metadata == nil {
+				return 0
+			}
+			if v, ok := frame.Metadata[key].(float64); ok {
+				return v
+			}
+			return 0
+		}
+		vw := numInt("viewportWidth")
+		vh := numInt("viewportHeight")
+		dsf := numFloat("deviceScaleFactor")
+		if dsf <= 0 {
+			dsf = 1.0
+		}
+		mobile, _ := frame.Metadata["mobile"].(bool)
+		maxW := numInt("maxWidth")
+		maxH := numInt("maxHeight")
+		reqID := numInt("requestId")
+
+		s.mu.Lock()
+		if cur, ok := s.tabs[pageID]; ok {
+			if vw > 0 {
+				cur.viewport.Width = vw
+			}
+			if vh > 0 {
+				cur.viewport.Height = vh
+			}
+			cur.viewport.DeviceScaleFactor = dsf
+			cur.viewport.Mobile = mobile
+		}
+		s.mu.Unlock()
+
+		vp := screencast.ViewportUpdate{
+			DeviceScaleFactor: &dsf,
+			Mobile:            &mobile,
+		}
+		if vw > 0 {
+			fvw := float64(vw)
+			vp.ViewportWidth = &fvw
+		}
+		if vh > 0 {
+			fvh := float64(vh)
+			vp.ViewportHeight = &fvh
+		}
+		if maxW > 0 {
+			fmw := float64(maxW)
+			vp.MaxWidth = &fmw
+		}
+		if maxH > 0 {
+			fmh := float64(maxH)
+			vp.MaxHeight = &fmh
+		}
+		if reqID > 0 {
+			rid := int64(reqID)
+			vp.RequestID = &rid
+		}
+
+		err := ctrl.HandleControlMessage(ctx, screencast.ControlMessage{
+			Opcode:   screencast.OpcodeUpdateViewport,
+			Viewport: vp,
+		})
+		if sub != nil && sub.emit != nil {
+			if err != nil {
+				ev := map[string]any{
+					"type":    "viewportUpdateFailed",
+					"message": err.Error(),
+				}
+				if reqID > 0 {
+					ev["requestId"] = reqID
+				}
+				sub.emit(ev)
+			} else {
+				ev := map[string]any{
+					"type":           "viewportUpdated",
+					"viewportWidth":  vw,
+					"viewportHeight": vh,
+				}
+				if reqID > 0 {
+					ev["requestId"] = reqID
+				}
+				sub.emit(ev)
+			}
+		}
+	}
+}
+
+// ensureInitialScreencastFrame sends an immediate cached frame or triggers a
+// Page.captureScreenshot fallback if Chromium hasn't painted a screencast frame yet
+// (common on static pages like about:blank).
+func (s *browserFacadeState) ensureInitialScreencastFrame(pageID string, sub *browserScreencastSub) {
+	if sub == nil || sub.sendBinary == nil {
+		return
+	}
+	s.mu.Lock()
+	if cur, ok := s.tabs[pageID]; ok && len(cur.latestFrame) > 0 && !sub.closed {
+		cached := append([]byte(nil), cur.latestFrame...)
+		s.mu.Unlock()
+		sub.sendBinary(cached)
+		return
+	}
+	s.mu.Unlock()
+
+	select {
+	case <-time.After(180 * time.Millisecond):
+	case <-s.d.LiveContext().Done():
+		return
+	}
+
+	s.mu.Lock()
+	cur, ok := s.tabs[pageID]
+	if !ok || sub.closed || len(cur.latestFrame) > 0 || cur.cdpTransport == nil {
+		s.mu.Unlock()
+		return
+	}
+	cdpTr := cur.cdpTransport
+	cdpSID := cur.cdpSessionID
+	vw := cur.viewport.Width
+	vh := cur.viewport.Height
+	zoom := cur.zoom
+	cur.screencastSeq++
+	seq := uint32(cur.screencastSeq)
+	s.mu.Unlock()
+
+	if vw <= 0 {
+		vw = 1280
+	}
+	if vh <= 0 {
+		vh = 720
+	}
+	if zoom <= 0 {
+		zoom = 1.0
+	}
+	ctx, cancel := context.WithTimeout(s.d.LiveContext(), 4*time.Second)
+	defer cancel()
+	raw, err := cdpTr.SendCommand(ctx, "Page.captureScreenshot", map[string]any{
+		"format":  "jpeg",
+		"quality": 70,
+	}, cdpSID)
+	if err != nil {
+		return
+	}
+	var shot struct {
+		Data string `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &shot); err != nil || shot.Data == "" {
+		return
+	}
+	imgBytes, err := base64.StdEncoding.DecodeString(shot.Data)
+	if err != nil || len(imgBytes) == 0 {
+		return
+	}
+	encoded, err := rpc.EncodeScreencastFrame(rpc.ScreencastFrame{
+		Opcode: rpc.ScreencastOpcodeFrame,
+		Format: rpc.ScreencastFormatJPEG,
+		Seq:    seq,
+		Metadata: map[string]any{
+			"deviceWidth":     float64(vw),
+			"deviceHeight":    float64(vh),
+			"imageWidth":      float64(vw),
+			"imageHeight":     float64(vh),
+			"pageScaleFactor": 1.0,
+			"offsetTop":       0.0,
+			"scrollOffsetX":   0.0,
+			"scrollOffsetY":   0.0,
+			"zoomFactor":      zoom,
+			"timestamp":       float64(time.Now().UnixMilli()) / 1000.0,
+		},
+		Image: imgBytes,
+	})
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	if cur, ok := s.tabs[pageID]; ok && !sub.closed {
+		if len(cur.latestFrame) == 0 {
+			cur.latestFrame = encoded
+		}
+		send := sub.sendBinary
+		s.mu.Unlock()
+		send(encoded)
+		return
+	}
+	s.mu.Unlock()
 }
 
 // resolveTabLocked returns the requested tab (falling back to currentPageID if omitted).
@@ -991,11 +1375,19 @@ func (s *browserFacadeState) ensureTabForActionLocked(ctx context.Context, p *br
 
 type fenceParams struct {
 	PageID         string  `json:"pageId"`
+	Page           string  `json:"page"`
 	Token          *uint64 `json:"token"`
 	AuthorityEpoch *uint64 `json:"authorityEpoch"`
 	HostGeneration *uint64 `json:"hostGeneration"`
 	AgentID        string  `json:"agentId"`
 	Owner          string  `json:"owner"`
+}
+
+func (fp fenceParams) resolvedPageID() string {
+	if strings.TrimSpace(fp.PageID) != "" {
+		return strings.TrimSpace(fp.PageID)
+	}
+	return strings.TrimSpace(fp.Page)
 }
 
 func findPoolPage(snap browserpool.State, pid uint64) (browserpool.Page, bool) {
@@ -1025,10 +1417,10 @@ func (s *browserFacadeState) withFencedAction(
 	var tab *browserTabState
 	var snap browserpool.State
 	if allowImplicitTab {
-		tab, snap, err = s.ensureTabForActionLocked(ctx, p, fp.PageID)
+		tab, snap, err = s.ensureTabForActionLocked(ctx, p, fp.resolvedPageID())
 	} else {
 		snap = p.Snapshot()
-		tab, err = s.resolveTabLocked(fp.PageID, snap)
+		tab, err = s.resolveTabLocked(fp.resolvedPageID(), snap)
 	}
 	if err != nil {
 		s.mu.Unlock()
@@ -1039,6 +1431,13 @@ func (s *browserFacadeState) withFencedAction(
 	s.mu.Unlock()
 
 	hasExplicitFence := fp.Token != nil || fp.AuthorityEpoch != nil || fp.HostGeneration != nil
+	if !hasExplicitFence {
+		// Serialize concurrent unfenced UI actions (e.g. mouseMove + mouseDown + eval)
+		// per tab so two human actions never collide on each other's ephemeral lease.
+		tab.ephemeralMu.Lock()
+		defer tab.ephemeralMu.Unlock()
+		snap = p.Snapshot()
+	}
 	pg, ok := findPoolPage(snap, pid)
 	if !ok {
 		return nil, browserpool.ErrPageNotFound
@@ -1307,14 +1706,19 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 
 	r.Register("browser.tabCreate", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
-			PartitionID string `json:"partitionId"`
-			PageID      string `json:"pageId"`
-			ProfileID   string `json:"profileId"`
-			URL         string `json:"url"`
-			Title       string `json:"title"`
-			SwitchTo    *bool  `json:"switchTo"`
-			CDPURL      string `json:"cdpUrl"`
-			Live        *bool  `json:"live"`
+			PartitionID   string `json:"partitionId"`
+			Worktree      string `json:"worktree"`
+			WorktreeID    string `json:"worktreeId"`
+			PageID        string `json:"pageId"`
+			Page          string `json:"page"`
+			ProfileID     string `json:"profileId"`
+			URL           string `json:"url"`
+			Title         string `json:"title"`
+			SwitchTo      *bool  `json:"switchTo"`
+			Activate      *bool  `json:"activate"`
+			TargetGroupID string `json:"targetGroupId"`
+			CDPURL        string `json:"cdpUrl"`
+			Live          *bool  `json:"live"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
@@ -1329,6 +1733,9 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		evicted := s.syncTabsWithPoolLocked(snap)
 		pageID := strings.TrimSpace(req.PageID)
 		if pageID == "" {
+			pageID = strings.TrimSpace(req.Page)
+		}
+		if pageID == "" {
 			pageID = s.nextIDLocked("page")
 		}
 		if _, exists := s.tabs[pageID]; exists {
@@ -1338,7 +1745,15 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		}
 		pid := s.nextPageID
 		s.nextPageID++
-		wtID := s.partitionNumLocked(req.PartitionID)
+		worktreeID := strings.TrimSpace(req.Worktree)
+		if worktreeID == "" {
+			worktreeID = strings.TrimSpace(req.WorktreeID)
+		}
+		partID := strings.TrimSpace(req.PartitionID)
+		if partID == "" && worktreeID != "" {
+			partID = worktreeID
+		}
+		wtID := s.partitionNumLocked(partID)
 		if err := p.OpenPageContext(ctx, pid, wtID); err != nil {
 			s.mu.Unlock()
 			stopTabTeardowns(ctx, evicted)
@@ -1347,20 +1762,32 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		snap = p.Snapshot()
 		evicted = append(evicted, s.syncTabsWithPoolLocked(snap)...)
 		prevCurrent := s.currentPageID
-		tab := s.newTabLocked(pageID, req.PartitionID, req.ProfileID, req.URL, req.Title, pid)
-		if req.SwitchTo != nil && !*req.SwitchTo && prevCurrent != "" {
+		tab := s.newTabLocked(pageID, partID, req.ProfileID, req.URL, req.Title, pid)
+		tab.worktreeID = wsStripIDPrefix(worktreeID)
+		shouldActivate := true
+		if req.SwitchTo != nil && !*req.SwitchTo {
+			shouldActivate = false
+		}
+		if req.Activate != nil && !*req.Activate {
+			shouldActivate = false
+		}
+		if !shouldActivate && prevCurrent != "" {
 			if _, ok := s.tabs[prevCurrent]; ok {
 				s.currentPageID = prevCurrent
 			}
 		}
-		wantLive := strings.TrimSpace(req.CDPURL) != "" || (req.Live != nil && *req.Live)
+		wantLive := strings.TrimSpace(req.CDPURL) != "" || (req.Live != nil && *req.Live) || (req.Live == nil && !s.d.cfg.DisableLiveBrowser)
+		explicitLive := strings.TrimSpace(req.CDPURL) != "" || (req.Live != nil && *req.Live)
 		info := s.pageInfoLocked(tab, snap)
+		profileID := tab.profileID
+		tabURL := tab.url
+		tabTitle := tab.title
 		s.mu.Unlock()
 		stopTabTeardowns(ctx, evicted)
 
 		if wantLive {
-			tr, wsURL, live, cerr := s.connectLiveCDP(ctx, req.URL, req.CDPURL)
-			if cerr != nil {
+			tr, wsURL, targetID, live, cerr := s.connectLiveCDP(ctx, req.URL, req.CDPURL)
+			if cerr != nil && explicitLive {
 				_ = p.ClosePageContext(ctx, pid)
 				s.mu.Lock()
 				td := s.syncTabsWithPoolLocked(p.Snapshot())
@@ -1374,6 +1801,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 				if cur, ok := s.tabs[pageID]; ok {
 					cur.cdpTransport = tr
 					cur.cdpWSURL = wsURL
+					cur.cdpTargetID = targetID
 					cur.cdpSessionID = ""
 					stillPresent = true
 					info = s.pageInfoLocked(cur, p.Snapshot())
@@ -1386,16 +1814,29 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			info["live"] = live
 			info["cdpConnected"] = tr != nil
 		}
-		info["ok"] = true
-		return info, nil
+		if worktreeID != "" {
+			s.d.registerBrowserSessionTab(ctx, worktreeID, pageID, profileID, tabURL, tabTitle, req.TargetGroupID, shouldActivate)
+		}
+		res := make(map[string]any, len(info)+2)
+		for k, v := range info {
+			res[k] = v
+		}
+		res["ok"] = true
+		res["tab"] = info
+		return res, nil
 	})
 
 	r.Register("browser.tabClose", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			PageID string `json:"pageId"`
+			Page   string `json:"page"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
+		}
+		reqPage := strings.TrimSpace(req.PageID)
+		if reqPage == "" {
+			reqPage = strings.TrimSpace(req.Page)
 		}
 		s.mu.Lock()
 		p, _, err := s.ensurePoolLocked()
@@ -1404,13 +1845,15 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		snap := p.Snapshot()
-		tab, err := s.resolveTabLocked(req.PageID, snap)
+		tab, err := s.resolveTabLocked(reqPage, snap)
 		if err != nil {
 			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
 		pid := tab.pid
 		pageID := tab.pageID
+		targetID := tab.cdpTargetID
+		cw := s.companion
 		s.mu.Unlock()
 
 		if err := p.ClosePageContext(ctx, pid); err != nil {
@@ -1419,12 +1862,19 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 
 		s.mu.Lock()
 		var td tabTeardown
+		var subsToClose []*browserScreencastSub
 		if cur, ok := s.tabs[pageID]; ok {
 			td = tabTeardown{
 				ctrl:    cur.streamCtrl,
 				localTr: cur.localTransport,
 				cdpTr:   cur.cdpTransport,
 			}
+			for subID, sub := range cur.subs {
+				sub.closed = true
+				subsToClose = append(subsToClose, sub)
+				delete(s.screencastSubs, subID)
+			}
+			clear(cur.subs)
 			cur.streamCtrl = nil
 			cur.localTransport = nil
 			cur.cdpTransport = nil
@@ -1432,8 +1882,20 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		more := s.syncTabsWithPoolLocked(p.Snapshot())
 		s.mu.Unlock()
 
+		for _, sub := range subsToClose {
+			if sub.unreg != nil {
+				sub.unreg()
+			}
+			if sub.release != nil {
+				sub.release()
+			}
+		}
 		stopTabTeardowns(ctx, append([]tabTeardown{td}, more...))
-		return map[string]any{"ok": true, "pageId": pageID}, nil
+		if cw != nil && targetID != "" {
+			_ = cw.CloseTarget(ctx, targetID)
+		}
+		s.d.removeBrowserSessionTab(ctx, pageID)
+		return map[string]any{"ok": true, "closed": true, "pageId": pageID, "browserPageId": pageID}, nil
 	})
 
 	r.Register("browser.tabCurrent", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -1452,33 +1914,66 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		return map[string]any{"currentPageId": s.currentPageID, "tab": s.pageInfoLocked(tab, snap)}, nil
 	})
 
-	r.Register("browser.tabShow", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("browser.tabShow", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			PageID string `json:"pageId"`
+			Page   string `json:"page"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
 		}
+		reqPage := strings.TrimSpace(req.PageID)
+		if reqPage == "" {
+			reqPage = strings.TrimSpace(req.Page)
+		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		snap := p.Snapshot()
-		tab, err := s.resolveTabLocked(req.PageID, snap)
+		tab, err := s.resolveTabLocked(reqPage, snap)
+		if err != nil {
+			s.mu.Unlock()
+			return nil, mapBrowserError(err)
+		}
+		pageID := tab.pageID
+		cdpTr := tab.cdpTransport
+		cdpSID := tab.cdpSessionID
+		s.mu.Unlock()
+
+		if cdpTr != nil {
+			s.syncTabMetaFromCDP(ctx, pageID, cdpTr, cdpSID)
+		}
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		snap = p.Snapshot()
+		tab, err = s.resolveTabLocked(pageID, snap)
 		if err != nil {
 			return nil, mapBrowserError(err)
 		}
-		return s.pageInfoLocked(tab, snap), nil
+		info := s.pageInfoLocked(tab, snap)
+		res := make(map[string]any, len(info)+1)
+		for k, v := range info {
+			res[k] = v
+		}
+		res["tab"] = info
+		return res, nil
 	})
 
 	r.Register("browser.tabSwitch", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			PageID string `json:"pageId"`
+			Page   string `json:"page"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
+		}
+		reqPage := strings.TrimSpace(req.PageID)
+		if reqPage == "" {
+			reqPage = strings.TrimSpace(req.Page)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1487,7 +1982,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		snap := p.Snapshot()
-		tab, err := s.resolveTabLocked(req.PageID, snap)
+		tab, err := s.resolveTabLocked(reqPage, snap)
 		if err != nil {
 			return nil, mapBrowserError(err)
 		}
@@ -1669,9 +2164,17 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if err != nil {
 			return nil, mapBrowserError(err)
 		}
+		if cdpTr, sid := s.tabCDPTransport(tab.pageID); cdpTr != nil {
+			s.waitForNavigationSettle(ctx, tab.pageID, req.URL, cdpTr, sid)
+		}
 		s.mu.Lock()
 		info := s.pageInfoLocked(tab, s.d.browserPool.Snapshot())
+		curURL := tab.url
+		curTitle := tab.title
+		canBack := tab.historyIdx > 0
+		canFwd := tab.historyIdx >= 0 && tab.historyIdx < len(tab.history)-1
 		s.mu.Unlock()
+		s.d.updateBrowserSessionTab(ctx, tab.pageID, curURL, curTitle, false, canBack, canFwd)
 		info["ok"] = true
 		return info, nil
 	})
@@ -1734,8 +2237,12 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		}
 		s.mu.Lock()
 		urlVal := tab.url
+		titleVal := tab.title
+		canBack := tab.historyIdx > 0
+		canFwd := tab.historyIdx >= 0 && tab.historyIdx < len(tab.history)-1
 		s.mu.Unlock()
-		return map[string]any{"ok": true, "pageId": tab.pageID, "url": urlVal}, nil
+		s.d.updateBrowserSessionTab(ctx, tab.pageID, urlVal, titleVal, false, canBack, canFwd)
+		return map[string]any{"ok": true, "pageId": tab.pageID, "url": urlVal, "title": titleVal}, nil
 	})
 
 	r.Register("browser.forward", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1765,8 +2272,12 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		}
 		s.mu.Lock()
 		urlVal := tab.url
+		titleVal := tab.title
+		canBack := tab.historyIdx > 0
+		canFwd := tab.historyIdx >= 0 && tab.historyIdx < len(tab.history)-1
 		s.mu.Unlock()
-		return map[string]any{"ok": true, "pageId": tab.pageID, "url": urlVal}, nil
+		s.d.updateBrowserSessionTab(ctx, tab.pageID, urlVal, titleVal, false, canBack, canFwd)
+		return map[string]any{"ok": true, "pageId": tab.pageID, "url": urlVal, "title": titleVal}, nil
 	})
 
 	r.Register("browser.reload", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1793,8 +2304,9 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		}
 		s.mu.Lock()
 		urlVal := tab.url
+		titleVal := tab.title
 		s.mu.Unlock()
-		return map[string]any{"ok": true, "pageId": tab.pageID, "url": urlVal}, nil
+		return map[string]any{"ok": true, "pageId": tab.pageID, "url": urlVal, "title": titleVal}, nil
 	})
 
 	r.Register("browser.stop", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1808,13 +2320,15 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			s.mu.Unlock()
 			return nil, err
 		}
-		tab, err := s.resolveTabLocked(fp.PageID, p.Snapshot())
+		tab, err := s.resolveTabLocked(fp.resolvedPageID(), p.Snapshot())
 		if err != nil {
 			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
 		tab.loading = false
 		pageID := tab.pageID
+		urlVal := tab.url
+		titleVal := tab.title
 		cdpTr := tab.cdpTransport
 		cdpSID := tab.cdpSessionID
 		s.mu.Unlock()
@@ -1822,7 +2336,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			_, _ = cdpTr.SendCommand(ctx, "Page.stopLoading", nil, cdpSID)
 		}
 		tab.recordCMD("Page.stopLoading", nil, "page:"+pageID)
-		return map[string]any{"ok": true, "pageId": pageID}, nil
+		return map[string]any{"ok": true, "pageId": pageID, "url": urlVal, "title": titleVal}, nil
 	})
 
 	// --- Dialogs & Certificate & FileChooser ---
@@ -1982,7 +2496,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if err != nil {
 			return nil, mapBrowserError(err)
 		}
-		return map[string]any{"ok": true, "pageId": tab.pageID}, nil
+		return map[string]any{"ok": true, "pageId": tab.pageID, "positioned": true}, nil
 	})
 	r.Register("browser.mouseUp", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
@@ -2001,7 +2515,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if err != nil {
 			return nil, mapBrowserError(err)
 		}
-		return map[string]any{"ok": true, "pageId": tab.pageID}, nil
+		return map[string]any{"ok": true, "pageId": tab.pageID, "positioned": true}, nil
 	})
 	r.Register("browser.mouseClick", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
@@ -2024,7 +2538,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if err != nil {
 			return nil, mapBrowserError(err)
 		}
-		return map[string]any{"ok": true, "pageId": tab.pageID}, nil
+		return map[string]any{"ok": true, "pageId": tab.pageID, "positioned": true}, nil
 	})
 	r.Register("browser.mouseWheel", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
@@ -2033,18 +2547,28 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			Y         float64  `json:"y"`
 			DeltaX    float64  `json:"deltaX"`
 			DeltaY    float64  `json:"deltaY"`
+			DX        float64  `json:"dx"`
+			DY        float64  `json:"dy"`
 			Modifiers []string `json:"modifiers"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
 		}
+		dx := req.DeltaX
+		if dx == 0 {
+			dx = req.DX
+		}
+		dy := req.DeltaY
+		if dy == 0 {
+			dy = req.DY
+		}
 		tab, err := s.withFencedAction(ctx, req.fenceParams, false, func(execCtx context.Context, _ *browserpool.Pool, ip *screencast.FencedInputProxy, tab *browserTabState, fence screencast.LeaseFence) error {
-			return ip.Wheel(execCtx, fence, req.X, req.Y, req.DeltaX, req.DeltaY, req.Modifiers, nil)
+			return ip.Wheel(execCtx, fence, req.X, req.Y, dx, dy, req.Modifiers, nil)
 		})
 		if err != nil {
 			return nil, mapBrowserError(err)
 		}
-		return map[string]any{"ok": true, "pageId": tab.pageID}, nil
+		return map[string]any{"ok": true, "pageId": tab.pageID, "positioned": true}, nil
 	})
 	r.Register("browser.keypress", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
@@ -2130,6 +2654,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 				Ref      string         `json:"ref"`
 				Value    any            `json:"value"`
 				Text     string         `json:"text"`
+				Input    string         `json:"input"`
 				Files    []string       `json:"files"`
 				X        *float64       `json:"x"`
 				Y        *float64       `json:"y"`
@@ -2192,19 +2717,22 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 								}
 							}
 						case "browser.fill", "browser.type":
+							val := req.Text
+							if val == "" {
+								val = req.Input
+							}
+							if val == "" && req.Value != nil {
+								val = fmt.Sprint(req.Value)
+							}
 							if req.Selector != "" {
 								selJSON, _ := json.Marshal(req.Selector)
-								val := req.Text
-								if val == "" && req.Value != nil {
-									val = fmt.Sprint(req.Value)
-								}
 								valJSON, _ := json.Marshal(val)
 								js := fmt.Sprintf("(()=>{const el=document.querySelector(%s);if(!el)return false;el.focus();el.value=%s;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return true})()", string(selJSON), string(valJSON))
 								if _, err := cdpTr.SendCommand(fctx, "Runtime.evaluate", map[string]any{"expression": js, "returnByValue": true}, sid); err != nil {
 									return err
 								}
-							} else if req.Text != "" {
-								if _, err := cdpTr.SendCommand(fctx, "Input.insertText", map[string]any{"text": req.Text}, sid); err != nil {
+							} else if val != "" {
+								if _, err := cdpTr.SendCommand(fctx, "Input.insertText", map[string]any{"text": val}, sid); err != nil {
 									return err
 								}
 							}
@@ -2324,7 +2852,10 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if err != nil {
 			return nil, mapBrowserError(err)
 		}
-		return map[string]any{"ok": true, "pageId": tab.pageID, "result": result}, nil
+		s.mu.Lock()
+		origin := tab.url
+		s.mu.Unlock()
+		return map[string]any{"ok": true, "pageId": tab.pageID, "result": result, "origin": origin}, nil
 	})
 
 	r.Register("browser.exec", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2825,18 +3356,32 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 	})
 
 	// --- Screencast & Capture (wired to screencast.StreamController) ---
-	r.Register("browser.screencast", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("browser.screencast", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
-			PageID        string `json:"pageId"`
-			Quality       int    `json:"quality"`
-			MaxWidth      int    `json:"maxWidth"`
-			MaxHeight     int    `json:"maxHeight"`
-			EveryNthFrame int    `json:"everyNthFrame"`
-			CDPURL        string `json:"cdpUrl"`
-			Live          *bool  `json:"live"`
+			PageID             string   `json:"pageId"`
+			Page               string   `json:"page"`
+			Format             string   `json:"format"`
+			Quality            int      `json:"quality"`
+			MaxWidth           int      `json:"maxWidth"`
+			MaxHeight          int      `json:"maxHeight"`
+			ViewportWidth      int      `json:"viewportWidth"`
+			ViewportHeight     int      `json:"viewportHeight"`
+			DeviceScaleFactor  *float64 `json:"deviceScaleFactor"`
+			Mobile             *bool    `json:"mobile"`
+			EveryNthFrame      int      `json:"everyNthFrame"`
+			MinFrameIntervalMs int      `json:"minFrameIntervalMs"`
+			FrameAck           int      `json:"frameAck"`
+			BinaryControl      int      `json:"binaryControl"`
+			PointerEvents      int      `json:"pointerEvents"`
+			CDPURL             string   `json:"cdpUrl"`
+			Live               *bool    `json:"live"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
+		}
+		reqPage := strings.TrimSpace(req.PageID)
+		if reqPage == "" {
+			reqPage = strings.TrimSpace(req.Page)
 		}
 		s.mu.Lock()
 		p, _, err := s.ensurePoolLocked()
@@ -2844,7 +3389,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			s.mu.Unlock()
 			return nil, err
 		}
-		tab, err := s.resolveTabLocked(req.PageID, p.Snapshot())
+		tab, err := s.resolveTabLocked(reqPage, p.Snapshot())
 		if err != nil {
 			s.mu.Unlock()
 			return nil, mapBrowserError(err)
@@ -2852,12 +3397,25 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		pageID := tab.pageID
 		tabURL := tab.url
 		existingCDP := tab.cdpTransport
+		if req.ViewportWidth > 0 {
+			tab.viewport.Width = req.ViewportWidth
+		}
+		if req.ViewportHeight > 0 {
+			tab.viewport.Height = req.ViewportHeight
+		}
+		if req.DeviceScaleFactor != nil && *req.DeviceScaleFactor > 0 {
+			tab.viewport.DeviceScaleFactor = *req.DeviceScaleFactor
+		}
+		if req.Mobile != nil {
+			tab.viewport.Mobile = *req.Mobile
+		}
 		s.mu.Unlock()
 
-		wantLive := strings.TrimSpace(req.CDPURL) != "" || (req.Live != nil && *req.Live)
+		wantLive := strings.TrimSpace(req.CDPURL) != "" || (req.Live != nil && *req.Live) || (req.Live == nil && !s.d.cfg.DisableLiveBrowser)
+		explicitLive := strings.TrimSpace(req.CDPURL) != "" || (req.Live != nil && *req.Live)
 		if wantLive && (existingCDP == nil || strings.TrimSpace(req.CDPURL) != "") {
-			tr, wsURL, _, cerr := s.connectLiveCDP(ctx, tabURL, req.CDPURL)
-			if cerr != nil {
+			tr, wsURL, targetID, _, cerr := s.connectLiveCDP(ctx, tabURL, req.CDPURL)
+			if cerr != nil && explicitLive {
 				return nil, cerr
 			}
 			if tr != nil {
@@ -2873,6 +3431,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 					cur.localTransport = nil
 					cur.cdpTransport = tr
 					cur.cdpWSURL = wsURL
+					cur.cdpTargetID = targetID
 					cur.cdpSessionID = ""
 				} else {
 					oldTD.cdpTr = tr
@@ -2890,6 +3449,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		}
 		ctrl := s.ensureStreamCtrlLocked(tab, p)
 		tab.screencastActive = true
+		subID := s.nextIDLocked("scsub")
 		s.mu.Unlock()
 
 		if ctrl.IsStopped() {
@@ -2909,6 +3469,65 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			}
 		}
 
+		// Bind binary channel (0x6d multiplexed or direct 0x62) when invoked over WebSocket.
+		var sub *browserScreencastSub
+		if call.OpenScreencastChannel != nil {
+			var closeOnce sync.Once
+			cleanupSub := func() {
+				closeOnce.Do(func() {
+					s.mu.Lock()
+					if sub != nil {
+						sub.closed = true
+						delete(s.screencastSubs, sub.id)
+					}
+					var stopCtrl *screencast.StreamController
+					if cur, ok := s.tabs[pageID]; ok {
+						delete(cur.subs, subID)
+						if len(cur.subs) == 0 && !cur.captureActive {
+							cur.screencastActive = false
+							stopCtrl = cur.streamCtrl
+							cur.streamCtrl = nil
+						}
+					}
+					unreg := func() {}
+					if sub != nil && sub.unreg != nil {
+						unreg = sub.unreg
+					}
+					s.mu.Unlock()
+					unreg()
+					if stopCtrl != nil {
+						_ = stopCtrl.Stop(context.Background())
+					}
+				})
+			}
+			binding, berr := call.OpenScreencastChannel(cleanupSub)
+			if berr != nil {
+				return nil, berr
+			}
+			sub = &browserScreencastSub{
+				id:         subID,
+				pageID:     pageID,
+				sendBinary: binding.SendBinary,
+				emit:       call.Emit,
+				release:    binding.Release,
+			}
+			if binding.RegisterScreencast != nil {
+				unreg, _ := binding.RegisterScreencast(func(frame rpc.ScreencastFrame) {
+					s.handleScreencastSubControl(pageID, sub, frame)
+				})
+				sub.unreg = unreg
+			}
+			s.mu.Lock()
+			if cur, ok := s.tabs[pageID]; ok {
+				if cur.subs == nil {
+					cur.subs = make(map[string]*browserScreencastSub)
+				}
+				cur.subs[subID] = sub
+				s.screencastSubs[subID] = sub
+			}
+			s.mu.Unlock()
+		}
+
 		budget := ctrl.CurrentBudget()
 		if req.Quality > 0 {
 			budget.Quality = req.Quality
@@ -2922,24 +3541,72 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if req.EveryNthFrame > 0 {
 			budget.EveryNthFrame = req.EveryNthFrame
 		}
+		if req.MinFrameIntervalMs > 0 {
+			budget.MinFrameIntervalMs = req.MinFrameIntervalMs
+		}
+		if req.ViewportWidth > 0 && req.ViewportHeight > 0 {
+			dsf := 1.0
+			if req.DeviceScaleFactor != nil && *req.DeviceScaleFactor > 0 {
+				dsf = *req.DeviceScaleFactor
+			}
+			mobile := req.Mobile != nil && *req.Mobile
+			fvw := float64(req.ViewportWidth)
+			fvh := float64(req.ViewportHeight)
+			vp := screencast.ViewportUpdate{
+				ViewportWidth:     &fvw,
+				ViewportHeight:    &fvh,
+				DeviceScaleFactor: &dsf,
+				Mobile:            &mobile,
+			}
+			if budget.MaxWidth > 0 {
+				fmw := float64(budget.MaxWidth)
+				vp.MaxWidth = &fmw
+			}
+			if budget.MaxHeight > 0 {
+				fmh := float64(budget.MaxHeight)
+				vp.MaxHeight = &fmh
+			}
+			_ = ctrl.HandleControlMessage(ctx, screencast.ControlMessage{
+				Opcode:   screencast.OpcodeUpdateViewport,
+				Viewport: vp,
+			})
+		}
 		if err := ctrl.Start(ctx); err != nil && !strings.Contains(err.Error(), "already") {
 			return nil, err
 		}
 		if err := ctrl.SetFullBudget(ctx, budget); err != nil {
 			return nil, err
 		}
+
+		// Deliver cached frame immediately or capture an initial snapshot frame for static pages.
+		if sub != nil {
+			go s.ensureInitialScreencastFrame(pageID, sub)
+		}
+
 		emitted, dups, acks := ctrl.Stats()
 		s.mu.Lock()
 		hasLatest := false
 		seq := uint64(0)
+		var tabInfo map[string]any
 		if cur, ok := s.tabs[pageID]; ok {
 			hasLatest = len(cur.latestFrame) > 0
 			seq = cur.screencastSeq
+			tabInfo = s.pageInfoLocked(cur, p.Snapshot())
 		}
 		s.mu.Unlock()
-		return map[string]any{
+
+		formatStr := strings.ToLower(strings.TrimSpace(req.Format))
+		if formatStr != "png" {
+			formatStr = "jpeg"
+		}
+		reply := map[string]any{
+			"type":           "ready",
 			"ok":             true,
+			"subscriptionId": subID,
+			"browserPageId":  pageID,
 			"pageId":         pageID,
+			"format":         formatStr,
+			"tab":            tabInfo,
 			"active":         true,
 			"budget":         ctrl.CurrentBudget(),
 			"emitted":        emitted,
@@ -2947,12 +3614,24 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			"acks":           acks,
 			"seq":            seq,
 			"hasLatestFrame": hasLatest,
-		}, nil
+		}
+		if req.FrameAck != 0 {
+			reply["frameAck"] = true
+		}
+		if req.BinaryControl != 0 {
+			reply["binaryControl"] = true
+		}
+		if req.PointerEvents != 0 {
+			reply["pointer"] = map[string]any{"cursor": "default", "targetUrl": ""}
+		}
+		return reply, nil
 	})
 	r.Register("browser.screencast.ack", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
-			PageID string `json:"pageId"`
-			Seq    uint64 `json:"seq"`
+			PageID         string `json:"pageId"`
+			Page           string `json:"page"`
+			SubscriptionID string `json:"subscriptionId"`
+			Seq            uint64 `json:"seq"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
@@ -2960,15 +3639,27 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if req.Seq > math.MaxUint32 {
 			return nil, fmt.Errorf("%w: screencast seq %d exceeds uint32", contracts.ErrInvalidParams, req.Seq)
 		}
+		reqPage := strings.TrimSpace(req.PageID)
+		if reqPage == "" {
+			reqPage = strings.TrimSpace(req.Page)
+		}
 		s.mu.Lock()
+		if reqPage == "" && req.SubscriptionID != "" {
+			if sub := s.screencastSubs[req.SubscriptionID]; sub != nil {
+				reqPage = sub.pageID
+			}
+		}
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
 			s.mu.Unlock()
 			return nil, err
 		}
-		tab, err := s.resolveTabLocked(req.PageID, p.Snapshot())
+		tab, err := s.resolveTabLocked(reqPage, p.Snapshot())
 		if err != nil {
 			s.mu.Unlock()
+			if req.SubscriptionID != "" {
+				return map[string]any{"ok": true, "credited": false}, nil
+			}
 			return nil, mapBrowserError(err)
 		}
 		if req.Seq > tab.screencastSeq {
@@ -2986,35 +3677,75 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 				return nil, cerr
 			}
 		}
-		return map[string]any{"ok": true, "pageId": pageID, "seq": seq}, nil
+		return map[string]any{"ok": true, "credited": true, "pageId": pageID, "seq": seq}, nil
 	})
 	r.Register("browser.screencast.unsubscribe", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
-			PageID string `json:"pageId"`
+			PageID         string `json:"pageId"`
+			Page           string `json:"page"`
+			SubscriptionID string `json:"subscriptionId"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
 		}
+		reqPage := strings.TrimSpace(req.PageID)
+		if reqPage == "" {
+			reqPage = strings.TrimSpace(req.Page)
+		}
 		s.mu.Lock()
+		var subToClose *browserScreencastSub
+		if req.SubscriptionID != "" {
+			if sub := s.screencastSubs[req.SubscriptionID]; sub != nil {
+				subToClose = sub
+				if reqPage == "" {
+					reqPage = sub.pageID
+				}
+				delete(s.screencastSubs, req.SubscriptionID)
+				sub.closed = true
+			}
+		}
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
 			s.mu.Unlock()
 			return nil, err
 		}
-		tab, err := s.resolveTabLocked(req.PageID, p.Snapshot())
+		tab, err := s.resolveTabLocked(reqPage, p.Snapshot())
 		if err != nil {
 			s.mu.Unlock()
+			if subToClose != nil {
+				if subToClose.unreg != nil {
+					subToClose.unreg()
+				}
+				if subToClose.release != nil {
+					subToClose.release()
+				}
+				return map[string]any{"ok": true, "unsubscribed": true}, nil
+			}
 			return nil, mapBrowserError(err)
 		}
-		tab.screencastActive = false
-		ctrl := tab.streamCtrl
-		tab.streamCtrl = nil
+		if subToClose != nil {
+			delete(tab.subs, subToClose.id)
+		}
+		var ctrl *screencast.StreamController
+		if subToClose == nil || len(tab.subs) == 0 {
+			tab.screencastActive = false
+			ctrl = tab.streamCtrl
+			tab.streamCtrl = nil
+		}
 		pageID := tab.pageID
 		s.mu.Unlock()
+		if subToClose != nil {
+			if subToClose.unreg != nil {
+				subToClose.unreg()
+			}
+			if subToClose.release != nil {
+				subToClose.release()
+			}
+		}
 		if ctrl != nil {
 			_ = ctrl.Stop(ctx)
 		}
-		return map[string]any{"ok": true, "pageId": pageID, "active": false}, nil
+		return map[string]any{"ok": true, "unsubscribed": true, "pageId": pageID, "active": false}, nil
 	})
 	r.Register("browser.screencast.reclaimForDesktop", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {

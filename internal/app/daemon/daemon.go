@@ -1226,6 +1226,13 @@ func (d *Daemon) setTerminalUIState(st *terminalUIState) {
 	d.ptyStreamsMu.Unlock()
 }
 
+func (d *Daemon) getTerminalUIState() *terminalUIState {
+	d.ptyStreamsMu.Lock()
+	st := d.termUIState
+	d.ptyStreamsMu.Unlock()
+	return st
+}
+
 func (d *Daemon) terminalInputLedgerID() string {
 	d.ptyStreamsMu.Lock()
 	defer d.ptyStreamsMu.Unlock()

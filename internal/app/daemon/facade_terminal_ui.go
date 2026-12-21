@@ -193,6 +193,22 @@ type sessionTerminalTabView struct {
 	GroupID       string         `json:"groupId,omitempty"`
 }
 
+type sessionBrowserTabView struct {
+	tabRecord
+	Type               string  `json:"type"`
+	Title              string  `json:"title"`
+	BrowserWorkspaceID string  `json:"browserWorkspaceId"`
+	BrowserPageID      *string `json:"browserPageId"`
+	BrowserProfileID   string  `json:"browserProfileId,omitempty"`
+	URL                string  `json:"url"`
+	Loading            bool    `json:"loading"`
+	CanGoBack          bool    `json:"canGoBack"`
+	CanGoForward       bool    `json:"canGoForward"`
+	IsActive           bool    `json:"isActive"`
+	IsPinned           bool    `json:"isPinned"`
+	GroupID            string  `json:"groupId,omitempty"`
+}
+
 type sessionNonTerminalTabView struct {
 	tabRecord
 	Type               string `json:"type"`
@@ -3938,6 +3954,43 @@ func (s *terminalUIState) buildSessionTabViewLocked(t *tabRecord, groupFallback 
 			GroupID:       groupID,
 		}
 	}
+	if typ == "browser" {
+		pageID, _ := cp.Props["browserPageId"].(string)
+		wsID, _ := cp.Props["browserWorkspaceId"].(string)
+		if wsID == "" {
+			wsID = cp.ID
+		}
+		profileID, _ := cp.Props["browserProfileId"].(string)
+		urlStr, _ := cp.Props["url"].(string)
+		if urlStr == "" {
+			urlStr = "about:blank"
+		}
+		loading, _ := cp.Props["loading"].(bool)
+		canGoBack, _ := cp.Props["canGoBack"].(bool)
+		canGoForward, _ := cp.Props["canGoForward"].(bool)
+		var pagePtr *string
+		if pageID != "" {
+			p := pageID
+			pagePtr = &p
+		}
+		title := firstNonEmptyTUI(cp.Title, urlStr, "New Browser Tab")
+		cp.Title = title
+		return sessionBrowserTabView{
+			tabRecord:          cp,
+			Type:               "browser",
+			Title:              title,
+			BrowserWorkspaceID: wsID,
+			BrowserPageID:      pagePtr,
+			BrowserProfileID:   profileID,
+			URL:                urlStr,
+			Loading:            loading,
+			CanGoBack:          canGoBack,
+			CanGoForward:       canGoForward,
+			IsActive:           cp.Active,
+			IsPinned:           cp.Pinned,
+			GroupID:            groupID,
+		}
+	}
 	title := firstNonEmptyTUI(cp.Title, filepath.Base(cp.FilePath), typ)
 	cp.Title = title
 	view := sessionNonTerminalTabView{
@@ -3967,6 +4020,158 @@ func (s *terminalUIState) buildSessionTabViewLocked(t *tabRecord, groupFallback 
 		}
 	}
 	return view
+}
+
+// registerBrowserSessionTab records a live managed browser tab in session.tabs so
+// paired web/desktop clients materialize it on session.tabs.list.
+func (d *Daemon) registerBrowserSessionTab(ctx context.Context, worktreeID, pageID, profileID, rawURL, title, targetGroupID string, activate bool) (tabID string) {
+	st := d.getTerminalUIState()
+	if st == nil || strings.TrimSpace(pageID) == "" {
+		return ""
+	}
+	d.ensureTerminalUIHydrated(ctx, st)
+	wtID := wsStripIDPrefix(strings.TrimSpace(worktreeID))
+	now := time.Now().UnixMilli()
+	if strings.TrimSpace(rawURL) == "" {
+		rawURL = "about:blank"
+	}
+	if strings.TrimSpace(title) == "" {
+		title = "New Browser Tab"
+	}
+
+	st.mu.Lock()
+	// Avoid duplicating a tab for the same browserPageId.
+	for _, existing := range st.tabs {
+		if existing.Kind == "browser" {
+			if pid, _ := existing.Props["browserPageId"].(string); pid == pageID {
+				tabID = existing.ID
+				existing.Title = title
+				existing.Props["url"] = rawURL
+				existing.UpdatedAt = now
+				meta := st.ensureWorktreeTabMetaLocked(existing.WorktreeID)
+				meta.SnapshotVersion++
+				st.mu.Unlock()
+				d.persistTabs(ctx, st)
+				return tabID
+			}
+		}
+	}
+	meta := st.ensureWorktreeTabMetaLocked(wtID)
+	groupID := firstNonEmptyTUI(strings.TrimSpace(targetGroupID), meta.ActiveGroupID, "group-1")
+	tabID = st.nextID("btab")
+	wsID := "bws-" + pageID
+	rec := &tabRecord{
+		ID:         tabID,
+		WorktreeID: wtID,
+		GroupID:    groupID,
+		Kind:       "browser",
+		Title:      title,
+		PaneIDs:    []string{},
+		Active:     activate,
+		Order:      len(st.tabOrder),
+		Props: map[string]any{
+			"browserPageId":      pageID,
+			"browserWorkspaceId": wsID,
+			"browserProfileId":   profileID,
+			"url":                rawURL,
+			"loading":            false,
+			"canGoBack":          false,
+			"canGoForward":       false,
+		},
+		CreatedAt: now,
+		UpdatedAt: now,
+	}
+	if activate {
+		for _, other := range st.tabs {
+			if other.WorktreeID == wtID {
+				other.Active = false
+			}
+		}
+		st.activeTabs[wtID] = tabID
+		meta.ActiveGroupID = groupID
+	}
+	st.tabs[tabID] = rec
+	st.tabOrder = append(st.tabOrder, tabID)
+	meta.SnapshotVersion++
+	st.mu.Unlock()
+	d.persistTabs(ctx, st)
+	return tabID
+}
+
+func (d *Daemon) updateBrowserSessionTab(ctx context.Context, pageID, rawURL, title string, loading, canGoBack, canGoForward bool) {
+	st := d.getTerminalUIState()
+	if st == nil || strings.TrimSpace(pageID) == "" {
+		return
+	}
+	st.mu.Lock()
+	var updated bool
+	for _, existing := range st.tabs {
+		if existing.Kind != "browser" {
+			continue
+		}
+		if pid, _ := existing.Props["browserPageId"].(string); pid == pageID {
+			if strings.TrimSpace(title) != "" {
+				existing.Title = title
+			}
+			if existing.Props == nil {
+				existing.Props = map[string]any{}
+			}
+			if strings.TrimSpace(rawURL) != "" {
+				existing.Props["url"] = rawURL
+			}
+			existing.Props["loading"] = loading
+			existing.Props["canGoBack"] = canGoBack
+			existing.Props["canGoForward"] = canGoForward
+			existing.UpdatedAt = time.Now().UnixMilli()
+			meta := st.ensureWorktreeTabMetaLocked(existing.WorktreeID)
+			meta.SnapshotVersion++
+			updated = true
+			break
+		}
+	}
+	st.mu.Unlock()
+	if updated {
+		d.persistTabs(ctx, st)
+	}
+}
+
+func (d *Daemon) removeBrowserSessionTab(ctx context.Context, pageID string) {
+	st := d.getTerminalUIState()
+	if st == nil || strings.TrimSpace(pageID) == "" {
+		return
+	}
+	st.mu.Lock()
+	var removedID string
+	var wtID string
+	for id, existing := range st.tabs {
+		if existing.Kind != "browser" {
+			continue
+		}
+		if pid, _ := existing.Props["browserPageId"].(string); pid == pageID {
+			removedID = id
+			wtID = existing.WorktreeID
+			delete(st.tabs, id)
+			break
+		}
+	}
+	if removedID != "" {
+		filtered := st.tabOrder[:0]
+		for _, id := range st.tabOrder {
+			if id != removedID {
+				filtered = append(filtered, id)
+			}
+		}
+		st.tabOrder = filtered
+		if st.activeTabs[wtID] == removedID {
+			delete(st.activeTabs, wtID)
+		}
+		meta := st.ensureWorktreeTabMetaLocked(wtID)
+		meta.SnapshotVersion++
+	}
+	st.mu.Unlock()
+	if removedID != "" {
+		d.persistTabs(ctx, st)
+	}
 }
 
 func (s *terminalUIState) buildWorktreeSnapshotLocked(wtID, windowID string) sessionTabsSnapshotResult {

@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -105,8 +107,10 @@ var LinuxChromeCandidates = []string{
 }
 
 // DiscoverChromeBinary locates a system Chrome/Chromium binary on Linux,
-// honoring ORCA_CHROME_PATH and explicit path overrides first.
+// honoring ORCA_CHROME_PATH and explicit path overrides first, and falling back
+// to locally installed Playwright Chromium caches when no system binary exists.
 func DiscoverChromeBinary(explicit string, lookPath func(string) (string, error), stat func(string) (os.FileInfo, error)) (string, error) {
+	useDefaultFS := lookPath == nil && stat == nil
 	if lookPath == nil {
 		lookPath = exec.LookPath
 	}
@@ -148,7 +152,51 @@ func DiscoverChromeBinary(explicit string, lookPath func(string) (string, error)
 			return p, nil
 		}
 	}
+	if useDefaultFS {
+		for _, c := range discoverPlaywrightChromeCandidates() {
+			if p, ok := check(c); ok {
+				return p, nil
+			}
+		}
+	}
 	return "", ErrChromeNotFound
+}
+
+func discoverPlaywrightChromeCandidates() []string {
+	var cacheRoots []string
+	if env := strings.TrimSpace(os.Getenv("PLAYWRIGHT_BROWSERS_PATH")); env != "" && env != "0" {
+		cacheRoots = append(cacheRoots, env)
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cacheRoots = append(cacheRoots, filepath.Join(home, ".cache", "ms-playwright"))
+	}
+	cacheRoots = append(cacheRoots, "/root/.cache/ms-playwright")
+
+	seen := make(map[string]struct{})
+	var out []string
+	patterns := []string{
+		filepath.Join("chromium-*", "chrome-linux64", "chrome"),
+		filepath.Join("chromium-*", "chrome-linux", "chrome"),
+		filepath.Join("chromium_headless_shell-*", "chrome-linux", "headless_shell"),
+	}
+	for _, root := range cacheRoots {
+		for _, pat := range patterns {
+			matches, err := filepath.Glob(filepath.Join(root, pat))
+			if err != nil || len(matches) == 0 {
+				continue
+			}
+			// Reverse lexicographical sort prefers newer Playwright chromium revisions.
+			sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+			for _, m := range matches {
+				if _, dup := seen[m]; dup {
+					continue
+				}
+				seen[m] = struct{}{}
+				out = append(out, m)
+			}
+		}
+	}
+	return out
 }
 
 // BuildCompanionArgs constructs deterministic Chromium launch flags.
@@ -324,6 +372,76 @@ func (cw *CompanionWindow) AttachTarget(ctx context.Context, debugURL, targetURL
 		}
 	}
 	return CDPTarget{}, errors.New("screencast: no matching CDP page target found")
+}
+
+// CreateTarget opens a fresh page tab in the running Chromium instance via /json/new.
+func (cw *CompanionWindow) CreateTarget(ctx context.Context, targetURL string) (CDPTarget, error) {
+	cw.mu.Lock()
+	debugURL := cw.debugURL
+	cw.mu.Unlock()
+	if debugURL == "" {
+		return CDPTarget{}, errors.New("screencast: companion debug URL unknown")
+	}
+	endpoint := strings.TrimRight(debugURL, "/") + "/json/new"
+	if strings.TrimSpace(targetURL) != "" {
+		endpoint += "?" + url.QueryEscape(targetURL)
+	}
+	// Chromium >= 111 requires PUT for /json/new; fall back to GET for older builds.
+	for _, method := range []string{http.MethodPut, http.MethodGet} {
+		req, err := http.NewRequestWithContext(ctx, method, endpoint, nil)
+		if err != nil {
+			return CDPTarget{}, err
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return CDPTarget{}, err
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		_ = resp.Body.Close()
+		if rerr != nil {
+			return CDPTarget{}, rerr
+		}
+		if resp.StatusCode == http.StatusMethodNotAllowed && method == http.MethodPut {
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			return CDPTarget{}, fmt.Errorf("screencast: /json/new returned HTTP %d", resp.StatusCode)
+		}
+		var target CDPTarget
+		if err := json.Unmarshal(body, &target); err != nil {
+			return CDPTarget{}, err
+		}
+		if target.WebSocketDebuggerURL == "" {
+			return CDPTarget{}, errors.New("screencast: /json/new returned empty webSocketDebuggerUrl")
+		}
+		return target, nil
+	}
+	return CDPTarget{}, errors.New("screencast: /json/new failed")
+}
+
+// CloseTarget closes an individual Chromium page target by ID via /json/close/<id>.
+func (cw *CompanionWindow) CloseTarget(ctx context.Context, targetID string) error {
+	if strings.TrimSpace(targetID) == "" {
+		return nil
+	}
+	cw.mu.Lock()
+	debugURL := cw.debugURL
+	cw.mu.Unlock()
+	if debugURL == "" {
+		return nil
+	}
+	endpoint := strings.TrimRight(debugURL, "/") + "/json/close/" + url.PathEscape(targetID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return nil
 }
 
 // Detach forgets the currently attached CDP target without killing the native window.

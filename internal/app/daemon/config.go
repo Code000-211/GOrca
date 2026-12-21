@@ -63,6 +63,7 @@ type Config struct {
 	CheckLockOrder          bool
 	UseMemoryKeyring        bool
 	DisableCLITokenFallback bool
+	DisableLiveBrowser      bool
 	LockOptions             daemonpkg.LockOptions
 }
 

@@ -918,6 +918,13 @@ func (s *WSServer) dispatchRPC(connCtx context.Context, c *wsClientConn, dev Dev
 	}
 
 	reqID := req.ID
+	var binChan uint32
+	if req.BinaryChannel != nil {
+		binChan = *req.BinaryChannel
+	}
+	rawSendBinary := func(payload []byte) bool {
+		return c.enqueue(wsOutboundItem{kind: wsOutboundSealedBinary, binary: payload})
+	}
 	callCtx := CallContext{
 		RequestID:       reqID,
 		Scope:           dev.Scope,
@@ -925,9 +932,8 @@ func (s *WSServer) dispatchRPC(connCtx context.Context, c *wsClientConn, dev Dev
 		SocketID:        c.id,
 		Capabilities:    caps,
 		DelegatedMobile: dev.DelegatedMobile,
-		SendBinary: func(payload []byte) bool {
-			return c.enqueue(wsOutboundItem{kind: wsOutboundSealedBinary, binary: payload})
-		},
+		BinaryChannel:   binChan,
+		SendBinary:      rawSendBinary,
 		Emit: func(result any) bool {
 			evResp, err := contracts.NewRPCSuccess(reqID, s.opts.Router.RuntimeID(), result)
 			if err != nil {
@@ -938,6 +944,32 @@ func (s *WSServer) dispatchRPC(connCtx context.Context, c *wsClientConn, dev Dev
 				return false
 			}
 			return c.enqueue(wsOutboundItem{kind: wsOutboundSealedText, text: string(raw)})
+		},
+		OpenScreencastChannel: func(onClose func()) (ScreencastChannelBinding, error) {
+			if binChan > 0 {
+				opened, err := s.opts.BinaryRouter.Channels().Open(c.id, binChan, rawSendBinary, func(_ string) {
+					if onClose != nil {
+						onClose()
+					}
+				})
+				if err != nil {
+					return ScreencastChannelBinding{}, err
+				}
+				return ScreencastChannelBinding{
+					SendBinary: opened.SendBinary,
+					RegisterScreencast: func(fn func(ScreencastFrame)) (func(), error) {
+						return s.opts.BinaryRouter.RegisterScreencast(opened.ConnectionID, fn)
+					},
+					Release: opened.Release,
+				}, nil
+			}
+			return ScreencastChannelBinding{
+				SendBinary: rawSendBinary,
+				RegisterScreencast: func(fn func(ScreencastFrame)) (func(), error) {
+					return s.opts.BinaryRouter.RegisterScreencast(c.id, fn)
+				},
+				Release: func() {},
+			}, nil
 		},
 	}
 
