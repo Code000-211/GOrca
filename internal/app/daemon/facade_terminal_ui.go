@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -1089,6 +1088,136 @@ type spawnTerminalReq struct {
 	InMemory   bool
 }
 
+var agentDisplayTitles = map[string]string{
+	"claude":      "Claude",
+	"codex":       "Codex",
+	"pi":          "Pi",
+	"micropi":     "µPi",
+	"antigravity": "Antigravity",
+	"gemini":      "Gemini",
+	"opencode":    "OpenCode",
+	"opencode2":   "OpenCode 2",
+	"omp":         "OMP",
+	"prime-agent": "Prime Agent",
+	"aider":       "Aider",
+	"goose":       "Goose",
+	"amp":         "Amp",
+	"cursor":      "Cursor",
+	"droid":       "Droid",
+	"copilot":     "GitHub Copilot",
+	"grok":        "Grok",
+}
+
+func (d *Daemon) resolveAgentTerminalLaunch(
+	agentID, rawCommand string,
+	args []string,
+	launchConfig map[string]any,
+	agentArgs []string,
+	agentPrompt string,
+) (cmdName string, cmdArgs []string, autoTitle string) {
+	aid := strings.ToLower(strings.TrimSpace(agentID))
+	if t, ok := agentDisplayTitles[aid]; ok {
+		autoTitle = t
+	} else if aid != "" {
+		autoTitle = aid
+	}
+
+	// Explicit command takes precedence (resolved via enriched user PATH when single token).
+	if trimmed := strings.TrimSpace(rawCommand); trimmed != "" {
+		cmdName = trimmed
+		cmdArgs = append([]string(nil), args...)
+		if !strings.ContainsAny(cmdName, " \t;|&><") {
+			if resolved, err := registry.LookPathUser(cmdName); err == nil && resolved != "" {
+				cmdName = resolved
+			}
+		}
+		return cmdName, cmdArgs, autoTitle
+	}
+	if aid == "" {
+		return "", args, ""
+	}
+
+	// 1. Honor settings.agentCmdOverrides[aid] if configured.
+	var overrideCmd string
+	if d.store != nil {
+		if rec, ok, err := d.store.GetSetting(context.Background(), "settings.flat"); err == nil && ok && strings.TrimSpace(rec.ValueJSON) != "" {
+			var flat map[string]any
+			if json.Unmarshal([]byte(rec.ValueJSON), &flat) == nil {
+				if ovMap, ok := flat["agentCmdOverrides"].(map[string]any); ok {
+					if v, ok := ovMap[aid].(string); ok && strings.TrimSpace(v) != "" {
+						overrideCmd = strings.TrimSpace(v)
+					}
+				}
+			}
+		}
+	}
+
+	var baseTokens []string
+	var candidates []string
+	if overrideCmd != "" {
+		baseTokens = strings.Fields(overrideCmd)
+		if len(baseTokens) > 0 {
+			candidates = append(candidates, baseTokens[0])
+		}
+	} else if entry, ok := tuiAgentCatalogByID[aid]; ok {
+		if strings.TrimSpace(entry.LaunchCmd) != "" {
+			baseTokens = strings.Fields(entry.LaunchCmd)
+			if len(baseTokens) > 0 {
+				candidates = append(candidates, baseTokens[0])
+			}
+		}
+		for _, dc := range entry.DetectCmds {
+			if dc != "" && !sliceContainsString(candidates, dc) {
+				candidates = append(candidates, dc)
+			}
+		}
+	} else {
+		baseTokens = []string{aid}
+		candidates = []string{aid}
+	}
+
+	if _, resolvedPath, err := registry.LookPathUserAny(candidates...); err == nil && resolvedPath != "" {
+		cmdName = resolvedPath
+	} else {
+		// Binary not installed on host — fall back to shell cleanly instead of failing tab creation.
+		return "", args, autoTitle
+	}
+
+	if len(baseTokens) > 1 {
+		cmdArgs = append(cmdArgs, baseTokens[1:]...)
+	}
+	cmdArgs = append(cmdArgs, args...)
+
+	// Append optional model / thinking / extra args from launchConfig or agentArgs.
+	if launchConfig != nil {
+		if m, ok := launchConfig["model"].(string); ok && strings.TrimSpace(m) != "" && m != "default" && !strings.HasSuffix(m, ":default") {
+			cmdArgs = append(cmdArgs, "--model", strings.TrimSpace(m))
+		}
+		if eff, ok := launchConfig["effort"].(string); ok && strings.TrimSpace(eff) != "" && eff != "default" {
+			switch aid {
+			case "pi", "micropi", "omp", "prime-agent":
+				cmdArgs = append(cmdArgs, "--thinking", strings.TrimSpace(eff))
+			}
+		}
+		if rawLCArgs, ok := launchConfig["agentArgs"].([]any); ok {
+			for _, item := range rawLCArgs {
+				if s, ok := item.(string); ok && s != "" {
+					cmdArgs = append(cmdArgs, s)
+				}
+			}
+		}
+	}
+	for _, a := range agentArgs {
+		if a != "" {
+			cmdArgs = append(cmdArgs, a)
+		}
+	}
+	if prompt := strings.TrimSpace(agentPrompt); prompt != "" {
+		cmdArgs = append(cmdArgs, "--", prompt)
+	}
+	return cmdName, cmdArgs, autoTitle
+}
+
 func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, req spawnTerminalReq) (terminalMeta, error) {
 	if d.ptyMux == nil {
 		return terminalMeta{}, fmt.Errorf("%w: pty multiplexer unavailable", contracts.ErrUnavailable)
@@ -1127,9 +1256,15 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 		cmdName := req.Command
 		cmdArgs := append([]string(nil), req.Args...)
 		if cmdName != "" && len(cmdArgs) == 0 {
-			if _, lookErr := exec.LookPath(cmdName); lookErr != nil && strings.ContainsAny(cmdName, " \t;|&><") {
+			if resolved, lookErr := registry.LookPathUser(cmdName); lookErr == nil && resolved != "" {
+				cmdName = resolved
+			} else if strings.ContainsAny(cmdName, " \t;|&><") {
 				cmdArgs = []string{"-c", cmdName}
 				cmdName = shell
+			}
+		} else if cmdName != "" && !strings.ContainsRune(cmdName, os.PathSeparator) {
+			if resolved, lookErr := registry.LookPathUser(cmdName); lookErr == nil && resolved != "" {
+				cmdName = resolved
 			}
 		}
 		spawnCtx := d.LiveContext()
@@ -2674,6 +2809,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		var p struct {
 			ProviderID  string          `json:"providerId"`
 			AgentID     string          `json:"agentId"`
+			Agent       string          `json:"agent"`
 			SessionID   string          `json:"sessionId"`
 			ID          string          `json:"id"`
 			WorktreeID  string          `json:"worktreeId"`
@@ -2683,9 +2819,18 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			PaneID      string          `json:"paneId"`
 			LeafID      string          `json:"leafId"`
 			WindowID    string          `json:"windowId"`
+			Title       string          `json:"title"`
 			KeepOpen    bool            `json:"keepOpen"`
 			Cwd         string          `json:"cwd"`
+			StartupCwd  string          `json:"startupCwd"`
 			Shell       string          `json:"shell"`
+			Command     string          `json:"command"`
+			Args        []string        `json:"args"`
+			AgentArgs   []string        `json:"agentArgs"`
+			Prompt      string          `json:"prompt"`
+			AgentPrompt string          `json:"agentPrompt"`
+			LaunchCfg   map[string]any  `json:"launchConfig"`
+			LaunchPrefs map[string]any  `json:"launchPreferences"`
 			Env         json.RawMessage `json:"env"`
 			EnvToDelete []string        `json:"envToDelete"`
 			Cols        uint16          `json:"cols"`
@@ -2699,13 +2844,14 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err != nil {
 			return nil, err
 		}
-		agentID := firstNonEmptyTUI(p.ProviderID, p.AgentID)
+		agentID := firstNonEmptyTUI(p.ProviderID, p.AgentID, p.Agent)
 		cols, rows := normalizeDims(p.Cols, p.Rows)
 		sid := firstNonEmptyTUI(p.SessionID, p.ID)
 		if sid == "" {
 			sid = st.nextID("agent-pty")
 		}
-		wtID := firstNonEmptyTUI(p.WorktreeID, p.Worktree)
+		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.WorktreeID, p.Worktree))
+		cwd := d.resolveSessionWorktreeCwd(ctx, wtID, firstNonEmptyTUI(p.StartupCwd, p.Cwd))
 		hookURL := d.HookBaseURL()
 		hookToken := d.HookToken()
 		var spec *registry.LaunchSpec
@@ -2739,10 +2885,31 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		var cmdName string
 		var cmdArgs []string
-		if !p.InMemory && spec != nil && spec.Binary != "" {
-			if _, lookErr := exec.LookPath(spec.Binary); lookErr == nil {
-				cmdName = spec.Binary
-				cmdArgs = append([]string(nil), spec.Args...)
+		title := p.Title
+		if !p.InMemory {
+			if spec != nil && spec.Binary != "" {
+				if resolved, lookErr := registry.LookPathUser(spec.Binary); lookErr == nil && resolved != "" {
+					cmdName = resolved
+					cmdArgs = append([]string(nil), spec.Args...)
+				}
+			}
+			if cmdName == "" {
+				lc := p.LaunchCfg
+				if lc == nil {
+					lc = p.LaunchPrefs
+				}
+				var autoTitle string
+				cmdName, cmdArgs, autoTitle = d.resolveAgentTerminalLaunch(
+					agentID,
+					p.Command,
+					p.Args,
+					lc,
+					p.AgentArgs,
+					firstNonEmptyTUI(p.AgentPrompt, p.Prompt),
+				)
+				if title == "" {
+					title = autoTitle
+				}
 			}
 		}
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
@@ -2753,8 +2920,9 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			PaneKey:    p.PaneKey,
 			LeafID:     p.LeafID,
 			WindowID:   p.WindowID,
+			Title:      title,
 			KeepOpen:   p.KeepOpen,
-			Cwd:        p.Cwd,
+			Cwd:        cwd,
 			Shell:      p.Shell,
 			Command:    cmdName,
 			Args:       cmdArgs,
@@ -4012,6 +4180,9 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			Shell         string          `json:"shell"`
 			Command       string          `json:"command"`
 			Args          []string        `json:"args"`
+			AgentArgs     []string        `json:"agentArgs"`
+			AgentPrompt   string          `json:"agentPrompt"`
+			LaunchConfig  map[string]any  `json:"launchConfig"`
 			Env           json.RawMessage `json:"env"`
 			EnvToDelete   []string        `json:"envToDelete"`
 			Cwd           string          `json:"cwd"`
@@ -4036,6 +4207,33 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			tabID = st.nextID("tab")
 		}
 		leafID := st.nextID("leaf")
+		agentID := firstNonEmptyTUI(p.LaunchAgent, p.Agent)
+		cmdName := p.Command
+		cmdArgs := p.Args
+		title := p.Title
+		extraEnv := map[string]string{}
+		if !p.InMemory && (agentID != "" || cmdName != "") {
+			var autoTitle string
+			cmdName, cmdArgs, autoTitle = d.resolveAgentTerminalLaunch(
+				agentID,
+				p.Command,
+				p.Args,
+				p.LaunchConfig,
+				p.AgentArgs,
+				p.AgentPrompt,
+			)
+			if title == "" && autoTitle != "" {
+				title = autoTitle
+			}
+		}
+		if agentID != "" {
+			if hookURL := d.HookBaseURL(); hookURL != "" {
+				extraEnv["ORCA_HOOK_URL"] = hookURL
+			}
+			if hookToken := d.HookToken(); hookToken != "" {
+				extraEnv["ORCA_HOOK_TOKEN"] = hookToken
+			}
+		}
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
 			SessionID:  firstNonEmptyTUI(p.SessionID, p.ID),
 			WorktreeID: wtID,
@@ -4043,14 +4241,15 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			PaneKey:    tabID + ":" + leafID,
 			LeafID:     leafID,
 			WindowID:   p.WindowID,
-			Title:      p.Title,
+			Title:      title,
 			Shell:      p.Shell,
-			Command:    p.Command,
-			Args:       p.Args,
+			Command:    cmdName,
+			Args:       cmdArgs,
 			Env:        envList,
 			EnvDelete:  p.EnvToDelete,
+			ExtraEnv:   extraEnv,
 			Cwd:        cwd,
-			AgentID:    firstNonEmptyTUI(p.LaunchAgent, p.Agent),
+			AgentID:    agentID,
 			Cols:       p.Cols,
 			Rows:       p.Rows,
 			InMemory:   p.InMemory,
@@ -4058,7 +4257,6 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if err != nil {
 			return nil, err
 		}
-		title := p.Title
 		if title == "" {
 			title = "Terminal"
 		}

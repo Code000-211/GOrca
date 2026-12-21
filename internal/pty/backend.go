@@ -125,13 +125,46 @@ func NewDynamicExecSpawner() OptionsPTYSpawner {
 		if name == "" {
 			name = resolveDefaultShell()
 		}
+		env := buildSpawnEnv(opts)
+		if name != "" && !strings.ContainsRune(name, os.PathSeparator) {
+			if resolved := lookPathInEnv(name, env); resolved != "" {
+				name = resolved
+			}
+		}
 		cmd := exec.CommandContext(ctx, name, opts.Args...)
 		if opts.Cwd != "" {
 			cmd.Dir = opts.Cwd
 		}
-		cmd.Env = buildSpawnEnv(opts)
+		cmd.Env = env
 		return StartCommand(cmd, opts.Cols, opts.Rows)
 	}
+}
+
+func lookPathInEnv(name string, env []string) string {
+	var pathVal string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			pathVal = strings.TrimPrefix(kv, "PATH=")
+			break
+		}
+	}
+	if strings.TrimSpace(pathVal) == "" {
+		return ""
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			continue
+		}
+		cand := filepath.Join(dir, name)
+		fi, err := os.Stat(cand)
+		if err != nil || fi.IsDir() {
+			continue
+		}
+		if runtime.GOOS == "windows" || fi.Mode().Perm()&0o111 != 0 {
+			return cand
+		}
+	}
+	return ""
 }
 
 func resolveDefaultShell() string {
