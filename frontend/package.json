@@ -1,0 +1,11 @@
+{
+  "name": "@orca-go/desktop-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/adapter.test.mjs",
+    "build": "vite build --config vite.config.ts",
+    "dev": "vite --config vite.config.ts"
+  }
+}

@@ -1,0 +1,39 @@
+/* Wails v3 drag-region compatibility bridge for upstream Orca renderer.
+ * Maps Electron/Chromium `-webkit-app-region` CSS declarations, Tailwind
+ * arbitrary classes, and inline style rules across all 19 upstream renderer
+ * files to Wails v3's `--wails-draggable` custom property without modifying
+ * upstream/.
+ */
+
+[class*='[-webkit-app-region:drag]'] {
+  --wails-draggable: drag;
+}
+
+[class*='[-webkit-app-region:no-drag]'],
+[class*='[-webkit-app-region:initial]'] {
+  --wails-draggable: no-drag;
+}
+
+/* Inline React style fallback (complements the Vite build-time transform). */
+[style*='app-region: drag'],
+[style*='app-region:drag'] {
+  --wails-draggable: drag;
+}
+
+[style*='app-region: no-drag'],
+[style*='app-region:no-drag'],
+[style*='app-region: initial'],
+[style*='app-region:initial'] {
+  --wails-draggable: no-drag;
+}
+
+/* Upstream pinned home tab selector from PinnedHomeTabSlot.tsx. */
+[data-tab-id] {
+  --wails-draggable: no-drag;
+}
+
+/* Upstream rich markdown bubble & floating chrome controls. */
+.terminal-tab-strip,
+.panel-drag-handle {
+  --wails-draggable: no-drag;
+}
