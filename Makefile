@@ -4,7 +4,7 @@ GO ?= go
 GOFLAGS ?= $(if $(wildcard vendor),-mod=vendor,)
 LEAN ?= /root/.elan/bin/lean
 
-.PHONY: test vet fuzz-oracle build-oracle gen-contracts check-contracts verify-lean build-orcad build-orca build-desktop
+.PHONY: test vet fuzz-oracle build-oracle gen-contracts check-contracts verify-lean build-orcad build-orca build-desktop build-frontend
 
 test:
 	$(GO) test $(GOFLAGS) -race ./...
@@ -43,3 +43,6 @@ build-orca:
 
 build-desktop:
 	$(GO) build $(GOFLAGS) -tags desktop -o bin/orca-desktop ./cmd/orca-desktop
+
+build-frontend:
+	cd upstream && ./node_modules/.bin/vite build --config ../frontend/vite.config.ts

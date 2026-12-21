@@ -1,0 +1,534 @@
+package daemon
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/Code000-211/GORCA/internal/agent/acp"
+	"github.com/Code000-211/GORCA/internal/agent/approvals"
+	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/rpc"
+)
+
+func newTestAgentsOrchDaemon(t *testing.T) (*Daemon, *rpc.Router, context.Context) {
+	t.Helper()
+	ctx := context.Background()
+	dataRoot := t.TempDir()
+	sockDir, err := os.MkdirTemp("/tmp", "orca-ao-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	cfg := DefaultConfig(dataRoot)
+	cfg.SocketPath = filepath.Join(sockDir, "orcad.sock")
+	cfg.DisableWS = true
+	cfg.DisableRelay = true
+	cfg.UseMemoryKeyring = true
+	cfg.CheckLockOrder = true
+	cfg.MachineID = "test-ao-machine"
+
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Stop(context.Background()) })
+
+	r := rpc.NewRouter(rpc.RouterOptions{
+		RuntimeID:  "test-ao-runtime",
+		SourceID:   "orcad",
+		AppVersion: Version,
+	})
+	for _, method := range contracts.RPCMethods {
+		if method == "status.get" {
+			continue
+		}
+		r.Register(method, notImplementedHandler(method))
+	}
+	d.registerAgentsOrchDomainFacades(r)
+	return d, r, ctx
+}
+
+func aoCall(ctx context.Context, r *rpc.Router, method string, params any) contracts.RPCResponse {
+	var raw json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			panic(err)
+		}
+		raw = b
+	}
+	return r.HandleRPC(ctx, contracts.RPCRequest{
+		ID:     "ao-" + method,
+		Method: method,
+		Params: raw,
+	})
+}
+
+func aoCallOK(t *testing.T, ctx context.Context, r *rpc.Router, method string, params any) map[string]any {
+	t.Helper()
+	resp := aoCall(ctx, r, method, params)
+	if resp.OK == nil || !*resp.OK {
+		t.Fatalf("rpc %s failed unexpectedly: %+v", method, resp.Error)
+	}
+	var out map[string]any
+	if len(resp.Result) > 0 {
+		_ = json.Unmarshal(resp.Result, &out)
+	}
+	return out
+}
+
+func aoCallErrCode(t *testing.T, ctx context.Context, r *rpc.Router, method string, params any) string {
+	t.Helper()
+	resp := aoCall(ctx, r, method, params)
+	if resp.OK != nil && *resp.OK {
+		t.Fatalf("expected rpc %s to fail, got result: %s", method, string(resp.Result))
+	}
+	if resp.Error == nil {
+		t.Fatalf("expected error payload for %s", method)
+	}
+	return resp.Error.Code
+}
+
+var aoAssignedNamespaces = map[string]int{
+	"agent":                  7,
+	"agentSession":           69,
+	"agentSessionAttachment": 7,
+	"agentActivity":          5,
+	"agentHooks":             3,
+	"agentTeams":             2,
+	"agentCliUpdate":         9,
+	"orchestration":          65,
+	"preflight":              7,
+}
+
+func TestFacadeAgentsOrchAll174RegisteredAndNoNotImplemented(t *testing.T) {
+	_, r, ctx := newTestAgentsOrchDaemon(t)
+
+	counts := make(map[string]int)
+	var methods []string
+	for _, m := range contracts.RPCMethods {
+		ns, _, ok := strings.Cut(m, ".")
+		if !ok {
+			continue
+		}
+		if _, assigned := aoAssignedNamespaces[ns]; !assigned {
+			continue
+		}
+		counts[ns]++
+		methods = append(methods, m)
+	}
+
+	if len(methods) != 174 {
+		t.Fatalf("expected 174 catalog methods across 9 namespaces, got %d", len(methods))
+	}
+	for ns, want := range aoAssignedNamespaces {
+		if got := counts[ns]; got != want {
+			t.Fatalf("namespace %s: expected %d methods, got %d", ns, want, got)
+		}
+	}
+
+	for _, method := range methods {
+		resp := aoCall(ctx, r, method, nil)
+		if resp.OK != nil && *resp.OK {
+			continue
+		}
+		if resp.Error == nil {
+			t.Fatalf("method %s failed with nil error", method)
+		}
+		if resp.Error.Code == "method_not_found" {
+			t.Fatalf("method %s is NOT registered (method_not_found)", method)
+		}
+		if resp.Error.Code == "not_implemented" {
+			t.Fatalf("method %s fell back to not_implemented!", method)
+		}
+	}
+}
+
+func TestFacadeAgentsOrchAgentsHooksTeamsCliPreflight(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+
+	// agent.list includes registry (9), ACP dialects (22), structured drivers (3).
+	listRes := aoCallOK(t, ctx, r, "agent.list", nil)
+	if int(listRes["count"].(float64)) != d.agentRegistry.Count() {
+		t.Fatalf("agent.list count mismatch: got %v want %d", listRes["count"], d.agentRegistry.Count())
+	}
+	if int(listRes["acpDialectCount"].(float64)) != len(acp.AllAgentIDs()) || len(acp.AllAgentIDs()) != 22 {
+		t.Fatalf("expected 22 ACP dialects, got %v", listRes["acpDialectCount"])
+	}
+
+	// agent.show resolves registry, ACP, and structured drivers; rejects unknown.
+	aoCallOK(t, ctx, r, "agent.show", map[string]any{"id": "amp"})
+	aoCallOK(t, ctx, r, "agent.show", map[string]any{"id": "gemini"})
+	aoCallOK(t, ctx, r, "agent.show", map[string]any{"id": "claude"})
+	aoCallOK(t, ctx, r, "agent.show", map[string]any{"id": "codex"})
+	aoCallOK(t, ctx, r, "agent.show", map[string]any{"id": "pi"})
+	aoCallErrCode(t, ctx, r, "agent.show", map[string]any{"id": "does-not-exist"})
+
+	// agent.launch -> launchReplay -> send -> read (timeout safe) -> wait.
+	launched := aoCallOK(t, ctx, r, "agent.launch", map[string]any{
+		"agent":     "claude",
+		"sessionId": "ag-1",
+		"paneKey":   "pane-1",
+	})
+	launchID := launched["launchId"].(string)
+	if launched["spawned"] != true {
+		t.Fatalf("expected spawned=true, got %+v", launched)
+	}
+	aoCallOK(t, ctx, r, "agent.launchReplay", map[string]any{"launchId": launchID})
+	aoCallOK(t, ctx, r, "agent.send", map[string]any{"sessionId": "ag-1", "data": "hello"})
+	readRes := aoCallOK(t, ctx, r, "agent.read", map[string]any{"sessionId": "ag-1", "timeoutMs": 30})
+	if readRes["sessionId"] != "ag-1" {
+		t.Fatalf("unexpected agent.read result: %+v", readRes)
+	}
+
+	// agentActivity.mark -> agent.wait wakes up -> setRead -> orchestration -> clear.
+	waitDone := make(chan map[string]any, 1)
+	go func() {
+		waitDone <- aoCallOK(t, ctx, r, "agent.wait", map[string]any{"paneKey": "pane-1", "states": []string{"idle"}, "timeoutMs": 2000})
+	}()
+	aoCallOK(t, ctx, r, "agentActivity.mark", map[string]any{"paneKey": "pane-1", "providerId": "claude", "state": "idle", "incarnationId": launched["incarnationId"]})
+	wres := <-waitDone
+	if wres["matched"] != true {
+		t.Fatalf("expected agent.wait matched=true, got %+v", wres)
+	}
+	aoCallOK(t, ctx, r, "agentActivity.marks", nil)
+	aoCallOK(t, ctx, r, "agentActivity.setRead", map[string]any{"paneKey": "pane-1", "read": true})
+	aoCallOK(t, ctx, r, "agentActivity.orchestration", nil)
+	aoCallOK(t, ctx, r, "agentActivity.clear", map[string]any{"paneKey": "pane-1", "incarnationId": launched["incarnationId"]})
+
+	// agentHooks.*
+	hs := aoCallOK(t, ctx, r, "agentHooks.status", map[string]any{"claudeVersion": "2.0.0", "homeDir": t.TempDir(), "scriptDir": t.TempDir()})
+	cl := hs["claude"].(map[string]any)
+	if uint64(cl["permissionHoldMs"].(float64)) != approvals.HoldBudgetMs {
+		t.Fatalf("expected HoldBudgetMs=%d, got %v", approvals.HoldBudgetMs, cl["permissionHoldMs"])
+	}
+	home := t.TempDir()
+	pol := aoCallOK(t, ctx, r, "agentHooks.getClaudeSideloadPolicy", map[string]any{"configDir": home, "defaultHome": home, "mode": "deny"})
+	if pol["defaultHomeRefused"] != true {
+		t.Fatalf("expected defaultHomeRefused=true when configDir==defaultHome")
+	}
+	wsl := aoCallOK(t, ctx, r, "agentHooks.prepareCodexForWslPane", map[string]any{"paneKey": "pane-wsl", "wslDistro": "Ubuntu"})
+	if wsl["prepared"] != true {
+		t.Fatalf("expected prepared=true, got %+v", wsl)
+	}
+
+	// agentTeams.*
+	team := aoCallOK(t, ctx, r, "agentTeams.prepareLaunch", map[string]any{
+		"teamId": "team-1",
+		"members": []map[string]any{
+			{"agent": "claude"},
+			{"agent": "gemini"},
+			{"agent": "codex"},
+			{"agent": "pi"},
+		},
+	})
+	if len(team["members"].([]any)) != 4 {
+		t.Fatalf("expected 4 team members, got %+v", team)
+	}
+	aoCallOK(t, ctx, r, "agentTeams.tmuxCompat", nil)
+
+	// agentCliUpdate.* consent fail-closed & offline receipts
+	aoCallOK(t, ctx, r, "agentCliUpdate.consentSet", map[string]any{"mode": "deny"})
+	if c := aoCallOK(t, ctx, r, "agentCliUpdate.consentGet", nil); c["mode"] != "deny" {
+		t.Fatalf("expected deny consent, got %+v", c)
+	}
+	if code := aoCallErrCode(t, ctx, r, "agentCliUpdate.run", map[string]any{"agent": "claude"}); code != contracts.ErrUnauthorized.Error() {
+		t.Fatalf("expected unauthorized on denied consent, got %s", code)
+	}
+	aoCallOK(t, ctx, r, "agentCliUpdate.consentSet", map[string]any{"mode": "allow"})
+	aoCallOK(t, ctx, r, "agentCliUpdate.check", map[string]any{"agents": []string{"claude", "gemini"}})
+	aoCallOK(t, ctx, r, "agentCliUpdate.autoPlan", nil)
+	aoCallOK(t, ctx, r, "agentCliUpdate.autoRun", map[string]any{"agents": []string{"claude"}})
+	if res := aoCallOK(t, ctx, r, "agentCliUpdate.autoResult", nil); res["result"] == nil {
+		t.Fatalf("expected non-nil autoResult")
+	}
+	if rcs := aoCallOK(t, ctx, r, "agentCliUpdate.autoReceipts", nil); int(rcs["count"].(float64)) == 0 {
+		t.Fatalf("expected persisted receipts")
+	}
+	aoCallOK(t, ctx, r, "agentCliUpdate.subscribe", nil)
+
+	// preflight.*
+	pf := aoCallOK(t, ctx, r, "preflight.check", nil)
+	if int(pf["acpDialectCount"].(float64)) != 22 {
+		t.Fatalf("expected acpDialectCount=22, got %v", pf["acpDialectCount"])
+	}
+	aoCallOK(t, ctx, r, "preflight.detectAgents", nil)
+	aoCallOK(t, ctx, r, "preflight.installedAgents", nil)
+	aoCallOK(t, ctx, r, "preflight.refreshAgents", nil)
+	models := aoCallOK(t, ctx, r, "preflight.agentModels", nil)
+	if int(models["count"].(float64)) < 25 {
+		t.Fatalf("expected rich model catalog across structured + 22 ACP + registry, got %v", models["count"])
+	}
+	aoCallOK(t, ctx, r, "preflight.detectRemoteAgents", map[string]any{"hostId": "remote-1"})
+	aoCallOK(t, ctx, r, "preflight.detectRemoteWindowsTerminalCapabilities", map[string]any{"hostId": "local"})
+}
+
+func TestFacadeAgentsOrchSessionAndAttachments(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+
+	aoCallOK(t, ctx, r, "agentSession.create", map[string]any{"sessionId": "s1", "agent": "claude", "title": "First", "worktreeId": "wt-1"})
+	aoCallOK(t, ctx, r, "agentSession.createSupport", nil)
+	aoCallOK(t, ctx, r, "agentSession.ensure", map[string]any{"sessionId": "s1"})
+	found := aoCallOK(t, ctx, r, "agentSession.find", map[string]any{"worktreeId": "wt-1"})
+	if int(found["count"].(float64)) != 1 {
+		t.Fatalf("expected 1 session in wt-1, got %+v", found)
+	}
+
+	s1 := aoCallOK(t, ctx, r, "agentSession.send", map[string]any{"sessionId": "s1", "text": "Implement the parser"})
+	seq1 := uint64(s1["seq"].(float64))
+	rec1 := aoCallOK(t, ctx, r, "agentSession.sendRecorded", map[string]any{"sessionId": "s1", "recordedKey": "k-1", "text": "Unique turn"})
+	rec2 := aoCallOK(t, ctx, r, "agentSession.sendRecorded", map[string]any{"sessionId": "s1", "recordedKey": "k-1", "text": "Unique turn"})
+	if rec2["duplicate"] != true || rec2["seq"] != rec1["seq"] {
+		t.Fatalf("expected idempotent sendRecorded duplicate, got %+v vs %+v", rec1, rec2)
+	}
+
+	aoCallOK(t, ctx, r, "agentSession.history", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.item", map[string]any{"sessionId": "s1", "seq": seq1})
+	aoCallOK(t, ctx, r, "agentSession.earlierOperations", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.conversationOutline", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.conversationCommand", map[string]any{"sessionId": "s1", "command": "/goal", "args": "ship it"})
+	aoCallOK(t, ctx, r, "agentSession.commands", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.agents", nil)
+	aoCallOK(t, ctx, r, "agentSession.modelCatalog", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.setOption", map[string]any{"sessionId": "s1", "key": "model", "value": "claude-sonnet-4-5"})
+	aoCallOK(t, ctx, r, "agentSession.options", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.setTargetSelection", map[string]any{"sessionId": "s1", "worktreeId": "wt-1", "cwd": "/tmp"})
+	aoCallOK(t, ctx, r, "agentSession.signInEnv", map[string]any{"agent": "gemini"})
+	aoCallOK(t, ctx, r, "agentSession.accountUsage", nil)
+	aoCallOK(t, ctx, r, "agentSession.acknowledgeAttention", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.liveTextShown", map[string]any{"sessionId": "s1", "text": "hi", "seq": 1})
+	aoCallOK(t, ctx, r, "agentSession.threadGoal", map[string]any{"sessionId": "s1"})
+	tc := aoCallOK(t, ctx, r, "agentSession.toolCaller", map[string]any{"sessionId": "s1", "checkTool": "Write"})
+	if tc["decision"].(map[string]any)["Allow"] != false {
+		t.Fatalf("expected look-around Write denied, got %+v", tc)
+	}
+	bg := aoCallOK(t, ctx, r, "agentSession.backgroundCommand", map[string]any{"sessionId": "s1", "op": "start", "command": "go test"})
+	aoCallOK(t, ctx, r, "agentSession.backgroundCommand", map[string]any{"sessionId": "s1", "op": "stop", "id": bg["id"]})
+
+	// Hold + queued messages lifecycle.
+	hold := aoCallOK(t, ctx, r, "agentSession.hold", map[string]any{"sessionId": "s1", "reason": "editing"})
+	q1 := aoCallOK(t, ctx, r, "agentSession.send", map[string]any{"sessionId": "s1", "text": "queued 1"})
+	q2 := aoCallOK(t, ctx, r, "agentSession.send", map[string]any{"sessionId": "s1", "text": "queued 2"})
+	m1 := q1["message"].(map[string]any)["id"].(string)
+	m2 := q2["message"].(map[string]any)["id"].(string)
+	aoCallOK(t, ctx, r, "agentSession.queuedMessageUpdate", map[string]any{"sessionId": "s1", "messageId": m1, "content": "queued 1 edited"})
+	aoCallOK(t, ctx, r, "agentSession.queuedMessageMove", map[string]any{"sessionId": "s1", "messageId": m2, "toIndex": 0})
+	aoCallOK(t, ctx, r, "agentSession.queuedMessageEditHold", map[string]any{"sessionId": "s1", "messageId": m2, "held": true})
+	aoCallErrCode(t, ctx, r, "agentSession.queuedMessageSend", map[string]any{"sessionId": "s1", "messageId": m2})
+	aoCallOK(t, ctx, r, "agentSession.queuedMessageEditHold", map[string]any{"sessionId": "s1", "messageId": m2, "held": false})
+	aoCallOK(t, ctx, r, "agentSession.queuedMessageSend", map[string]any{"sessionId": "s1", "messageId": m2})
+	aoCallOK(t, ctx, r, "agentSession.queuedMessagesSendAll", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.queuedMessagesResume", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.release", map[string]any{"sessionId": "s1", "holdId": hold["holdId"]})
+
+	// Approval enforcement delegates strictly to T-09 ApprovalBook.
+	if err := d.Approvals().Register(contracts.ApprovalHold{ID: "ah-person", BoundIncarnation: 1, PersonOnly: true}); err != nil {
+		t.Fatalf("register personOnly hold: %v", err)
+	}
+	if code := aoCallErrCode(t, ctx, r, "agentSession.respondToApproval", map[string]any{"id": "ah-person", "currentIncarnation": 1, "decision": "allow"}); code != contracts.ErrPersonOnly.Error() {
+		t.Fatalf("expected person_only refusal, got %s", code)
+	}
+	aoCallOK(t, ctx, r, "agentSession.respondToApproval", map[string]any{"id": "ah-person", "currentIncarnation": 1, "decision": "deny"})
+	if code := aoCallErrCode(t, ctx, r, "agentSession.respondToApproval", map[string]any{"id": "ah-person", "currentIncarnation": 1, "decision": "deny"}); code != contracts.ErrAlreadyReplied.Error() {
+		t.Fatalf("expected already_replied, got %s", code)
+	}
+
+	// Checkpoints, rewind, rename, regenerateName, reveal, misc lifecycle.
+	cp := aoCallOK(t, ctx, r, "agentSession.rewindCheckpoint", map[string]any{"sessionId": "s1", "checkpointId": "cp-1", "label": "before"})
+	aoCallOK(t, ctx, r, "agentSession.rewind", map[string]any{"sessionId": "s1", "checkpointId": cp["id"]})
+	aoCallOK(t, ctx, r, "agentSession.rename", map[string]any{"sessionId": "s1", "title": "Renamed"})
+	aoCallOK(t, ctx, r, "agentSession.regenerateName", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.reveal", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.approveAutoReviewDenial", map[string]any{"sessionId": "s1", "denialId": "den-1"})
+	aoCallOK(t, ctx, r, "agentSession.skipAsyncQuestions", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.currentRequests", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.continuationContext", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.continueInterrupted", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.cancel", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.handoffStatus", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.mcp", nil)
+	aoCallOK(t, ctx, r, "agentSession.mcpAppSetModelContext", map[string]any{"sessionId": "s1", "context": map[string]any{"k": "v"}})
+	aoCallOK(t, ctx, r, "agentSession.cancelUsageLimitContinue", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.resumeUsageLimitContinue", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.restartResumable", nil)
+	aoCallOK(t, ctx, r, "agentSession.restartResumableDismiss", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.restartResume", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.restartContinue", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.restartLaunchSettled", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.sleepWorkspace", map[string]any{"worktreeId": "wt-1"})
+	sub := aoCallOK(t, ctx, r, "agentSession.subscribe", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.subscribeAvailability", nil)
+	aoCallOK(t, ctx, r, "agentSession.subscribeStatus", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.subscribeTurnCompletions", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.unsubscribe", map[string]any{"subscriptionId": sub["subscriptionId"]})
+
+	// agentSessionAttachment.* chunked upload, UTF-8 safe readTextChunk, stream, abort, visual.
+	upl := aoCallOK(t, ctx, r, "agentSessionAttachment.uploadStart", map[string]any{"sessionId": "s1", "name": "notes.txt", "mimeType": "text/plain"})
+	uid := upl["uploadId"].(string)
+	aoCallOK(t, ctx, r, "agentSessionAttachment.uploadAppend", map[string]any{"uploadId": uid, "text": "héllo "})
+	aoCallOK(t, ctx, r, "agentSessionAttachment.uploadAppend", map[string]any{"uploadId": uid, "dataBase64": base64.StdEncoding.EncodeToString([]byte("world 🌍"))})
+	att := aoCallOK(t, ctx, r, "agentSessionAttachment.uploadCommit", map[string]any{"uploadId": uid})
+	aid := att["id"].(string)
+	readAtt := aoCallOK(t, ctx, r, "agentSessionAttachment.read", map[string]any{"sessionId": "s1", "attachmentId": aid})
+	if readAtt["dataBase64"] == "" {
+		t.Fatalf("expected non-empty attachment bytes")
+	}
+	ch1 := aoCallOK(t, ctx, r, "agentSessionAttachment.readTextChunk", map[string]any{"sessionId": "s1", "attachmentId": aid, "offset": 0, "limit": 2})
+	if ch1["text"].(string) != "h" {
+		t.Fatalf("expected UTF-8 safe split 'h' without splitting 'é', got %q", ch1["text"])
+	}
+	aoCallOK(t, ctx, r, "agentSession.readVisual", map[string]any{"sessionId": "s1", "attachmentId": aid})
+	aoCallOK(t, ctx, r, "agentSession.readVisualImage", map[string]any{"sessionId": "s1", "attachmentId": aid})
+
+	uplAbort := aoCallOK(t, ctx, r, "agentSessionAttachment.uploadStart", map[string]any{"sessionId": "s1", "name": "tmp.bin"})
+	aoCallOK(t, ctx, r, "agentSessionAttachment.uploadAbort", map[string]any{"uploadId": uplAbort["uploadId"]})
+	aoCallOK(t, ctx, r, "agentSessionAttachment.uploadStream", map[string]any{"sessionId": "s1", "name": "stream.txt", "text": "fast"})
+	aoCallErrCode(t, ctx, r, "agentSessionAttachment.uploadStream", map[string]any{"sessionId": "../escape", "name": "bad.txt", "text": "x"})
+
+	aoCallOK(t, ctx, r, "agentSession.close", map[string]any{"sessionId": "s1"})
+	aoCallOK(t, ctx, r, "agentSession.delete", map[string]any{"sessionId": "s1"})
+}
+
+func TestFacadeAgentsOrchOrchestrationLifecycle(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+
+	// Runs & T-08 catch-up epoch idempotency.
+	run := aoCallOK(t, ctx, r, "orchestration.runCreate", map[string]any{"id": "run-1", "title": "Wave", "epoch": 1})
+	if run["id"] != "run-1" {
+		t.Fatalf("unexpected run: %+v", run)
+	}
+	aoCallErrCode(t, ctx, r, "orchestration.run", map[string]any{"id": "run-stale", "epoch": 1})
+	aoCallOK(t, ctx, r, "orchestration.runCurrent", nil)
+	aoCallOK(t, ctx, r, "orchestration.runList", nil)
+	aoCallOK(t, ctx, r, "orchestration.runUse", map[string]any{"runId": "run-1"})
+
+	// Tasks & T-08 FSM + dispatch tokens.
+	aoCallOK(t, ctx, r, "orchestration.taskCreate", map[string]any{"id": "t-1", "runId": "run-1", "title": "Build", "status": "ready"})
+	tok := aoCallOK(t, ctx, r, "orchestration.dispatch", map[string]any{"taskId": "t-1", "epoch": 2, "consume": true})
+	aoCallOK(t, ctx, r, "orchestration.dispatchShow", map[string]any{"token": tok["token"]})
+	aoCallOK(t, ctx, r, "orchestration.taskUpdate", map[string]any{"taskId": "t-1", "status": "completed"})
+	// Terminal task cannot transition back to ready.
+	aoCallErrCode(t, ctx, r, "orchestration.taskUpdate", map[string]any{"taskId": "t-1", "status": "ready"})
+	aoCallOK(t, ctx, r, "orchestration.taskList", map[string]any{"runId": "run-1"})
+	chk := aoCallOK(t, ctx, r, "orchestration.check", nil)
+	if chk["convergenceName"] != "allDone" {
+		t.Fatalf("expected allDone convergence, got %+v", chk)
+	}
+	aoCallOK(t, ctx, r, "orchestration.reset", nil)
+
+	// Gates (single-resolution invariant).
+	aoCallOK(t, ctx, r, "orchestration.gateCreate", map[string]any{"id": "g-1", "runId": "run-1", "title": "Review"})
+	aoCallOK(t, ctx, r, "orchestration.gateList", map[string]any{"runId": "run-1"})
+	aoCallOK(t, ctx, r, "orchestration.gateResolve", map[string]any{"gateId": "g-1", "status": "approved"})
+	aoCallErrCode(t, ctx, r, "orchestration.gateResolve", map[string]any{"gateId": "g-1", "status": "rejected"})
+
+	// Approvals fail-closed on invalid decision.
+	if err := d.Approvals().Register(contracts.ApprovalHold{ID: "oh-1", BoundIncarnation: 2}); err != nil {
+		t.Fatalf("register approval hold: %v", err)
+	}
+	aoCallErrCode(t, ctx, r, "orchestration.approvalAnswer", map[string]any{"id": "oh-1", "currentIncarnation": 2, "decision": "maybe"})
+	aoCallErrCode(t, ctx, r, "orchestration.approvalAnswer", map[string]any{"id": "oh-1", "currentIncarnation": 1, "decision": "allow"})
+	aoCallOK(t, ctx, r, "orchestration.approvalAnswer", map[string]any{"id": "oh-1", "currentIncarnation": 2, "decision": "allow"})
+
+	// Messaging, ask/reply, brief, identity, party, peerMail.
+	aoCallOK(t, ctx, r, "orchestration.send", map[string]any{"from": "lead", "to": "w1", "body": "ping"})
+	req := aoCallOK(t, ctx, r, "orchestration.ask", map[string]any{"from": "lead", "to": "w1", "prompt": "ready?"})
+	aoCallOK(t, ctx, r, "orchestration.requestShow", map[string]any{"requestId": req["id"]})
+	aoCallOK(t, ctx, r, "orchestration.reply", map[string]any{"requestId": req["id"], "reply": "yes"})
+	aoCallErrCode(t, ctx, r, "orchestration.reply", map[string]any{"requestId": req["id"], "reply": "duplicate"})
+	aoCallOK(t, ctx, r, "orchestration.inbox", map[string]any{"to": "lead"})
+	aoCallOK(t, ctx, r, "orchestration.brief", nil)
+	aoCallOK(t, ctx, r, "orchestration.callerShow", nil)
+	addr := aoCallOK(t, ctx, r, "orchestration.sessionAddress", map[string]any{"sessionId": "s-lead"})
+	aoCallOK(t, ctx, r, "orchestration.partyOpen", map[string]any{"address": addr["address"], "sessionId": "s-lead"})
+	aoCallOK(t, ctx, r, "orchestration.partyLocation", map[string]any{"address": addr["address"]})
+	pm := aoCallOK(t, ctx, r, "orchestration.peerMailDeliver", map[string]any{"to": "peer-1", "payload": "hi"})
+	aoCallOK(t, ctx, r, "orchestration.peerMailPull", map[string]any{"to": "peer-1"})
+	aoCallOK(t, ctx, r, "orchestration.peerMailAck", map[string]any{"id": pm["id"]})
+	pm2 := aoCallOK(t, ctx, r, "orchestration.peerMailDeliver", map[string]any{"to": "peer-2", "payload": "bye"})
+	aoCallOK(t, ctx, r, "orchestration.peerMailReturn", map[string]any{"id": pm2["id"], "reason": "offline"})
+
+	// Workers & dock lifecycle.
+	w := aoCallOK(t, ctx, r, "orchestration.workerStart", map[string]any{"id": "w-1", "runId": "run-1", "sessionId": "s-lead", "agent": "claude"})
+	wid := w["id"].(string)
+	aoCallOK(t, ctx, r, "orchestration.sessionWorkers", map[string]any{"sessionId": "s-lead"})
+	aoCallOK(t, ctx, r, "orchestration.workerList", map[string]any{"runId": "run-1"})
+	aoCallOK(t, ctx, r, "orchestration.workerShow", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerTerminalUserInput", map[string]any{"workerId": wid, "data": "ls\n"})
+	aoCallOK(t, ctx, r, "orchestration.workerRead", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerTranscript", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerChatTouch", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerRetain", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerKeepOpen", map[string]any{"workerId": wid, "keepOpen": true})
+	aoCallOK(t, ctx, r, "orchestration.workerDockResult", map[string]any{"workerId": wid, "result": map[string]any{"ok": true}})
+	aoCallOK(t, ctx, r, "orchestration.workerDockRead", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerDockAcknowledge", map[string]any{"workerId": wid})
+	wsub := aoCallOK(t, ctx, r, "orchestration.workerApprovalsSubscribe", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerApprovalsUnsubscribe", map[string]any{"subscriptionId": wsub["subscriptionId"]})
+	aoCallOK(t, ctx, r, "orchestration.workerDockSubscribe", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerStop", map[string]any{"workerId": wid})
+	// Retained & keepOpen worker must NOT be auto-closed.
+	if ac := aoCallOK(t, ctx, r, "orchestration.workerAutoClose", nil); int(ac["count"].(float64)) != 0 {
+		t.Fatalf("expected retained worker protected from autoClose, got %+v", ac)
+	}
+	aoCallOK(t, ctx, r, "orchestration.workerRelease", map[string]any{"workerId": wid})
+	aoCallOK(t, ctx, r, "orchestration.workerKeepOpen", map[string]any{"workerId": wid, "keepOpen": false})
+	if ac := aoCallOK(t, ctx, r, "orchestration.workerAutoClose", nil); int(ac["count"].(float64)) != 1 {
+		t.Fatalf("expected released stopped worker auto-closed, got %+v", ac)
+	}
+
+	// Federation lifecycle.
+	fed := aoCallOK(t, ctx, r, "orchestration.federationImport", map[string]any{"id": "fed-1", "hostId": "peer-a", "runId": "run-1"})
+	fid := fed["id"].(string)
+	aoCallOK(t, ctx, r, "orchestration.federationAttachStart", map[string]any{"id": fid})
+	aoCallOK(t, ctx, r, "orchestration.federationShow", map[string]any{"id": fid})
+	aoCallOK(t, ctx, r, "orchestration.federationRead", map[string]any{"id": fid})
+	aoCallOK(t, ctx, r, "orchestration.federationReadOutput", map[string]any{"id": fid})
+	aoCallOK(t, ctx, r, "orchestration.federationPull", map[string]any{"afterSeq": 0})
+	aoCallOK(t, ctx, r, "orchestration.federationAck", map[string]any{"id": fid, "seq": 5})
+	aoCallOK(t, ctx, r, "orchestration.federationRetain", map[string]any{"id": fid})
+	aoCallOK(t, ctx, r, "orchestration.federationRelease", map[string]any{"id": fid})
+	aoCallOK(t, ctx, r, "orchestration.federationStop", map[string]any{"id": fid})
+	aoCallOK(t, ctx, r, "orchestration.federationFleetSnapshot", nil)
+
+	aoCallOK(t, ctx, r, "orchestration.runShow", map[string]any{"runId": "run-1"})
+	aoCallOK(t, ctx, r, "orchestration.runStop", map[string]any{"runId": "run-1"})
+	aoCallOK(t, ctx, r, "orchestration.peerRunCancel", map[string]any{"runId": "run-1"})
+}
+
+func TestFacadeAgentsOrchConcurrentAccess(t *testing.T) {
+	_, r, ctx := newTestAgentsOrchDaemon(t)
+	aoCallOK(t, ctx, r, "agentSession.create", map[string]any{"sessionId": "conc-s", "agent": "claude"})
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				_ = aoCall(ctx, r, "agentSession.send", map[string]any{"sessionId": "conc-s", "text": fmt.Sprintf("msg-%d-%d", id, j)})
+				_ = aoCall(ctx, r, "agentActivity.mark", map[string]any{"paneKey": fmt.Sprintf("pane-%d", id), "state": "working"})
+				_ = aoCall(ctx, r, "orchestration.send", map[string]any{"from": "g", "to": "inbox", "body": fmt.Sprintf("%d-%d", id, j)})
+				_ = aoCall(ctx, r, "agentCliUpdate.consentGet", nil)
+				_ = aoCall(ctx, r, "preflight.agentModels", map[string]any{"agent": "claude"})
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	hist := aoCallOK(t, ctx, r, "agentSession.history", map[string]any{"sessionId": "conc-s"})
+	if int(hist["count"].(float64)) != 40 {
+		t.Fatalf("expected 40 concurrent events preserved in journal, got %v", hist["count"])
+	}
+}

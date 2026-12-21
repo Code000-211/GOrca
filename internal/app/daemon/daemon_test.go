@@ -436,6 +436,9 @@ func TestAll1367CatalogMethodsRoutableZeroMethodNotFound(t *testing.T) {
 		if resp.Error != nil && resp.Error.Code == contracts.ErrMethodNotFound.Error() {
 			t.Fatalf("catalog method %q returned method_not_found!", method)
 		}
+		if resp.Error != nil && resp.Error.Code == "not_implemented" {
+			t.Fatalf("catalog method %q returned not_implemented!", method)
+		}
 	}
 
 	if len(seenNS) != contracts.RPCNamespaceCount {

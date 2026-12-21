@@ -114,9 +114,10 @@ func TestRPCFullCatalogRoutabilityAndMobileAllowlist(t *testing.T) {
 		t.Fatalf("smoke status.get failed: %+v", smokeResp.Error)
 	}
 
-	// Verify ALL 1,367 RPC methods across 79 namespaces are registered and routable
-	// (zero method_not_found responses).
+	// Verify ALL 1,367 RPC methods across 79 namespaces are live-wired
+	// (zero method_not_found and zero not_implemented responses).
 	var missingMethods []string
+	var notImplMethods []string
 	for _, method := range contracts.RPCMethods {
 		resp := d.Router().Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeLocal}, contracts.RPCRequest{
 			ID:     "parity-" + method,
@@ -126,10 +127,17 @@ func TestRPCFullCatalogRoutabilityAndMobileAllowlist(t *testing.T) {
 		if resp.Error != nil && resp.Error.Code == contracts.ErrMethodNotFound.Error() {
 			missingMethods = append(missingMethods, method)
 		}
+		if resp.Error != nil && resp.Error.Code == "not_implemented" {
+			notImplMethods = append(notImplMethods, method)
+		}
 	}
 	if len(missingMethods) > 0 {
 		t.Fatalf("%d/%d RPC methods returned method_not_found; first 10: %v",
 			len(missingMethods), len(contracts.RPCMethods), missingMethods[:min(10, len(missingMethods))])
+	}
+	if len(notImplMethods) > 0 {
+		t.Fatalf("%d/%d RPC methods returned not_implemented; first 10: %v",
+			len(notImplMethods), len(contracts.RPCMethods), notImplMethods[:min(10, len(notImplMethods))])
 	}
 
 	// Verify ALL 649 mobile routes in rpc.MOBILE_RPC_METHOD_ALLOWLIST match contracts.MobileRPCMethodRoutes.

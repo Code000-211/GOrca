@@ -115,12 +115,42 @@ func (r *wailsRuntime) Quit() {
 	}
 }
 
-func (r *wailsRuntime) Dialogs() DialogService            { return r.dialogs }
-func (r *wailsRuntime) Clipboard() ClipboardService       { return r.clip }
-func (r *wailsRuntime) Notifications() NotificationService { return r.notify }
-func (r *wailsRuntime) External() ExternalOpener          { return r.ext }
-func (r *wailsRuntime) Menus() MenuBuilder                { return r.menus }
-func (r *wailsRuntime) Tray() TrayController              { return r.trays }
+func (r *wailsRuntime) Dialogs() DialogService {
+	if r.dialogs == nil {
+		return nil
+	}
+	return r.dialogs
+}
+func (r *wailsRuntime) Clipboard() ClipboardService {
+	if r.clip == nil {
+		return nil
+	}
+	return r.clip
+}
+func (r *wailsRuntime) Notifications() NotificationService {
+	if r.notify == nil {
+		return nil
+	}
+	return r.notify
+}
+func (r *wailsRuntime) External() ExternalOpener {
+	if r.ext == nil {
+		return nil
+	}
+	return r.ext
+}
+func (r *wailsRuntime) Menus() MenuBuilder {
+	if r.menus == nil {
+		return nil
+	}
+	return r.menus
+}
+func (r *wailsRuntime) Tray() TrayController {
+	if r.trays == nil {
+		return nil
+	}
+	return r.trays
+}
 
 type wailsWindow struct {
 	key string
@@ -289,6 +319,9 @@ func (t *wailsTray) SetTray(spec TraySpec) error {
 }
 
 func (t *wailsTray) Destroy() {
+	if t == nil || t.runtime == nil {
+		return
+	}
 	t.runtime.mu.Lock()
 	tray := t.runtime.tray
 	t.runtime.tray = nil

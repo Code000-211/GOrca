@@ -1,0 +1,392 @@
+package daemon
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/integrations/webhooks"
+)
+
+var assignedIntegrationNamespaces = map[string]int{
+	"github":       55,
+	"gitlab":       22,
+	"bitbucket":    3,
+	"hostedReview": 5,
+	"linear":       43,
+	"jira":         28,
+	"google":       44,
+	"webhooks":     11,
+	"linkPreview":  2,
+	"connector":    9,
+}
+
+func newTestIntegrationsDaemon(t *testing.T) (context.Context, *Daemon) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+
+	sockDir, err := os.MkdirTemp("/tmp", "orca-int-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	cfg := DefaultConfig(t.TempDir())
+	cfg.SocketPath = filepath.Join(sockDir, "orcad.sock")
+	cfg.DisableWS = true
+	cfg.DisableRelay = true
+	cfg.UseMemoryKeyring = true
+	cfg.CheckLockOrder = true
+	cfg.MachineID = "test-integrations-machine"
+
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Stop(context.Background()) })
+
+	d.registerIntegrationsDomainFacades(d.Router())
+	return ctx, d
+}
+
+func callIntegrationRPC(ctx context.Context, d *Daemon, method string, params any) contracts.RPCResponse {
+	var raw json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			panic(err)
+		}
+		raw = b
+	}
+	return d.Router().HandleRPC(ctx, contracts.RPCRequest{
+		ID:     "int-" + method,
+		Method: method,
+		Params: raw,
+	})
+}
+
+func mustIntegrationOK(t *testing.T, ctx context.Context, d *Daemon, method string, params any) map[string]any {
+	t.Helper()
+	resp := callIntegrationRPC(ctx, d, method, params)
+	if resp.OK == nil || !*resp.OK {
+		t.Fatalf("rpc %s failed unexpectedly: %+v", method, resp.Error)
+	}
+	var out map[string]any
+	if len(resp.Result) > 0 {
+		_ = json.Unmarshal(resp.Result, &out)
+	}
+	return out
+}
+
+func TestFacadeIntegrationsAll222MethodsRegisteredNoNotImplemented(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+
+	counts := make(map[string]int)
+	total := 0
+	for _, method := range contracts.RPCMethods {
+		ns := strings.SplitN(method, ".", 2)[0]
+		if _, ok := assignedIntegrationNamespaces[ns]; !ok {
+			continue
+		}
+		counts[ns]++
+		total++
+
+		resp := callIntegrationRPC(ctx, d, method, json.RawMessage(`{}`))
+		if resp.OK == nil || !*resp.OK {
+			if resp.Error == nil {
+				t.Fatalf("method %s failed with nil error", method)
+			}
+			if resp.Error.Code == "not_implemented" || resp.Error.Code == "method_not_found" {
+				t.Fatalf("method %s returned forbidden error code %q: %s", method, resp.Error.Code, resp.Error.Message)
+			}
+		}
+	}
+
+	if total != 222 {
+		t.Fatalf("expected 222 assigned methods, found %d", total)
+	}
+	for ns, want := range assignedIntegrationNamespaces {
+		if got := counts[ns]; got != want {
+			t.Fatalf("namespace %s: got %d methods, want %d", ns, got, want)
+		}
+	}
+}
+
+func TestFacadeIntegrationsBitbucketAndHostedReview(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+
+	st := mustIntegrationOK(t, ctx, d, "bitbucket.status", nil)
+	if st["connected"] != false {
+		t.Fatalf("expected bitbucket disconnected initially, got %+v", st)
+	}
+
+	mustIntegrationOK(t, ctx, d, "bitbucket.connect", map[string]any{
+		"token":     "bb-secret-token",
+		"username":  "alice",
+		"workspace": "acme",
+	})
+	st = mustIntegrationOK(t, ctx, d, "bitbucket.status", nil)
+	if st["connected"] != true || st["hasToken"] != true || st["workspace"] != "acme" {
+		t.Fatalf("unexpected bitbucket status after connect: %+v", st)
+	}
+	if _, leaked := st["token"]; leaked {
+		t.Fatal("bitbucket.status leaked secret token")
+	}
+
+	mustIntegrationOK(t, ctx, d, "bitbucket.disconnect", nil)
+	st = mustIntegrationOK(t, ctx, d, "bitbucket.status", nil)
+	if st["connected"] != false || st["hasToken"] != false {
+		t.Fatalf("expected bitbucket disconnected after disconnect, got %+v", st)
+	}
+
+	cases := []struct {
+		url  string
+		want string
+	}{
+		{"git@github.com:org/repo.git", "github"},
+		{"https://gitlab.com/group/sub/repo.git", "gitlab"},
+		{"https://bitbucket.org/team/repo.git", "bitbucket"},
+		{"https://gitea.com/user/repo.git", "gitea"},
+		{"https://dev.azure.com/org/proj/_git/repo", "azure-devops"},
+	}
+	for _, tc := range cases {
+		res := mustIntegrationOK(t, ctx, d, "hostedReview.detectProvider", map[string]any{"remoteUrl": tc.url})
+		if res["provider"] != tc.want {
+			t.Fatalf("detectProvider(%s): got %v, want %s", tc.url, res["provider"], tc.want)
+		}
+	}
+
+	elig := mustIntegrationOK(t, ctx, d, "hostedReview.getCreationEligibility", map[string]any{
+		"branch":  "feat/x",
+		"isDirty": true,
+	})
+	if elig["Eligible"] != false || elig["Reason"] != "dirty_worktree" {
+		t.Fatalf("expected dirty_worktree ineligibility, got %+v", elig)
+	}
+	elig = mustIntegrationOK(t, ctx, d, "hostedReview.getCreationEligibility", map[string]any{
+		"branch":             "feat/x",
+		"hasUnpushedCommits": true,
+	})
+	if elig["Eligible"] != false || elig["Reason"] != "unpushed_commits" {
+		t.Fatalf("expected unpushed_commits ineligibility, got %+v", elig)
+	}
+	elig = mustIntegrationOK(t, ctx, d, "hostedReview.getCreationEligibility", map[string]any{"branch": ""})
+	if elig["Eligible"] != false || elig["Reason"] != "detached_head" {
+		t.Fatalf("expected detached_head ineligibility, got %+v", elig)
+	}
+}
+
+func TestFacadeIntegrationsGitHubAndGitLabLocalAndAuthRequired(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+
+	slug := mustIntegrationOK(t, ctx, d, "github.repoSlug", map[string]any{"remoteUrl": "git@github.com:Code000-211/GORCA.git"})
+	if slug["slug"] != "Code000-211/GORCA" {
+		t.Fatalf("unexpected github.repoSlug: %+v", slug)
+	}
+
+	mustIntegrationOK(t, ctx, d, "github.repoUpstream", map[string]any{"slug": "Code000-211/GORCA", "upstream": "upstream/GORCA"})
+	up := mustIntegrationOK(t, ctx, d, "github.repoUpstream", map[string]any{"slug": "Code000-211/GORCA"})
+	if up["upstream"] != "upstream/GORCA" {
+		t.Fatalf("expected persisted upstream, got %+v", up)
+	}
+
+	mustIntegrationOK(t, ctx, d, "github.repoIssueSource", map[string]any{"repoPath": "/repo", "source": "linear", "slug": "ENG"})
+	src := mustIntegrationOK(t, ctx, d, "github.repoIssueSource", map[string]any{"repoPath": "/repo"})
+	if src["source"] != "linear" || src["slug"] != "ENG" {
+		t.Fatalf("unexpected repoIssueSource: %+v", src)
+	}
+
+	accts := mustIntegrationOK(t, ctx, d, "github.listBindableAccounts", nil)
+	if accts["configured"] != false {
+		t.Fatalf("expected unconfigured github accounts initially: %+v", accts)
+	}
+
+	val := mustIntegrationOK(t, ctx, d, "github.validateAccountBinding", map[string]any{"repoSlug": "o/r", "accountId": "a1"})
+	if val["valid"] != false || val["reason"] != "auth_required" {
+		t.Fatalf("expected auth_required validation result, got %+v", val)
+	}
+
+	resp := callIntegrationRPC(ctx, d, "github.listIssues", map[string]any{"owner": "o", "repo": "r"})
+	if resp.OK != nil && *resp.OK {
+		t.Fatal("expected github.listIssues to fail with auth_required without token")
+	}
+	if resp.Error == nil || resp.Error.Code != "auth_required" {
+		t.Fatalf("expected auth_required error, got %+v", resp.Error)
+	}
+
+	diag := mustIntegrationOK(t, ctx, d, "gitlab.diagnoseAuth", nil)
+	if diag["configured"] != false || diag["status"] != "auth_required" {
+		t.Fatalf("unexpected gitlab.diagnoseAuth: %+v", diag)
+	}
+}
+
+func TestFacadeIntegrationsLinearAndJiraWithMockServer(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+
+	linSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		var body struct {
+			Query string `json:"query"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch {
+		case strings.Contains(body.Query, "viewer"):
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"id":"u1","name":"Alice"}}}`))
+		case strings.Contains(body.Query, "teams"):
+			_, _ = w.Write([]byte(`{"data":{"teams":{"nodes":[{"id":"t1","key":"ENG","name":"Engineering"}]}}}`))
+		default:
+			_, _ = w.Write([]byte(`{"data":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}`))
+		}
+	}))
+	defer linSrv.Close()
+
+	mustIntegrationOK(t, ctx, d, "linear.connect", map[string]any{
+		"token":         "lin-tok",
+		"baseUrl":       linSrv.URL,
+		"workspaceId":   "ws-1",
+		"workspaceName": "Acme",
+	})
+	mustIntegrationOK(t, ctx, d, "linear.selectWorkspace", map[string]any{"teamId": "t1"})
+	lst := mustIntegrationOK(t, ctx, d, "linear.status", nil)
+	if lst["connected"] != true || lst["selectedTeamId"] != "t1" {
+		t.Fatalf("unexpected linear status: %+v", lst)
+	}
+	teams := mustIntegrationOK(t, ctx, d, "linear.listTeams", nil)
+	if _, ok := teams["teams"]; !ok {
+		t.Fatalf("expected teams in response: %+v", teams)
+	}
+	tc := mustIntegrationOK(t, ctx, d, "linear.testConnection", nil)
+	if tc["ok"] != true {
+		t.Fatalf("linear.testConnection failed: %+v", tc)
+	}
+	mustIntegrationOK(t, ctx, d, "linear.disconnect", nil)
+
+	jiraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/myself"):
+			_, _ = w.Write([]byte(`{"accountId":"acc1","displayName":"Bob"}`))
+		case strings.Contains(r.URL.Path, "/issue/ENG-1"):
+			_, _ = w.Write([]byte(`{"id":"1","key":"ENG-1","fields":{"summary":"Fix bug","status":{"name":"In Progress"},"issuetype":{"name":"Bug"}}}`))
+		default:
+			_, _ = w.Write([]byte(`{"startAt":0,"maxResults":50,"total":0,"issues":[]}`))
+		}
+	}))
+	defer jiraSrv.Close()
+
+	mustIntegrationOK(t, ctx, d, "jira.connect", map[string]any{
+		"token":   "jira-tok",
+		"baseUrl": jiraSrv.URL,
+		"email":   "bob@example.com",
+	})
+	sum := mustIntegrationOK(t, ctx, d, "jira.generateIssueSummary", map[string]any{"key": "ENG-1"})
+	if !strings.Contains(sum["summary"].(string), "ENG-1") {
+		t.Fatalf("unexpected jira summary: %+v", sum)
+	}
+	look := mustIntegrationOK(t, ctx, d, "jira.lookupIssueSummary", map[string]any{"key": "ENG-1"})
+	if look["found"] != true {
+		t.Fatalf("expected cached jira summary: %+v", look)
+	}
+	mustIntegrationOK(t, ctx, d, "jira.cancelGenerateIssueSummary", map[string]any{"key": "ENG-1"})
+	mustIntegrationOK(t, ctx, d, "jira.disconnect", nil)
+}
+
+func TestFacadeIntegrationsGoogleWebhooksLinkPreviewAndConnector(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+
+	// Google sign-in flow + state mismatch guard
+	si := mustIntegrationOK(t, ctx, d, "google.signIn.start", map[string]any{"scopes": []string{"drive.readonly"}})
+	state := si["state"].(string)
+	badResp := callIntegrationRPC(ctx, d, "google.finishSignIn", map[string]any{"token": "gt", "state": "wrong"})
+	if badResp.OK != nil && *badResp.OK {
+		t.Fatal("expected oauth state mismatch to fail")
+	}
+	mustIntegrationOK(t, ctx, d, "google.finishSignIn", map[string]any{"token": "gt", "state": state, "account": "alice@example.com"})
+	gst := mustIntegrationOK(t, ctx, d, "google.status", nil)
+	if gst["connected"] != true || gst["defaultAccount"] != "alice@example.com" {
+		t.Fatalf("unexpected google status: %+v", gst)
+	}
+	mustIntegrationOK(t, ctx, d, "google.bot.set", map[string]any{"connected": true, "config": map[string]any{"mode": "auto"}})
+	bst := mustIntegrationOK(t, ctx, d, "google.bot.connected", nil)
+	if bst["connected"] != true {
+		t.Fatalf("expected bot connected: %+v", bst)
+	}
+	mustIntegrationOK(t, ctx, d, "google.client.import", map[string]any{"clientConfig": map[string]any{"clientId": "cid"}})
+	exp := mustIntegrationOK(t, ctx, d, "google.client.export", nil)
+	if exp["clientConfig"] == nil {
+		t.Fatalf("expected exported clientConfig: %+v", exp)
+	}
+	mustIntegrationOK(t, ctx, d, "google.disconnect", nil)
+
+	// Webhooks secret lifecycle & SSRF check
+	mustIntegrationOK(t, ctx, d, "webhooks.rotate", map[string]any{"id": "wh-1"})
+	secInfo := mustIntegrationOK(t, ctx, d, "webhooks.secret", map[string]any{"id": "wh-1"})
+	if secInfo["configured"] != true {
+		t.Fatalf("expected configured webhook secret: %+v", secInfo)
+	}
+	revealed := mustIntegrationOK(t, ctx, d, "webhooks.reveal", map[string]any{"id": "wh-1"})
+	secret := revealed["secret"].(string)
+	sample := mustIntegrationOK(t, ctx, d, "webhooks.sample", map[string]any{"id": "wh-1", "event": "push"})
+	payloadBytes, _ := json.Marshal(sample["payload"])
+	if err := webhooks.VerifySignature(secret, payloadBytes, sample["signature"].(string)); err != nil {
+		t.Fatalf("sample signature failed verification: %v", err)
+	}
+	chk := mustIntegrationOK(t, ctx, d, "webhooks.check", map[string]any{"url": "http://127.0.0.1:8080/hook"})
+	if chk["urlValid"] != false {
+		t.Fatalf("expected loopback webhook URL rejected by SSRF guard: %+v", chk)
+	}
+	mustIntegrationOK(t, ctx, d, "webhooks.delete", map[string]any{"id": "wh-1"})
+
+	// Link preview SSRF guard
+	for _, method := range []string{"linkPreview.get", "linkPreview.image"} {
+		resp := callIntegrationRPC(ctx, d, method, map[string]any{"url": "http://169.254.169.254/latest/meta-data/"})
+		if resp.OK != nil && *resp.OK {
+			t.Fatalf("expected %s to block metadata IP", method)
+		}
+		if resp.Error == nil || resp.Error.Code != "ssrf_blocked" {
+			t.Fatalf("expected ssrf_blocked from %s, got %+v", method, resp.Error)
+		}
+	}
+
+	// Connector Slack mirror SSRF guard + thread operations
+	badSlack := callIntegrationRPC(ctx, d, "connector.slackMirror.set", map[string]any{
+		"enabled":    true,
+		"webhookUrl": "http://127.0.0.1/slack",
+	})
+	if badSlack.Error == nil || badSlack.Error.Code != "ssrf_blocked" {
+		t.Fatalf("expected ssrf_blocked for loopback slack webhook, got %+v", badSlack.Error)
+	}
+	mustIntegrationOK(t, ctx, d, "connector.postOwner", map[string]any{"threadId": "th-1", "owner": "alice", "channel": "C1"})
+	mustIntegrationOK(t, ctx, d, "connector.reply", map[string]any{"threadId": "th-1", "text": "hello"})
+	mustIntegrationOK(t, ctx, d, "connector.react", map[string]any{"threadId": "th-1", "emoji": "thumbsup"})
+	mustIntegrationOK(t, ctx, d, "connector.act", map[string]any{"threadId": "th-1", "action": "ack"})
+	mustIntegrationOK(t, ctx, d, "connector.wakeReplyPlace", map[string]any{"threadId": "th-1", "place": "pane-1"})
+	mustIntegrationOK(t, ctx, d, "connector.leaveThread", map[string]any{"threadId": "th-1"})
+
+	// Concurrent race check
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = callIntegrationRPC(ctx, d, "google.status", nil)
+			_ = callIntegrationRPC(ctx, d, "webhooks.list", nil)
+			_ = callIntegrationRPC(ctx, d, "connector.slackMirror.status", nil)
+			_ = callIntegrationRPC(ctx, d, "github.listBindableAccounts", nil)
+			_ = callIntegrationRPC(ctx, d, "hostedReview.detectProvider", map[string]any{"remoteUrl": "https://github.com/a/b.git"})
+		}()
+	}
+	wg.Wait()
+}

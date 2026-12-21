@@ -8,6 +8,7 @@
 //  - Entry injection for frontend/src/entry-desktop.ts
 
 import { resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
 const REPO_ROOT = resolve(import.meta.dirname, '..')
 const UPSTREAM_ROOT = resolve(REPO_ROOT, 'upstream')
@@ -30,15 +31,21 @@ export const XTERM_LIGATURES_UMD_ALIAS = resolve(
  * classes, and inline React style objects to Wails v3 `--wails-draggable`.
  */
 export function transformWailsDraggable(code: string, id: string): string | null {
+  if (id.endsWith('wails-draggable.css')) {
+    return null
+  }
   if (!code.includes('app-region') && !code.includes('AppRegion')) {
     return null
   }
   let next = code
   if (id.endsWith('.css') || id.endsWith('.scss')) {
-    next = next.replace(/-webkit-app-region\s*:\s*([^;}\n]+)/g, (_match, rawVal: string) => {
-      const value = rawVal.trim() === 'drag' ? 'drag' : 'no-drag'
-      return `--wails-draggable: ${value}`
-    })
+    next = next.replace(
+      /(?<!\[)-webkit-app-region\s*:\s*(drag|no-drag|initial)(?=\s*[;}\n]|$)/g,
+      (_match, rawVal: string) => {
+        const value = rawVal.trim() === 'drag' ? 'drag' : 'no-drag'
+        return `--wails-draggable: ${value}`
+      }
+    )
   } else if (/\.[cm]?[jt]sx?$/.test(id)) {
     // Tailwind arbitrary classes: [-webkit-app-region:drag|no-drag|initial]
     next = next
@@ -62,18 +69,35 @@ export function createWailsDraggablePlugin() {
   }
 }
 
+const DESKTOP_ENTRY_FILES = new Set([
+  resolve(RENDERER_ROOT, 'src/main.tsx'),
+  resolve(RENDERER_ROOT, 'src/popout.tsx'),
+  resolve(RENDERER_ROOT, 'src/space.tsx')
+])
+
 export function createDesktopEntryPlugin() {
-  const entryTag = `<script type="module" src="/@fs${resolve(FRONTEND_SRC, 'entry-desktop.ts')}"></script>`
+  const importLine = `import '@orca-desktop/entry-desktop.ts'\n`
   return {
     name: 'orca-desktop-entry-inject',
-    transformIndexHtml(html: string) {
-      return html.replace('</head>', `  ${entryTag}\n  </head>`)
+    enforce: 'pre' as const,
+    transform(code: string, id: string) {
+      const cleanId = id.split('?', 1)[0] ?? id
+      if (!DESKTOP_ENTRY_FILES.has(cleanId)) {
+        return null
+      }
+      if (code.includes('@orca-desktop/entry-desktop.ts')) {
+        return null
+      }
+      return { code: importLine + code, map: null }
     }
   }
 }
 
 export async function createDesktopViteConfig() {
-  const { mergeConfig } = await import('vite')
+  const viteModuleUrl = pathToFileURL(
+    resolve(UPSTREAM_ROOT, 'node_modules/vite/dist/node/index.js')
+  ).href
+  const { mergeConfig } = await import(viteModuleUrl)
   const { default: upstreamWebConfig } = await import('../upstream/config/vite.web.config.ts')
 
   return mergeConfig(upstreamWebConfig, {

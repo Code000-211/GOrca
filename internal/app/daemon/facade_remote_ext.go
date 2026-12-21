@@ -1,0 +1,4730 @@
+package daemon
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/ext/runtime/mcp"
+	"github.com/Code000-211/GORCA/internal/ext/runtime/plugins"
+	"github.com/Code000-211/GORCA/internal/ext/runtime/skills"
+	"github.com/Code000-211/GORCA/internal/remote/transport"
+	"github.com/Code000-211/GORCA/internal/rpc"
+	"github.com/Code000-211/GORCA/internal/workspace/fs"
+)
+
+const (
+	extKeyPluginsCatalog      = "ext.plugins.catalog"
+	extKeyPluginsInstalled    = "ext.plugins.installed"
+	extKeyPluginsSystem       = "ext.plugins.systemEnabled"
+	extKeyPluginsConsent      = "ext.plugins.consent"
+	extKeyMCPServers          = "ext.mcpServers.configs"
+	extKeyMCPAgentFilesAllow  = "ext.mcpServers.agentFilesAllowed"
+	extKeySkillsManaged       = "ext.skills.managedInstalls"
+	extKeySkillsBundled       = "ext.skills.bundledPlan"
+	extKeySSHTargets          = "ext.ssh.targets"
+	extKeySSHRemovedLabels    = "ext.ssh.removedLabels"
+	extKeyOrcadLastMigration  = "ext.orcad.lastCommittedMigration"
+	extKeyHostAccounts        = "ext.host.declaredAccounts"
+	extKeyHostClients         = "ext.host.declaredClients"
+	extKeyManagedServerState  = "ext.managedServer.state"
+	extKeyManagedRuntimes     = "ext.managedRuntime.items"
+	extKeyLegacyJournalClaims = "ext.runtime.legacyJournalRetirements"
+	extKeyPairedServerAccess  = "ext.pairedServerAsks.access"
+	extKeyUpdaterState        = "ext.updater.state"
+
+	maxPluginLogsPerID = 500
+	maxBundleReadBytes = 4 * 1024 * 1024
+)
+
+var (
+	remoteExtStatesMu sync.Mutex
+	remoteExtStates   = make(map[*Daemon]*remoteExtState)
+)
+
+// remoteExtState holds transient, per-Daemon runtime bookkeeping for the 16
+// remote/extension RPC namespaces. Durable records live in d.store (SQLite).
+//
+// Lock discipline:
+//   - mu is a leaf lock (never held while calling d.store, d.pluginBridge,
+//     d.mcpHost, d.skillManager, d.hostMgr, d.ephemeralVMs, d.portForwards,
+//     d.cloudRelay, d.events, or any Daemon mutex).
+//   - storeMu serializes read-modify-write JSON setting updates against d.store
+//     and is never nested inside mu or daemon.mu.
+type remoteExtState struct {
+	storeMu sync.Mutex
+
+	mu                sync.Mutex
+	seq               uint64
+	pluginLogs        map[string][]pluginLogEntry
+	devPlugins        map[string]*devPluginRecord
+	panelActions      map[string][]panelActionRecord
+	pluginShots       map[string]pluginShotRecord
+	mcpSignIns        map[string]*mcpSignInSession
+	mcpProblems       map[string][]mcpProblemRecord
+	mcpStaleSessions  map[string]uint64
+	skillUploads      map[string]*skillUploadSession
+	skillProgress     map[string]*skillInstallProgress
+	migrations        map[string]*migrationStage
+	activeMigrationID string
+	runtimeSubs       map[string]managedRuntimeSub
+	clientEventSubs   map[string]clientEventSub
+	relayWatches      map[string]map[string]struct{}
+	pairedAsks        map[string]*pairedServerAskRecord
+	browserTunnels    map[string]*browserTunnelRecord
+}
+
+func (d *Daemon) extState() *remoteExtState {
+	remoteExtStatesMu.Lock()
+	defer remoteExtStatesMu.Unlock()
+	st, ok := remoteExtStates[d]
+	if !ok {
+		st = &remoteExtState{
+			pluginLogs:       make(map[string][]pluginLogEntry),
+			devPlugins:       make(map[string]*devPluginRecord),
+			panelActions:     make(map[string][]panelActionRecord),
+			pluginShots:      make(map[string]pluginShotRecord),
+			mcpSignIns:       make(map[string]*mcpSignInSession),
+			mcpProblems:      make(map[string][]mcpProblemRecord),
+			mcpStaleSessions: make(map[string]uint64),
+			skillUploads:     make(map[string]*skillUploadSession),
+			skillProgress:    make(map[string]*skillInstallProgress),
+			migrations:       make(map[string]*migrationStage),
+			runtimeSubs:      make(map[string]managedRuntimeSub),
+			clientEventSubs:  make(map[string]clientEventSub),
+			relayWatches:     make(map[string]map[string]struct{}),
+			pairedAsks:       make(map[string]*pairedServerAskRecord),
+			browserTunnels:   make(map[string]*browserTunnelRecord),
+		}
+		remoteExtStates[d] = st
+	}
+	return st
+}
+
+func (st *remoteExtState) nextID(prefix string) string {
+	st.mu.Lock()
+	st.seq++
+	seq := st.seq
+	st.mu.Unlock()
+	var buf [4]byte
+	_, _ = rand.Read(buf[:])
+	return fmt.Sprintf("%s-%d-%s", prefix, seq, hex.EncodeToString(buf[:]))
+}
+
+func (st *remoteExtState) appendPluginLog(pluginID, level, message string, data any) pluginLogEntry {
+	entry := pluginLogEntry{
+		Timestamp: extNowISO(),
+		PluginID:  pluginID,
+		Level:     level,
+		Message:   message,
+		Data:      data,
+	}
+	st.mu.Lock()
+	logs := append(st.pluginLogs[pluginID], entry)
+	if len(logs) > maxPluginLogsPerID {
+		logs = logs[len(logs)-maxPluginLogsPerID:]
+	}
+	st.pluginLogs[pluginID] = logs
+	st.mu.Unlock()
+	return entry
+}
+
+func (d *Daemon) publishExtEvent(topic string, payload any) {
+	if d.events != nil {
+		d.events.Publish(topic, payload)
+	}
+}
+
+func extNowISO() string {
+	return time.Now().UTC().Format(time.RFC3339Nano)
+}
+
+func extFirstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func loadExtJSON[T any](ctx context.Context, d *Daemon, key string, fallback T) (T, error) {
+	if d.store == nil {
+		return fallback, nil
+	}
+	rec, ok, err := d.store.GetSetting(ctx, key)
+	if err != nil {
+		return fallback, err
+	}
+	if !ok || strings.TrimSpace(rec.ValueJSON) == "" {
+		return fallback, nil
+	}
+	var out T
+	if err := json.Unmarshal([]byte(rec.ValueJSON), &out); err != nil {
+		return fallback, fmt.Errorf("%w: corrupt setting %s: %v", contracts.ErrInvalidState, key, err)
+	}
+	return out, nil
+}
+
+func saveExtJSON[T any](ctx context.Context, d *Daemon, key string, val T) error {
+	if d.store == nil {
+		return nil
+	}
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return fmt.Errorf("%w: marshal setting %s: %v", contracts.ErrInvalidState, key, err)
+	}
+	return d.store.SetSetting(ctx, key, string(raw))
+}
+
+func updateExtJSON[T any](ctx context.Context, d *Daemon, st *remoteExtState, key string, zero T, fn func(*T) error) (T, error) {
+	st.storeMu.Lock()
+	defer st.storeMu.Unlock()
+	cur, err := loadExtJSON(ctx, d, key, zero)
+	if err != nil {
+		return zero, err
+	}
+	if err := fn(&cur); err != nil {
+		return zero, err
+	}
+	if err := saveExtJSON(ctx, d, key, cur); err != nil {
+		return zero, err
+	}
+	return cur, nil
+}
+
+func extCallClientKey(call rpc.CallContext, explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(call.SocketID); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(call.DeviceID); s != "" {
+		return s
+	}
+	return "local"
+}
+
+// ============================================================================
+// Domain record types
+// ============================================================================
+
+type pluginCatalogRecord struct {
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Version     string   `json:"version"`
+	Description string   `json:"description,omitempty"`
+	IconURL     string   `json:"iconUrl,omitempty"`
+	CoverURL    string   `json:"coverUrl,omitempty"`
+	Source      string   `json:"source,omitempty"`
+	URL         string   `json:"url,omitempty"`
+	Tags        []string `json:"tags,omitempty"`
+	AddedAt     string   `json:"addedAt"`
+}
+
+type installedPluginRecord struct {
+	ID          string                  `json:"id"`
+	Name        string                  `json:"name"`
+	Version     string                  `json:"version"`
+	Source      string                  `json:"source,omitempty"`
+	RootDir     string                  `json:"rootDir,omitempty"`
+	Enabled     bool                    `json:"enabled"`
+	Manifest    *plugins.PluginManifest `json:"manifest,omitempty"`
+	InstalledAt string                  `json:"installedAt"`
+	UpdatedAt   string                  `json:"updatedAt"`
+}
+
+type pluginSystemState struct {
+	Enabled bool `json:"enabled"`
+}
+
+type pluginLogEntry struct {
+	Timestamp string `json:"timestamp"`
+	PluginID  string `json:"pluginId"`
+	Level     string `json:"level"`
+	Message   string `json:"message"`
+	Data      any    `json:"data,omitempty"`
+}
+
+type devPluginRecord struct {
+	PluginID string                  `json:"pluginId"`
+	RootDir  string                  `json:"rootDir,omitempty"`
+	Manifest *plugins.PluginManifest `json:"manifest,omitempty"`
+	LoadedAt string                  `json:"loadedAt"`
+	Hooks    []string                `json:"hooks,omitempty"`
+	Requests uint64                  `json:"requests"`
+	Events   uint64                  `json:"events"`
+}
+
+type panelActionRecord struct {
+	Seq       uint64 `json:"seq"`
+	PluginID  string `json:"pluginId"`
+	PanelID   string `json:"panelId,omitempty"`
+	Action    string `json:"action"`
+	Payload   any    `json:"payload,omitempty"`
+	Timestamp string `json:"timestamp"`
+}
+
+type pluginShotRecord struct {
+	ID         string   `json:"id"`
+	Kind       string   `json:"kind"`
+	PluginID   string   `json:"pluginId,omitempty"`
+	Target     string   `json:"target,omitempty"`
+	Label      string   `json:"label,omitempty"`
+	StepCount  int      `json:"stepCount,omitempty"`
+	Headless   bool     `json:"headless"`
+	CapturedAt string   `json:"capturedAt"`
+	Metadata   any      `json:"metadata,omitempty"`
+	Steps      []string `json:"steps,omitempty"`
+}
+
+type mcpServerRecord struct {
+	Config       mcp.ServerConfig `json:"config"`
+	Enabled      bool             `json:"enabled"`
+	Workspaces   []string         `json:"workspaces,omitempty"`
+	AgentEnabled map[string]bool  `json:"agentEnabled,omitempty"`
+	LastError    string           `json:"lastError,omitempty"`
+	CreatedAt    string           `json:"createdAt"`
+	UpdatedAt    string           `json:"updatedAt"`
+}
+
+type mcpSignInSession struct {
+	ID         string `json:"id"`
+	ServerName string `json:"serverName"`
+	State      string `json:"state"`
+	AuthURL    string `json:"authUrl,omitempty"`
+	StartedAt  string `json:"startedAt"`
+	UpdatedAt  string `json:"updatedAt"`
+	Cancelled  bool   `json:"cancelled"`
+}
+
+type mcpProblemRecord struct {
+	ID         string `json:"id"`
+	ServerName string `json:"serverName"`
+	Severity   string `json:"severity"`
+	Message    string `json:"message"`
+	Timestamp  string `json:"timestamp"`
+}
+
+type managedSkillRecord struct {
+	Name        string               `json:"name"`
+	Source      string               `json:"source"`
+	Path        string               `json:"path,omitempty"`
+	Digest      string               `json:"digest,omitempty"`
+	Metadata    skills.SkillMetadata `json:"metadata"`
+	InstalledAt string               `json:"installedAt"`
+}
+
+type bundledOrcaSkillState struct {
+	AutoUpdate     bool   `json:"autoUpdate"`
+	LastPlanID     string `json:"lastPlanId,omitempty"`
+	LastExecutedAt string `json:"lastExecutedAt,omitempty"`
+	UpdatedAt      string `json:"updatedAt,omitempty"`
+}
+
+type skillUploadSession struct {
+	ID            string `json:"uploadId"`
+	Name          string `json:"name"`
+	Filename      string `json:"filename"`
+	TempPath      string `json:"-"`
+	TotalBytes    int64  `json:"totalBytes"`
+	BytesReceived int64  `json:"bytesReceived"`
+	ChunkCount    int    `json:"chunkCount"`
+	CreatedAt     string `json:"createdAt"`
+	Committed     bool   `json:"committed"`
+	Cancelled     bool   `json:"cancelled"`
+}
+
+type skillInstallProgress struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	State     string `json:"state"`
+	Percent   int    `json:"percent"`
+	Message   string `json:"message,omitempty"`
+	Cancelled bool   `json:"cancelled"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+type sshTargetRecord struct {
+	ID             string   `json:"id"`
+	Label          string   `json:"label"`
+	Host           string   `json:"host"`
+	Port           int      `json:"port"`
+	User           string   `json:"user,omitempty"`
+	IdentityFile   string   `json:"identityFile,omitempty"`
+	KnownHostsFile string   `json:"knownHostsFile,omitempty"`
+	JumpHost       string   `json:"jumpHost,omitempty"`
+	Tags           []string `json:"tags,omitempty"`
+	CreatedAt      string   `json:"createdAt"`
+	UpdatedAt      string   `json:"updatedAt"`
+}
+
+type migrationStage struct {
+	ID             string            `json:"id"`
+	Ref            string            `json:"ref,omitempty"`
+	Phase          string            `json:"phase"`
+	Epoch          uint64            `json:"epoch"`
+	SnapshotChunks int               `json:"snapshotChunks"`
+	SnapshotBytes  int64             `json:"snapshotBytes"`
+	BlobChunks     int               `json:"blobChunks"`
+	BlobBytes      int64             `json:"blobBytes"`
+	Blobs          map[string]int64  `json:"blobs,omitempty"`
+	Metadata       json.RawMessage   `json:"metadata,omitempty"`
+	Reason         string            `json:"reason,omitempty"`
+	UpdatedAt      string            `json:"updatedAt"`
+}
+
+type declaredAccountRecord struct {
+	AccountID   string `json:"accountId"`
+	Provider    string `json:"provider,omitempty"`
+	DisplayName string `json:"displayName,omitempty"`
+	Email       string `json:"email,omitempty"`
+	DeclaredAt  string `json:"declaredAt"`
+}
+
+type declaredClientRecord struct {
+	ClientID     string   `json:"clientId"`
+	Name         string   `json:"name,omitempty"`
+	Version      string   `json:"version,omitempty"`
+	Platform     string   `json:"platform,omitempty"`
+	Capabilities []string `json:"capabilities,omitempty"`
+	DeclaredAt   string   `json:"declaredAt"`
+}
+
+type managedServerStateRecord struct {
+	Forgotten      bool   `json:"forgotten"`
+	ForgottenID    string `json:"forgottenId,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	LastRecoveryAt string `json:"lastRecoveryAt,omitempty"`
+	LastRollbackAt string `json:"lastRollbackAt,omitempty"`
+	LastUpdateAt   string `json:"lastUpdateAt,omitempty"`
+	TargetVersion  string `json:"targetVersion,omitempty"`
+	Channel        string `json:"channel,omitempty"`
+}
+
+type managedRuntimeRecord struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Version   string `json:"version,omitempty"`
+	Kind      string `json:"kind,omitempty"`
+	Status    string `json:"status"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+type managedRuntimeSub struct {
+	SubscriptionID string `json:"subscriptionId"`
+	ClientID       string `json:"clientId"`
+	RuntimeID      string `json:"runtimeId,omitempty"`
+	CreatedAt      string `json:"createdAt"`
+}
+
+type legacyJournalClaim struct {
+	ClaimID   string `json:"claimId"`
+	ClientID  string `json:"clientId"`
+	Source    string `json:"source,omitempty"`
+	ClaimedAt string `json:"claimedAt"`
+}
+
+type clientEventSub struct {
+	SubscriptionID string   `json:"subscriptionId"`
+	ClientID       string   `json:"clientId"`
+	Topics         []string `json:"topics,omitempty"`
+	CreatedAt      string   `json:"createdAt"`
+}
+
+type pairedServerAskRecord struct {
+	ID        string `json:"id"`
+	ServerID  string `json:"serverId"`
+	Kind      string `json:"kind,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	Status    string `json:"status"`
+	Decision  string `json:"decision,omitempty"`
+	ByPerson  bool   `json:"byPerson,omitempty"`
+	UpdatedAt string `json:"updatedAt"`
+}
+
+type pairedServerAccessRecord struct {
+	ServerID  string   `json:"serverId"`
+	Access    string   `json:"access"`
+	Allowed   bool     `json:"allowed"`
+	Scopes    []string `json:"scopes,omitempty"`
+	UpdatedAt string   `json:"updatedAt"`
+}
+
+type browserTunnelRecord struct {
+	ID        string `json:"id"`
+	PageID    string `json:"pageId,omitempty"`
+	TargetURL string `json:"targetUrl,omitempty"`
+	LocalPort int    `json:"localPort,omitempty"`
+	ForwardID string `json:"forwardId,omitempty"`
+	Active    bool   `json:"active"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type updaterStateRecord struct {
+	Status           string `json:"status"`
+	CurrentVersion   string `json:"currentVersion"`
+	AvailableVersion string `json:"availableVersion,omitempty"`
+	Downloaded       bool   `json:"downloaded"`
+	Channel          string `json:"channel,omitempty"`
+	LastCheckedAt    string `json:"lastCheckedAt,omitempty"`
+	LastError        string `json:"lastError,omitempty"`
+}
+
+// ============================================================================
+// Registration entrypoint
+// ============================================================================
+
+// registerRemoteExtDomainFacades registers all 133 RPC methods across the 16
+// plugins, mcpServers, skills, ssh, orcad, host, managedServer, managedRuntime,
+// runtime, runtimeEnvironment, environment, mobileWeb, mobileRelay,
+// pairedServerAsks, network, and updater namespaces.
+func (d *Daemon) registerRemoteExtDomainFacades(r *rpc.Router) {
+	d.registerExtPluginsFacades(r)            // 27
+	d.registerExtMCPServersFacades(r)         // 23
+	d.registerExtSkillsFacades(r)             // 18
+	d.registerExtSSHFacades(r)                // 10
+	d.registerExtOrcadFacades(r)              // 8
+	d.registerExtHostFacades(r)               // 8
+	d.registerExtManagedServerFacades(r)      // 7
+	d.registerExtManagedRuntimeFacades(r)     // 4
+	d.registerExtRuntimeFacades(r)            // 6
+	d.registerExtRuntimeEnvironmentFacades(r) // 1
+	d.registerExtEnvironmentFacades(r)        // 1
+	d.registerExtMobileWebFacades(r)          // 5
+	d.registerExtMobileRelayFacades(r)        // 4
+	d.registerExtPairedServerAsksFacades(r)   // 4
+	d.registerExtNetworkFacades(r)            // 2
+	d.registerExtUpdaterFacades(r)            // 5
+}
+
+// ============================================================================
+// 1. plugins (27 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("plugins.catalogAdd", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID          string   `json:"id"`
+			Name        string   `json:"name"`
+			Version     string   `json:"version"`
+			Description string   `json:"description"`
+			IconURL     string   `json:"iconUrl"`
+			CoverURL    string   `json:"coverUrl"`
+			Source      string   `json:"source"`
+			URL         string   `json:"url"`
+			Tags        []string `json:"tags"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.ID, p.URL, p.Source)
+		if id == "" {
+			return nil, fmt.Errorf("%w: id, source, or url is required", contracts.ErrInvalidParams)
+		}
+		entry := pluginCatalogRecord{
+			ID:          id,
+			Name:        extFirstNonEmpty(p.Name, id),
+			Version:     extFirstNonEmpty(p.Version, "0.0.0"),
+			Description: p.Description,
+			IconURL:     p.IconURL,
+			CoverURL:    p.CoverURL,
+			Source:      p.Source,
+			URL:         p.URL,
+			Tags:        p.Tags,
+			AddedAt:     extNowISO(),
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyPluginsCatalog, []pluginCatalogRecord{}, func(items *[]pluginCatalogRecord) error {
+			for i := range *items {
+				if (*items)[i].ID == id {
+					(*items)[i] = entry
+					return nil
+				}
+			}
+			*items = append(*items, entry)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.publishExtEvent("plugins.catalog.updated", map[string]any{"op": "add", "id": id})
+		return map[string]any{"ok": true, "entry": entry}, nil
+	})
+
+	r.Register("plugins.catalogList", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		items, err := loadExtJSON(ctx, d, extKeyPluginsCatalog, []pluginCatalogRecord{})
+		if err != nil {
+			return nil, err
+		}
+		if items == nil {
+			items = []pluginCatalogRecord{}
+		}
+		return map[string]any{"entries": items, "count": len(items)}, nil
+	})
+
+	r.Register("plugins.catalogRemove", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.ID) == "" {
+			return nil, fmt.Errorf("%w: id is required", contracts.ErrInvalidParams)
+		}
+		removed := false
+		_, err := updateExtJSON(ctx, d, st, extKeyPluginsCatalog, []pluginCatalogRecord{}, func(items *[]pluginCatalogRecord) error {
+			out := (*items)[:0]
+			for _, it := range *items {
+				if it.ID == p.ID {
+					removed = true
+					continue
+				}
+				out = append(out, it)
+			}
+			*items = out
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.publishExtEvent("plugins.catalog.updated", map[string]any{"op": "remove", "id": p.ID})
+		return map[string]any{"ok": true, "id": p.ID, "removed": removed}, nil
+	})
+
+	r.Register("plugins.consent", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID     string   `json:"pluginId"`
+			Capabilities []string `json:"capabilities"`
+			Granted      *bool    `json:"granted"`
+			Approve      *bool    `json:"approve"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" {
+			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
+		}
+		granted := true
+		if p.Granted != nil {
+			granted = *p.Granted
+		} else if p.Approve != nil {
+			granted = *p.Approve
+		}
+		for _, capName := range p.Capabilities {
+			if _, ok := plugins.KnownCapabilities[capName]; !ok {
+				return nil, fmt.Errorf("%w: unknown capability %q", contracts.ErrInvalidParams, capName)
+			}
+		}
+		var saved []string
+		_, err := updateExtJSON(ctx, d, st, extKeyPluginsConsent, map[string][]string{}, func(m *map[string][]string) error {
+			if *m == nil {
+				*m = make(map[string][]string)
+			}
+			if granted {
+				cp := append([]string(nil), p.Capabilities...)
+				sort.Strings(cp)
+				(*m)[p.PluginID] = cp
+				saved = cp
+			} else {
+				delete(*m, p.PluginID)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		st.appendPluginLog(p.PluginID, "info", "consent updated", map[string]any{"granted": granted, "capabilities": saved})
+		d.publishExtEvent("plugins.consent", map[string]any{"pluginId": p.PluginID, "granted": granted, "capabilities": saved})
+		return map[string]any{"ok": true, "pluginId": p.PluginID, "granted": granted, "capabilities": saved}, nil
+	})
+
+	r.Register("plugins.devEmit", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+			Event    string `json:"event"`
+			Payload  any    `json:"payload"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" || strings.TrimSpace(p.Event) == "" {
+			return nil, fmt.Errorf("%w: pluginId and event are required", contracts.ErrInvalidParams)
+		}
+		st.mu.Lock()
+		if rec, ok := st.devPlugins[p.PluginID]; ok {
+			rec.Events++
+		}
+		st.mu.Unlock()
+		st.appendPluginLog(p.PluginID, "debug", "devEmit:"+p.Event, p.Payload)
+		d.publishExtEvent("plugins.dev.event", map[string]any{"pluginId": p.PluginID, "event": p.Event, "payload": p.Payload})
+		return map[string]any{"ok": true, "pluginId": p.PluginID, "event": p.Event}, nil
+	})
+
+	r.Register("plugins.devHook", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+			Hook     string `json:"hook"`
+			Payload  any    `json:"payload"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" || strings.TrimSpace(p.Hook) == "" {
+			return nil, fmt.Errorf("%w: pluginId and hook are required", contracts.ErrInvalidParams)
+		}
+		st.mu.Lock()
+		loaded := false
+		if rec, ok := st.devPlugins[p.PluginID]; ok {
+			loaded = true
+			rec.Hooks = append(rec.Hooks, p.Hook)
+		}
+		st.mu.Unlock()
+		st.appendPluginLog(p.PluginID, "debug", "devHook:"+p.Hook, p.Payload)
+		return map[string]any{"ok": true, "pluginId": p.PluginID, "hook": p.Hook, "handled": loaded}, nil
+	})
+
+	r.Register("plugins.devInspect", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		var devRec *devPluginRecord
+		if p.PluginID != "" {
+			if rec, ok := st.devPlugins[p.PluginID]; ok {
+				cp := *rec
+				cp.Hooks = append([]string(nil), rec.Hooks...)
+				devRec = &cp
+			}
+		}
+		allIDs := make([]string, 0, len(st.devPlugins))
+		for id := range st.devPlugins {
+			allIDs = append(allIDs, id)
+		}
+		sort.Strings(allIDs)
+		var logs []pluginLogEntry
+		if p.PluginID != "" {
+			logs = append([]pluginLogEntry(nil), st.pluginLogs[p.PluginID]...)
+		}
+		st.mu.Unlock()
+
+		var status contracts.SupervisorStatus
+		if d.pluginBridge != nil && p.PluginID != "" {
+			status = d.pluginBridge.Status(p.PluginID)
+		}
+		resp := map[string]any{
+			"pluginId":   p.PluginID,
+			"loaded":     devRec != nil,
+			"devPlugin":  devRec,
+			"devPlugins": allIDs,
+			"status":     status,
+			"logs":       logs,
+		}
+		if d.pluginSlotPool != nil {
+			resp["slotPool"] = d.pluginSlotPool.Stats()
+		}
+		return resp, nil
+	})
+
+	r.Register("plugins.devLoad", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string                  `json:"pluginId"`
+			RootDir  string                  `json:"rootDir"`
+			Manifest *plugins.PluginManifest `json:"manifest"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		pluginID := strings.TrimSpace(p.PluginID)
+		if p.Manifest != nil {
+			if err := plugins.ValidateManifest(*p.Manifest); err != nil {
+				return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
+			}
+			if pluginID == "" {
+				pluginID = p.Manifest.ID
+			}
+			if d.pluginBridge != nil && p.RootDir != "" {
+				if err := d.pluginBridge.Register(*p.Manifest, p.RootDir); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if pluginID == "" {
+			return nil, fmt.Errorf("%w: pluginId or manifest is required", contracts.ErrInvalidParams)
+		}
+		rec := &devPluginRecord{
+			PluginID: pluginID,
+			RootDir:  p.RootDir,
+			Manifest: p.Manifest,
+			LoadedAt: extNowISO(),
+		}
+		st.mu.Lock()
+		st.devPlugins[pluginID] = rec
+		st.mu.Unlock()
+		st.appendPluginLog(pluginID, "info", "dev plugin loaded", map[string]any{"rootDir": p.RootDir})
+		d.publishExtEvent("plugins.dev.loaded", map[string]any{"pluginId": pluginID})
+		return map[string]any{"ok": true, "pluginId": pluginID, "devPlugin": rec}, nil
+	})
+
+	r.Register("plugins.devRequest", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+			Method   string `json:"method"`
+			Params   any    `json:"params"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" || strings.TrimSpace(p.Method) == "" {
+			return nil, fmt.Errorf("%w: pluginId and method are required", contracts.ErrInvalidParams)
+		}
+		st.mu.Lock()
+		if rec, ok := st.devPlugins[p.PluginID]; ok {
+			rec.Requests++
+		}
+		st.mu.Unlock()
+		if d.pluginBridge != nil {
+			var result any
+			if err := d.pluginBridge.Call(ctx, p.PluginID, p.Method, p.Params, &result); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "pluginId": p.PluginID, "method": p.Method, "result": result}, nil
+		}
+		return nil, fmt.Errorf("%w: plugin bridge unavailable", contracts.ErrUnavailable)
+	})
+
+	r.Register("plugins.devUnload", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" {
+			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
+		}
+		if d.pluginBridge != nil && d.pluginBridge.Status(p.PluginID) == contracts.SupervisorRunning {
+			if err := d.pluginBridge.Stop(ctx, p.PluginID); err != nil {
+				return nil, err
+			}
+		}
+		st.mu.Lock()
+		_, existed := st.devPlugins[p.PluginID]
+		delete(st.devPlugins, p.PluginID)
+		st.mu.Unlock()
+		st.appendPluginLog(p.PluginID, "info", "dev plugin unloaded", nil)
+		d.publishExtEvent("plugins.dev.unloaded", map[string]any{"pluginId": p.PluginID})
+		return map[string]any{"ok": true, "pluginId": p.PluginID, "unloaded": existed}, nil
+	})
+
+	r.Register("plugins.getLogs", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+			Limit    int    `json:"limit"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		var out []pluginLogEntry
+		if p.PluginID != "" {
+			out = append(out, st.pluginLogs[p.PluginID]...)
+		} else {
+			for _, entries := range st.pluginLogs {
+				out = append(out, entries...)
+			}
+		}
+		st.mu.Unlock()
+		if p.Limit > 0 && len(out) > p.Limit {
+			out = out[len(out)-p.Limit:]
+		}
+		if out == nil {
+			out = []pluginLogEntry{}
+		}
+		return map[string]any{"logs": out, "count": len(out)}, nil
+	})
+
+	r.Register("plugins.install", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID       string                  `json:"id"`
+			PluginID string                  `json:"pluginId"`
+			Name     string                  `json:"name"`
+			Version  string                  `json:"version"`
+			Source   string                  `json:"source"`
+			RootDir  string                  `json:"rootDir"`
+			Manifest *plugins.PluginManifest `json:"manifest"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.PluginID, p.ID)
+		if p.Manifest != nil {
+			if err := plugins.ValidateManifest(*p.Manifest); err != nil {
+				return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
+			}
+			if id == "" {
+				id = p.Manifest.ID
+			}
+			if d.pluginBridge != nil && p.RootDir != "" {
+				if err := d.pluginBridge.Register(*p.Manifest, p.RootDir); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if id == "" {
+			return nil, fmt.Errorf("%w: pluginId or manifest is required", contracts.ErrInvalidParams)
+		}
+		now := extNowISO()
+		name := extFirstNonEmpty(p.Name, id)
+		ver := extFirstNonEmpty(p.Version, "0.0.0")
+		if p.Manifest != nil {
+			name = extFirstNonEmpty(p.Manifest.Name, name)
+			ver = extFirstNonEmpty(p.Manifest.Version, ver)
+		}
+		rec := installedPluginRecord{
+			ID:          id,
+			Name:        name,
+			Version:     ver,
+			Source:      p.Source,
+			RootDir:     p.RootDir,
+			Enabled:     true,
+			Manifest:    p.Manifest,
+			InstalledAt: now,
+			UpdatedAt:   now,
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyPluginsInstalled, map[string]installedPluginRecord{}, func(m *map[string]installedPluginRecord) error {
+			if *m == nil {
+				*m = make(map[string]installedPluginRecord)
+			}
+			if prev, ok := (*m)[id]; ok {
+				rec.InstalledAt = prev.InstalledAt
+			}
+			(*m)[id] = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		st.appendPluginLog(id, "info", "plugin installed", map[string]any{"version": ver, "source": p.Source})
+		d.publishExtEvent("plugins.installed", map[string]any{"pluginId": id, "version": ver})
+		return map[string]any{"ok": true, "plugin": rec}, nil
+	})
+
+	r.Register("plugins.invokeCommand", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID  string `json:"pluginId"`
+			CommandID string `json:"commandId"`
+			Args      any    `json:"args"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" || strings.TrimSpace(p.CommandID) == "" {
+			return nil, fmt.Errorf("%w: pluginId and commandId are required", contracts.ErrInvalidParams)
+		}
+		if d.pluginBridge == nil {
+			return nil, fmt.Errorf("%w: plugin bridge unavailable", contracts.ErrUnavailable)
+		}
+		var result any
+		if err := d.pluginBridge.DispatchCommand(ctx, p.PluginID, p.CommandID, p.Args, &result); err != nil {
+			return nil, err
+		}
+		return map[string]any{"result": result}, nil
+	})
+
+	r.Register("plugins.list", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return d.buildPluginsListPayload(ctx, st)
+	})
+
+	r.Register("plugins.open", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+			PanelID  string `json:"panelId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" {
+			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
+		}
+		installed, err := loadExtJSON(ctx, d, extKeyPluginsInstalled, map[string]installedPluginRecord{})
+		if err != nil {
+			return nil, err
+		}
+		var rec *installedPluginRecord
+		if r, ok := installed[p.PluginID]; ok {
+			cp := r
+			rec = &cp
+		}
+		var status contracts.SupervisorStatus
+		if d.pluginBridge != nil {
+			status = d.pluginBridge.Status(p.PluginID)
+		}
+		st.appendPluginLog(p.PluginID, "info", "plugin opened", map[string]any{"panelId": p.PanelID})
+		return map[string]any{
+			"ok":       true,
+			"pluginId": p.PluginID,
+			"panelId":  p.PanelID,
+			"plugin":   rec,
+			"status":   status,
+		}, nil
+	})
+
+	r.Register("plugins.panelAction", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+			PanelID  string `json:"panelId"`
+			Action   string `json:"action"`
+			Payload  any    `json:"payload"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" || strings.TrimSpace(p.Action) == "" {
+			return nil, fmt.Errorf("%w: pluginId and action are required", contracts.ErrInvalidParams)
+		}
+		st.mu.Lock()
+		st.seq++
+		rec := panelActionRecord{
+			Seq:       st.seq,
+			PluginID:  p.PluginID,
+			PanelID:   p.PanelID,
+			Action:    p.Action,
+			Payload:   p.Payload,
+			Timestamp: extNowISO(),
+		}
+		acts := append(st.panelActions[p.PluginID], rec)
+		if len(acts) > maxPluginLogsPerID {
+			acts = acts[len(acts)-maxPluginLogsPerID:]
+		}
+		st.panelActions[p.PluginID] = acts
+		st.mu.Unlock()
+		d.publishExtEvent("plugins.panelAction", rec)
+		return map[string]any{"ok": true, "pluginId": p.PluginID, "panelId": p.PanelID, "action": p.Action, "seq": rec.Seq}, nil
+	})
+
+	r.Register("plugins.readPanelEntry", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+			PanelID  string `json:"panelId"`
+			Entry    string `json:"entry"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" {
+			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
+		}
+		installed, err := loadExtJSON(ctx, d, extKeyPluginsInstalled, map[string]installedPluginRecord{})
+		if err != nil {
+			return nil, err
+		}
+		rec, ok := installed[p.PluginID]
+		if !ok || rec.RootDir == "" {
+			st.mu.Lock()
+			dev, hasDev := st.devPlugins[p.PluginID]
+			var devRoot string
+			if hasDev {
+				devRoot = dev.RootDir
+			}
+			st.mu.Unlock()
+			if devRoot == "" {
+				return map[string]any{"pluginId": p.PluginID, "panelId": p.PanelID, "entry": p.Entry, "available": false, "content": ""}, nil
+			}
+			rec.RootDir = devRoot
+		}
+		entry := strings.TrimSpace(p.Entry)
+		if entry == "" && rec.Manifest != nil {
+			for _, panel := range rec.Manifest.Panels {
+				if panel.ID == p.PanelID && panel.Entry != "" {
+					entry = panel.Entry
+					break
+				}
+			}
+		}
+		if entry == "" {
+			return nil, fmt.Errorf("%w: entry is required", contracts.ErrInvalidParams)
+		}
+		resolved, err := plugins.ResolveArtifactPath(rec.RootDir, entry)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
+		}
+		data, err := extReadFileBounded(resolved, maxBundleReadBytes)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"pluginId":  p.PluginID,
+			"panelId":   p.PanelID,
+			"entry":     entry,
+			"available": true,
+			"content":   string(data),
+			"size":      len(data),
+		}, nil
+	})
+
+	r.Register("plugins.refresh", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		payload, err := d.buildPluginsListPayload(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		catalog, err := loadExtJSON(ctx, d, extKeyPluginsCatalog, []pluginCatalogRecord{})
+		if err != nil {
+			return nil, err
+		}
+		payload["ok"] = true
+		payload["catalogCount"] = len(catalog)
+		d.publishExtEvent("plugins.refreshed", map[string]any{"count": payload["count"], "catalogCount": len(catalog)})
+		return payload, nil
+	})
+
+	r.Register("plugins.restart", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" {
+			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
+		}
+		if d.pluginBridge == nil {
+			return nil, fmt.Errorf("%w: plugin bridge unavailable", contracts.ErrUnavailable)
+		}
+		if err := d.pluginBridge.Restart(ctx, p.PluginID); err != nil {
+			return nil, err
+		}
+		st.appendPluginLog(p.PluginID, "info", "plugin restarted", nil)
+		return map[string]any{"ok": true, "status": d.pluginBridge.Status(p.PluginID)}, nil
+	})
+
+	r.Register("plugins.setEnabled", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+			Enabled  bool   `json:"enabled"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" {
+			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
+		}
+		var updated installedPluginRecord
+		_, err := updateExtJSON(ctx, d, st, extKeyPluginsInstalled, map[string]installedPluginRecord{}, func(m *map[string]installedPluginRecord) error {
+			if *m == nil {
+				*m = make(map[string]installedPluginRecord)
+			}
+			rec, ok := (*m)[p.PluginID]
+			if !ok {
+				return fmt.Errorf("%w: plugin %q not installed", plugins.ErrPluginNotFound, p.PluginID)
+			}
+			rec.Enabled = p.Enabled
+			rec.UpdatedAt = extNowISO()
+			(*m)[p.PluginID] = rec
+			updated = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !p.Enabled && d.pluginBridge != nil && d.pluginBridge.Status(p.PluginID) == contracts.SupervisorRunning {
+			_ = d.pluginBridge.Stop(ctx, p.PluginID)
+		}
+		st.appendPluginLog(p.PluginID, "info", "plugin enabled state changed", map[string]any{"enabled": p.Enabled})
+		d.publishExtEvent("plugins.enabledChanged", map[string]any{"pluginId": p.PluginID, "enabled": p.Enabled})
+		return map[string]any{"ok": true, "plugin": updated}, nil
+	})
+
+	r.Register("plugins.setSystemEnabled", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Enabled bool `json:"enabled"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyPluginsSystem, pluginSystemState{Enabled: true}, func(s *pluginSystemState) error {
+			s.Enabled = p.Enabled
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if !p.Enabled && d.pluginBridge != nil {
+			installed, loadErr := loadExtJSON(ctx, d, extKeyPluginsInstalled, map[string]installedPluginRecord{})
+			if loadErr == nil {
+				for id := range installed {
+					if d.pluginBridge.Status(id) == contracts.SupervisorRunning {
+						_ = d.pluginBridge.Stop(ctx, id)
+					}
+				}
+			}
+		}
+		d.publishExtEvent("plugins.systemEnabledChanged", map[string]any{"enabled": p.Enabled})
+		return map[string]any{"ok": true, "enabled": p.Enabled}, nil
+	})
+
+	registerShot := func(method, kind string) {
+		r.Register(method, func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+			var p struct {
+				PluginID string   `json:"pluginId"`
+				Target   string   `json:"target"`
+				Label    string   `json:"label"`
+				Metadata any      `json:"metadata"`
+				Steps    []string `json:"steps"`
+			}
+			if err := decodeParams(params, &p); err != nil {
+				return nil, err
+			}
+			rec := pluginShotRecord{
+				ID:         st.nextID("shot"),
+				Kind:       kind,
+				PluginID:   p.PluginID,
+				Target:     p.Target,
+				Label:      p.Label,
+				StepCount:  len(p.Steps),
+				Steps:      p.Steps,
+				Headless:   true,
+				CapturedAt: extNowISO(),
+				Metadata:   p.Metadata,
+			}
+			st.mu.Lock()
+			st.pluginShots[rec.ID] = rec
+			st.mu.Unlock()
+			return map[string]any{"ok": true, "shot": rec}, nil
+		})
+	}
+	registerShot("plugins.shot", "plugin")
+	registerShot("plugins.shotChrome", "chrome")
+	registerShot("plugins.shotEditor", "editor")
+	registerShot("plugins.shotReplay", "replay")
+
+	r.Register("plugins.uninstall", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string `json:"pluginId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" {
+			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
+		}
+		if d.pluginBridge != nil && d.pluginBridge.Status(p.PluginID) == contracts.SupervisorRunning {
+			if err := d.pluginBridge.Stop(ctx, p.PluginID); err != nil {
+				return nil, err
+			}
+		}
+		removed := false
+		_, err := updateExtJSON(ctx, d, st, extKeyPluginsInstalled, map[string]installedPluginRecord{}, func(m *map[string]installedPluginRecord) error {
+			if _, ok := (*m)[p.PluginID]; ok {
+				delete(*m, p.PluginID)
+				removed = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		_, _ = updateExtJSON(ctx, d, st, extKeyPluginsConsent, map[string][]string{}, func(m *map[string][]string) error {
+			delete(*m, p.PluginID)
+			return nil
+		})
+		st.mu.Lock()
+		delete(st.pluginLogs, p.PluginID)
+		delete(st.panelActions, p.PluginID)
+		st.mu.Unlock()
+		d.publishExtEvent("plugins.uninstalled", map[string]any{"pluginId": p.PluginID})
+		return map[string]any{"ok": true, "pluginId": p.PluginID, "removed": removed}, nil
+	})
+
+	r.Register("plugins.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PluginID string                  `json:"pluginId"`
+			Version  string                  `json:"version"`
+			RootDir  string                  `json:"rootDir"`
+			Manifest *plugins.PluginManifest `json:"manifest"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.PluginID) == "" {
+			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
+		}
+		if p.Manifest != nil {
+			if err := plugins.ValidateManifest(*p.Manifest); err != nil {
+				return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
+			}
+			if d.pluginBridge != nil && p.RootDir != "" {
+				if err := d.pluginBridge.Register(*p.Manifest, p.RootDir); err != nil {
+					return nil, err
+				}
+			}
+		}
+		var updated installedPluginRecord
+		_, err := updateExtJSON(ctx, d, st, extKeyPluginsInstalled, map[string]installedPluginRecord{}, func(m *map[string]installedPluginRecord) error {
+			if *m == nil {
+				*m = make(map[string]installedPluginRecord)
+			}
+			rec, ok := (*m)[p.PluginID]
+			if !ok {
+				return fmt.Errorf("%w: plugin %q not installed", plugins.ErrPluginNotFound, p.PluginID)
+			}
+			if p.Version != "" {
+				rec.Version = p.Version
+			}
+			if p.RootDir != "" {
+				rec.RootDir = p.RootDir
+			}
+			if p.Manifest != nil {
+				rec.Manifest = p.Manifest
+				if p.Manifest.Name != "" {
+					rec.Name = p.Manifest.Name
+				}
+				if p.Manifest.Version != "" {
+					rec.Version = p.Manifest.Version
+				}
+			}
+			rec.UpdatedAt = extNowISO()
+			(*m)[p.PluginID] = rec
+			updated = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		st.appendPluginLog(p.PluginID, "info", "plugin updated", map[string]any{"version": updated.Version})
+		d.publishExtEvent("plugins.updated", map[string]any{"pluginId": p.PluginID, "version": updated.Version})
+		return map[string]any{"ok": true, "plugin": updated}, nil
+	})
+}
+
+func (d *Daemon) buildPluginsListPayload(ctx context.Context, st *remoteExtState) (map[string]any, error) {
+	installed, err := loadExtJSON(ctx, d, extKeyPluginsInstalled, map[string]installedPluginRecord{})
+	if err != nil {
+		return nil, err
+	}
+	sys, err := loadExtJSON(ctx, d, extKeyPluginsSystem, pluginSystemState{Enabled: true})
+	if err != nil {
+		return nil, err
+	}
+	items := make([]map[string]any, 0, len(installed))
+	for _, rec := range installed {
+		var status contracts.SupervisorStatus
+		if d.pluginBridge != nil {
+			status = d.pluginBridge.Status(rec.ID)
+		}
+		items = append(items, map[string]any{
+			"id":          rec.ID,
+			"name":        rec.Name,
+			"version":     rec.Version,
+			"source":      rec.Source,
+			"rootDir":     rec.RootDir,
+			"enabled":     rec.Enabled,
+			"status":      status,
+			"manifest":    rec.Manifest,
+			"installedAt": rec.InstalledAt,
+			"updatedAt":   rec.UpdatedAt,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i]["id"].(string) < items[j]["id"].(string)
+	})
+	resp := map[string]any{
+		"plugins":       items,
+		"count":         len(items),
+		"systemEnabled": sys.Enabled,
+	}
+	if d.pluginSlotPool != nil {
+		resp["slotPool"] = d.pluginSlotPool.Stats()
+	}
+	return resp, nil
+}
+
+// ============================================================================
+// 2. mcpServers (23 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtMCPServersFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("mcpServers.add", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			mcp.ServerConfig
+			Workspaces   []string        `json:"workspaces"`
+			AgentEnabled map[string]bool `json:"agentEnabled"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		cfg := p.ServerConfig
+		if strings.TrimSpace(cfg.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		if cfg.Transport == "" {
+			if cfg.URL != "" {
+				cfg.Transport = mcp.TransportHTTP
+			} else {
+				cfg.Transport = mcp.TransportStdio
+			}
+		}
+		now := extNowISO()
+		rec := mcpServerRecord{
+			Config:       cfg,
+			Enabled:      !cfg.Disabled,
+			Workspaces:   p.Workspaces,
+			AgentEnabled: p.AgentEnabled,
+			CreatedAt:    now,
+			UpdatedAt:    now,
+		}
+		var info mcp.InitializeResult
+		var started bool
+		if d.mcpHost != nil && (cfg.Command != "" || cfg.URL != "") {
+			var err error
+			info, err = d.mcpHost.RegisterAndStart(ctx, cfg)
+			if err != nil {
+				rec.LastError = err.Error()
+				_, _ = updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+					if *m == nil {
+						*m = make(map[string]mcpServerRecord)
+					}
+					(*m)[cfg.Name] = rec
+					return nil
+				})
+				return nil, err
+			}
+			started = true
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+			if *m == nil {
+				*m = make(map[string]mcpServerRecord)
+			}
+			if prev, ok := (*m)[cfg.Name]; ok {
+				rec.CreatedAt = prev.CreatedAt
+			}
+			(*m)[cfg.Name] = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.AdvanceEpoch()
+		}
+		return map[string]any{"ok": true, "server": rec, "info": info, "started": started, "epoch": epoch}, nil
+	})
+
+	r.Register("mcpServers.agentFiles.allow", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Agent string `json:"agent"`
+			Path  string `json:"path"`
+			Allow *bool  `json:"allow"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		key := extFirstNonEmpty(p.Path, p.Agent, "*")
+		allow := true
+		if p.Allow != nil {
+			allow = *p.Allow
+		}
+		saved, err := updateExtJSON(ctx, d, st, extKeyMCPAgentFilesAllow, map[string]bool{}, func(m *map[string]bool) error {
+			if *m == nil {
+				*m = make(map[string]bool)
+			}
+			(*m)[key] = allow
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "key": key, "allow": allow, "allowed": saved}, nil
+	})
+
+	r.Register("mcpServers.cancelProblems", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string `json:"name"`
+			ServerName string `json:"serverName"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		name := extFirstNonEmpty(p.Name, p.ServerName)
+		st.mu.Lock()
+		cleared := 0
+		if name == "" {
+			for k, v := range st.mcpProblems {
+				cleared += len(v)
+				delete(st.mcpProblems, k)
+			}
+		} else {
+			cleared = len(st.mcpProblems[name])
+			delete(st.mcpProblems, name)
+		}
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "cleared": cleared}, nil
+	})
+
+	r.Register("mcpServers.connect", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		configs, err := loadExtJSON(ctx, d, extKeyMCPServers, map[string]mcpServerRecord{})
+		if err != nil {
+			return nil, err
+		}
+		rec, ok := configs[p.Name]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s", mcp.ErrServerNotFound, p.Name)
+		}
+		if d.mcpHost == nil {
+			return nil, fmt.Errorf("%w: mcp host unavailable", contracts.ErrUnavailable)
+		}
+		info, err := d.mcpHost.RegisterAndStart(ctx, rec.Config)
+		if err != nil {
+			st.mu.Lock()
+			st.mcpProblems[p.Name] = append(st.mcpProblems[p.Name], mcpProblemRecord{
+				ID:         st.nextID("mcp-prob"),
+				ServerName: p.Name,
+				Severity:   "error",
+				Message:    err.Error(),
+				Timestamp:  extNowISO(),
+			})
+			st.mu.Unlock()
+			return nil, err
+		}
+		st.mu.Lock()
+		delete(st.mcpStaleSessions, p.Name)
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "name": p.Name, "info": info, "epoch": d.mcpHost.Epoch()}, nil
+	})
+
+	r.Register("mcpServers.copy", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string   `json:"name"`
+			TargetName string   `json:"targetName"`
+			Workspaces []string `json:"workspaces"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.TargetName) == "" {
+			return nil, fmt.Errorf("%w: name and targetName are required", contracts.ErrInvalidParams)
+		}
+		var copied mcpServerRecord
+		_, err := updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+			src, ok := (*m)[p.Name]
+			if !ok {
+				return fmt.Errorf("%w: %s", mcp.ErrServerNotFound, p.Name)
+			}
+			now := extNowISO()
+			copied = src
+			copied.Config.Name = p.TargetName
+			if p.Workspaces != nil {
+				copied.Workspaces = append([]string(nil), p.Workspaces...)
+			}
+			copied.CreatedAt = now
+			copied.UpdatedAt = now
+			(*m)[p.TargetName] = copied
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "server": copied}, nil
+	})
+
+	r.Register("mcpServers.details", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		configs, err := loadExtJSON(ctx, d, extKeyMCPServers, map[string]mcpServerRecord{})
+		if err != nil {
+			return nil, err
+		}
+		rec, ok := configs[p.Name]
+		connected := false
+		var epoch uint64
+		var tools []mcp.Tool
+		var resources []mcp.Resource
+		var prompts []mcp.Prompt
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.Epoch()
+			for _, name := range d.mcpHost.Servers() {
+				if name == p.Name {
+					connected = true
+					tools, _ = d.mcpHost.ListTools(ctx, p.Name)
+					resources, _ = d.mcpHost.ListResources(ctx, p.Name)
+					prompts, _ = d.mcpHost.ListPrompts(ctx, p.Name)
+					break
+				}
+			}
+		}
+		st.mu.Lock()
+		probs := append([]mcpProblemRecord(nil), st.mcpProblems[p.Name]...)
+		var signIn *mcpSignInSession
+		if s, has := st.mcpSignIns[p.Name]; has {
+			cp := *s
+			signIn = &cp
+		}
+		st.mu.Unlock()
+		if !ok && !connected {
+			return nil, fmt.Errorf("%w: %s", mcp.ErrServerNotFound, p.Name)
+		}
+		return map[string]any{
+			"name":      p.Name,
+			"connected": connected,
+			"server":    rec,
+			"tools":     tools,
+			"resources": resources,
+			"prompts":   prompts,
+			"problems":  probs,
+			"signIn":    signIn,
+			"epoch":     epoch,
+		}, nil
+	})
+
+	r.Register("mcpServers.discover", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Agents      []string          `json:"agents"`
+			ConfigPaths map[string]string `json:"configPaths"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		agents := p.Agents
+		if len(agents) == 0 {
+			agents = mcp.KnownAgentConfigs
+		}
+		discovered := make([]map[string]any, 0)
+		for agent, cfgPath := range p.ConfigPaths {
+			canon, ok := mcp.CanonicalConfigAgent(agent)
+			if !ok {
+				canon = agent
+			}
+			servers, err := mcp.ImportAgentConfig(canon, cfgPath)
+			if err != nil {
+				discovered = append(discovered, map[string]any{"agent": canon, "path": cfgPath, "error": err.Error()})
+				continue
+			}
+			own, _ := mcp.ReadAgentOwnServerNames(canon, cfgPath)
+			discovered = append(discovered, map[string]any{
+				"agent":    canon,
+				"path":     cfgPath,
+				"servers":  servers,
+				"ownNames": own,
+			})
+		}
+		return map[string]any{
+			"knownAgents": agents,
+			"discovered":  discovered,
+			"count":       len(discovered),
+		}, nil
+	})
+
+	r.Register("mcpServers.list", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		configs, err := loadExtJSON(ctx, d, extKeyMCPServers, map[string]mcpServerRecord{})
+		if err != nil {
+			return nil, err
+		}
+		var live []string
+		var epoch uint64
+		var shared int
+		if d.mcpHost != nil {
+			live = d.mcpHost.Servers()
+			epoch = d.mcpHost.Epoch()
+			shared = d.mcpHost.SharedConnectionCount()
+		}
+		if live == nil {
+			live = []string{}
+		}
+		return map[string]any{
+			"servers":           live,
+			"configs":           configs,
+			"epoch":             epoch,
+			"sharedConnections": shared,
+		}, nil
+	})
+
+	r.Register("mcpServers.move", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string   `json:"name"`
+			TargetName string   `json:"targetName"`
+			Workspaces []string `json:"workspaces"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		target := extFirstNonEmpty(p.TargetName, p.Name)
+		var moved mcpServerRecord
+		_, err := updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+			src, ok := (*m)[p.Name]
+			if !ok {
+				return fmt.Errorf("%w: %s", mcp.ErrServerNotFound, p.Name)
+			}
+			moved = src
+			moved.Config.Name = target
+			if p.Workspaces != nil {
+				moved.Workspaces = append([]string(nil), p.Workspaces...)
+			}
+			moved.UpdatedAt = extNowISO()
+			if target != p.Name {
+				delete(*m, p.Name)
+			}
+			(*m)[target] = moved
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if target != p.Name && d.mcpHost != nil {
+			_ = d.mcpHost.Remove(ctx, p.Name)
+		}
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.AdvanceEpoch()
+		}
+		return map[string]any{"ok": true, "server": moved, "epoch": epoch}, nil
+	})
+
+	r.Register("mcpServers.previewPaste", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Raw    string          `json:"raw"`
+			Text   string          `json:"text"`
+			JSON   string          `json:"json"`
+			Config json.RawMessage `json:"config"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		raw := extFirstNonEmpty(p.Raw, p.Text, p.JSON, string(p.Config))
+		if raw == "" {
+			return map[string]any{"valid": false, "servers": []mcp.ServerConfig{}, "conflicts": []string{}, "errors": []string{"empty paste payload"}}, nil
+		}
+		candidates, parseErrs := parseMCPPasteConfigs(raw)
+		existing, _ := loadExtJSON(ctx, d, extKeyMCPServers, map[string]mcpServerRecord{})
+		conflicts := make([]string, 0)
+		for _, c := range candidates {
+			if _, ok := existing[c.Name]; ok {
+				conflicts = append(conflicts, c.Name)
+			}
+		}
+		return map[string]any{
+			"valid":     len(parseErrs) == 0 && len(candidates) > 0,
+			"servers":   candidates,
+			"conflicts": conflicts,
+			"errors":    parseErrs,
+		}, nil
+	})
+
+	r.Register("mcpServers.problems", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		probs := make([]mcpProblemRecord, 0)
+		if p.Name != "" {
+			probs = append(probs, st.mcpProblems[p.Name]...)
+		} else {
+			for _, list := range st.mcpProblems {
+				probs = append(probs, list...)
+			}
+		}
+		st.mu.Unlock()
+		configs, _ := loadExtJSON(ctx, d, extKeyMCPServers, map[string]mcpServerRecord{})
+		for name, rec := range configs {
+			if p.Name != "" && name != p.Name {
+				continue
+			}
+			if rec.LastError != "" {
+				probs = append(probs, mcpProblemRecord{
+					ID:         "cfg-" + name,
+					ServerName: name,
+					Severity:   "error",
+					Message:    rec.LastError,
+					Timestamp:  rec.UpdatedAt,
+				})
+			}
+		}
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.Epoch()
+		}
+		return map[string]any{"problems": probs, "count": len(probs), "epoch": epoch}, nil
+	})
+
+	r.Register("mcpServers.remove", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		var liveErr error
+		if d.mcpHost != nil {
+			liveErr = d.mcpHost.Remove(ctx, p.Name)
+		}
+		removedCfg := false
+		_, err := updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+			if _, ok := (*m)[p.Name]; ok {
+				delete(*m, p.Name)
+				removedCfg = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if liveErr != nil && !removedCfg {
+			return nil, liveErr
+		}
+		st.mu.Lock()
+		delete(st.mcpProblems, p.Name)
+		delete(st.mcpStaleSessions, p.Name)
+		delete(st.mcpSignIns, p.Name)
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "name": p.Name}, nil
+	})
+
+	r.Register("mcpServers.sessions.restart", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string `json:"name"`
+			ServerName string `json:"serverName"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		target := extFirstNonEmpty(p.Name, p.ServerName)
+		configs, err := loadExtJSON(ctx, d, extKeyMCPServers, map[string]mcpServerRecord{})
+		if err != nil {
+			return nil, err
+		}
+		restarted := make([]string, 0)
+		errs := make(map[string]string)
+		names := make([]string, 0, len(configs))
+		if target != "" {
+			names = append(names, target)
+		} else {
+			for k := range configs {
+				names = append(names, k)
+			}
+			sort.Strings(names)
+		}
+		for _, name := range names {
+			rec, ok := configs[name]
+			if !ok {
+				if target != "" {
+					return nil, fmt.Errorf("%w: %s", mcp.ErrServerNotFound, name)
+				}
+				continue
+			}
+			if d.mcpHost != nil {
+				_ = d.mcpHost.Remove(ctx, name)
+				if rec.Config.Command != "" || rec.Config.URL != "" {
+					if _, rerr := d.mcpHost.RegisterAndStart(ctx, rec.Config); rerr != nil {
+						errs[name] = rerr.Error()
+						continue
+					}
+				}
+			}
+			st.mu.Lock()
+			delete(st.mcpStaleSessions, name)
+			st.mu.Unlock()
+			restarted = append(restarted, name)
+		}
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.AdvanceEpoch()
+		}
+		return map[string]any{"ok": len(errs) == 0, "restarted": restarted, "errors": errs, "epoch": epoch}, nil
+	})
+
+	r.Register("mcpServers.sessions.stale", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string `json:"name"`
+			ServerName string `json:"serverName"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		filter := extFirstNonEmpty(p.Name, p.ServerName)
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.Epoch()
+		}
+		st.mu.Lock()
+		stale := make([]map[string]any, 0, len(st.mcpStaleSessions))
+		for name, markedEpoch := range st.mcpStaleSessions {
+			if filter != "" && name != filter {
+				continue
+			}
+			stale = append(stale, map[string]any{"name": name, "markedEpoch": markedEpoch, "currentEpoch": epoch})
+		}
+		st.mu.Unlock()
+		return map[string]any{"stale": stale, "count": len(stale), "epoch": epoch}, nil
+	})
+
+	r.Register("mcpServers.setAgentEnabled", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name    string `json:"name"`
+			Agent   string `json:"agent"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" || strings.TrimSpace(p.Agent) == "" {
+			return nil, fmt.Errorf("%w: name and agent are required", contracts.ErrInvalidParams)
+		}
+		agent := p.Agent
+		if canon, ok := mcp.CanonicalConfigAgent(agent); ok {
+			agent = canon
+		}
+		var updated mcpServerRecord
+		_, err := updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+			rec, ok := (*m)[p.Name]
+			if !ok {
+				return fmt.Errorf("%w: %s", mcp.ErrServerNotFound, p.Name)
+			}
+			if rec.AgentEnabled == nil {
+				rec.AgentEnabled = make(map[string]bool)
+			}
+			rec.AgentEnabled[agent] = p.Enabled
+			rec.UpdatedAt = extNowISO()
+			(*m)[p.Name] = rec
+			updated = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.AdvanceEpoch()
+			st.mu.Lock()
+			st.mcpStaleSessions[p.Name] = epoch
+			st.mu.Unlock()
+		}
+		return map[string]any{"ok": true, "server": updated, "agent": agent, "enabled": p.Enabled, "epoch": epoch}, nil
+	})
+
+	r.Register("mcpServers.setSharedProcess", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name   string `json:"name"`
+			Shared bool   `json:"shared"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		var updated mcpServerRecord
+		_, err := updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+			rec, ok := (*m)[p.Name]
+			if !ok {
+				return fmt.Errorf("%w: %s", mcp.ErrServerNotFound, p.Name)
+			}
+			rec.Config.Shared = p.Shared
+			rec.UpdatedAt = extNowISO()
+			(*m)[p.Name] = rec
+			updated = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.AdvanceEpoch()
+		}
+		return map[string]any{"ok": true, "server": updated, "epoch": epoch}, nil
+	})
+
+	r.Register("mcpServers.setWorkspaces", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string   `json:"name"`
+			Workspaces []string `json:"workspaces"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		var updated mcpServerRecord
+		_, err := updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+			rec, ok := (*m)[p.Name]
+			if !ok {
+				return fmt.Errorf("%w: %s", mcp.ErrServerNotFound, p.Name)
+			}
+			rec.Workspaces = append([]string(nil), p.Workspaces...)
+			rec.UpdatedAt = extNowISO()
+			(*m)[p.Name] = rec
+			updated = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.AdvanceEpoch()
+		}
+		return map[string]any{"ok": true, "server": updated, "epoch": epoch}, nil
+	})
+
+	r.Register("mcpServers.signIn.start", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name    string `json:"name"`
+			AuthURL string `json:"authUrl"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		now := extNowISO()
+		sess := &mcpSignInSession{
+			ID:         st.nextID("mcp-signin"),
+			ServerName: p.Name,
+			State:      "pending",
+			AuthURL:    p.AuthURL,
+			StartedAt:  now,
+			UpdatedAt:  now,
+		}
+		st.mu.Lock()
+		st.mcpSignIns[p.Name] = sess
+		cp := *sess
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "session": cp}, nil
+	})
+
+	r.Register("mcpServers.signIn.wait", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+			ID   string `json:"id"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+		}
+		st.mu.Lock()
+		sess := findMCPSignInLocked(st, p.Name, p.ID)
+		var cp *mcpSignInSession
+		if sess != nil {
+			v := *sess
+			cp = &v
+		}
+		st.mu.Unlock()
+		if cp == nil {
+			return map[string]any{"ok": true, "found": false, "state": "none"}, nil
+		}
+		return map[string]any{"ok": true, "found": true, "session": cp, "state": cp.State}, nil
+	})
+
+	r.Register("mcpServers.signIn.finish", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+			ID   string `json:"id"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		sess := findMCPSignInLocked(st, p.Name, p.ID)
+		if sess == nil {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: no active sign-in session", contracts.ErrInvalidState)
+		}
+		if sess.Cancelled {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: sign-in session cancelled", contracts.ErrInvalidState)
+		}
+		sess.State = "completed"
+		sess.UpdatedAt = extNowISO()
+		cp := *sess
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "session": cp}, nil
+	})
+
+	r.Register("mcpServers.signIn.cancel", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+			ID   string `json:"id"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		sess := findMCPSignInLocked(st, p.Name, p.ID)
+		if sess == nil {
+			st.mu.Unlock()
+			return map[string]any{"ok": true, "cancelled": false}, nil
+		}
+		sess.Cancelled = true
+		sess.State = "cancelled"
+		sess.UpdatedAt = extNowISO()
+		cp := *sess
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "cancelled": true, "session": cp}, nil
+	})
+
+	r.Register("mcpServers.signOut", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		st.mu.Lock()
+		delete(st.mcpSignIns, p.Name)
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "name": p.Name}, nil
+	})
+
+	r.Register("mcpServers.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string            `json:"name"`
+			Transport  string            `json:"transport"`
+			Command    *string           `json:"command"`
+			Args       []string          `json:"args"`
+			Env        map[string]string `json:"env"`
+			Dir        *string           `json:"dir"`
+			URL        *string           `json:"url"`
+			Headers    map[string]string `json:"headers"`
+			Shared     *bool             `json:"shared"`
+			Disabled   *bool             `json:"disabled"`
+			Workspaces []string          `json:"workspaces"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		var updated mcpServerRecord
+		_, err := updateExtJSON(ctx, d, st, extKeyMCPServers, map[string]mcpServerRecord{}, func(m *map[string]mcpServerRecord) error {
+			rec, ok := (*m)[p.Name]
+			if !ok {
+				return fmt.Errorf("%w: %s", mcp.ErrServerNotFound, p.Name)
+			}
+			if p.Transport != "" {
+				rec.Config.Transport = p.Transport
+			}
+			if p.Command != nil {
+				rec.Config.Command = *p.Command
+			}
+			if p.Args != nil {
+				rec.Config.Args = append([]string(nil), p.Args...)
+			}
+			if p.Env != nil {
+				rec.Config.Env = p.Env
+			}
+			if p.Dir != nil {
+				rec.Config.Dir = *p.Dir
+			}
+			if p.URL != nil {
+				rec.Config.URL = *p.URL
+			}
+			if p.Headers != nil {
+				rec.Config.Headers = p.Headers
+			}
+			if p.Shared != nil {
+				rec.Config.Shared = *p.Shared
+			}
+			if p.Disabled != nil {
+				rec.Config.Disabled = *p.Disabled
+				rec.Enabled = !*p.Disabled
+			}
+			if p.Workspaces != nil {
+				rec.Workspaces = append([]string(nil), p.Workspaces...)
+			}
+			rec.UpdatedAt = extNowISO()
+			(*m)[p.Name] = rec
+			updated = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		var epoch uint64
+		if d.mcpHost != nil {
+			epoch = d.mcpHost.AdvanceEpoch()
+		}
+		return map[string]any{"ok": true, "server": updated, "epoch": epoch}, nil
+	})
+}
+
+func findMCPSignInLocked(st *remoteExtState, name, id string) *mcpSignInSession {
+	if name != "" {
+		if s, ok := st.mcpSignIns[name]; ok {
+			return s
+		}
+	}
+	if id != "" {
+		for _, s := range st.mcpSignIns {
+			if s.ID == id {
+				return s
+			}
+		}
+	}
+	return nil
+}
+
+func parseMCPPasteConfigs(raw string) ([]mcp.ServerConfig, []string) {
+	var single mcp.ServerConfig
+	if err := json.Unmarshal([]byte(raw), &single); err == nil && strings.TrimSpace(single.Name) != "" {
+		return []mcp.ServerConfig{single}, nil
+	}
+	var wrapper struct {
+		MCPServers map[string]mcp.ServerConfig `json:"mcpServers"`
+	}
+	if err := json.Unmarshal([]byte(raw), &wrapper); err == nil && len(wrapper.MCPServers) > 0 {
+		keys := make([]string, 0, len(wrapper.MCPServers))
+		for k := range wrapper.MCPServers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make([]mcp.ServerConfig, 0, len(keys))
+		for _, k := range keys {
+			c := wrapper.MCPServers[k]
+			if c.Name == "" {
+				c.Name = k
+			}
+			out = append(out, c)
+		}
+		return out, nil
+	}
+	var list []mcp.ServerConfig
+	if err := json.Unmarshal([]byte(raw), &list); err == nil && len(list) > 0 {
+		return list, nil
+	}
+	return []mcp.ServerConfig{}, []string{"invalid MCP JSON configuration"}
+}
+
+// ============================================================================
+// 3. skills (18 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
+	st := d.extState()
+
+	skillsRoot := func() string {
+		return filepath.Join(d.cfg.DataRoot, "skills")
+	}
+
+	r.Register("skills.autoUpdateBundledOrca", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		enabled := true
+		if p.Enabled != nil {
+			enabled = *p.Enabled
+		}
+		saved, err := updateExtJSON(ctx, d, st, extKeySkillsBundled, bundledOrcaSkillState{}, func(s *bundledOrcaSkillState) error {
+			s.AutoUpdate = enabled
+			s.UpdatedAt = extNowISO()
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "autoUpdate": saved.AutoUpdate, "updatedAt": saved.UpdatedAt}, nil
+	})
+
+	r.Register("skills.beginUpload", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string `json:"name"`
+			Filename   string `json:"filename"`
+			TotalBytes int64  `json:"totalBytes"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if p.Name != "" && !skills.ValidateSkillName(p.Name) {
+			return nil, fmt.Errorf("%w: invalid skill name %q", skills.ErrInvalidSkill, p.Name)
+		}
+		if p.TotalBytes > skills.DefaultMaxTotalBytes {
+			return nil, fmt.Errorf("%w: totalBytes %d exceeds limit %d", skills.ErrArchiveLimitExceeded, p.TotalBytes, skills.DefaultMaxTotalBytes)
+		}
+		uploadDir := filepath.Join(d.cfg.DataRoot, "skill-uploads")
+		if err := os.MkdirAll(uploadDir, 0o700); err != nil {
+			return nil, err
+		}
+		id := st.nextID("skill-up")
+		ext := ".zip"
+		if strings.HasSuffix(strings.ToLower(p.Filename), ".tar.gz") || strings.HasSuffix(strings.ToLower(p.Filename), ".tgz") {
+			ext = ".tar.gz"
+		}
+		tempPath := filepath.Join(uploadDir, id+ext)
+		f, err := os.OpenFile(tempPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		_ = f.Close()
+		sess := &skillUploadSession{
+			ID:         id,
+			Name:       p.Name,
+			Filename:   p.Filename,
+			TempPath:   tempPath,
+			TotalBytes: p.TotalBytes,
+			CreatedAt:  extNowISO(),
+		}
+		st.mu.Lock()
+		st.skillUploads[id] = sess
+		cp := *sess
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "upload": cp, "uploadId": id}, nil
+	})
+
+	r.Register("skills.uploadChunk", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			UploadID string `json:"uploadId"`
+			Data     string `json:"data"`
+			Base64   string `json:"base64"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.UploadID) == "" {
+			return nil, fmt.Errorf("%w: uploadId is required", contracts.ErrInvalidParams)
+		}
+		encoded := extFirstNonEmpty(p.Base64, p.Data)
+		chunk, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid base64 chunk: %v", contracts.ErrInvalidParams, err)
+		}
+		st.mu.Lock()
+		sess, ok := st.skillUploads[p.UploadID]
+		if !ok || sess.Cancelled || sess.Committed {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: upload %q not active", contracts.ErrInvalidState, p.UploadID)
+		}
+		if sess.BytesReceived+int64(len(chunk)) > skills.DefaultMaxTotalBytes {
+			st.mu.Unlock()
+			return nil, skills.ErrArchiveLimitExceeded
+		}
+		tempPath := sess.TempPath
+		st.mu.Unlock()
+
+		f, err := os.OpenFile(tempPath, os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		n, werr := f.Write(chunk)
+		cerr := f.Close()
+		if werr != nil {
+			return nil, werr
+		}
+		if cerr != nil {
+			return nil, cerr
+		}
+
+		st.mu.Lock()
+		sess.BytesReceived += int64(n)
+		sess.ChunkCount++
+		bytesRec := sess.BytesReceived
+		chunks := sess.ChunkCount
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "uploadId": p.UploadID, "bytesReceived": bytesRec, "chunkCount": chunks}, nil
+	})
+
+	r.Register("skills.commitUpload", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			UploadID  string `json:"uploadId"`
+			Overwrite bool   `json:"overwrite"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.UploadID) == "" {
+			return nil, fmt.Errorf("%w: uploadId is required", contracts.ErrInvalidParams)
+		}
+		st.mu.Lock()
+		sess, ok := st.skillUploads[p.UploadID]
+		if !ok || sess.Cancelled || sess.Committed {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: upload %q not active", contracts.ErrInvalidState, p.UploadID)
+		}
+		tempPath := sess.TempPath
+		sess.Committed = true
+		st.mu.Unlock()
+		defer func() { _ = os.Remove(tempPath) }()
+
+		if d.skillManager == nil {
+			return nil, fmt.Errorf("%w: skill manager unavailable", contracts.ErrUnavailable)
+		}
+		rec, err := d.skillManager.InstallFromArchive(ctx, tempPath, p.Overwrite)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.recordManagedSkill(ctx, st, rec); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "uploadId": p.UploadID, "skill": rec}, nil
+	})
+
+	r.Register("skills.cancelUpload", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			UploadID string `json:"uploadId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.UploadID) == "" {
+			return nil, fmt.Errorf("%w: uploadId is required", contracts.ErrInvalidParams)
+		}
+		st.mu.Lock()
+		sess, ok := st.skillUploads[p.UploadID]
+		var tempPath string
+		if ok {
+			sess.Cancelled = true
+			tempPath = sess.TempPath
+			delete(st.skillUploads, p.UploadID)
+		}
+		st.mu.Unlock()
+		if tempPath != "" {
+			_ = os.Remove(tempPath)
+		}
+		return map[string]any{"ok": true, "uploadId": p.UploadID, "cancelled": ok}, nil
+	})
+
+	r.Register("skills.cancelInstall", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		cancelled := false
+		st.mu.Lock()
+		for k, prog := range st.skillProgress {
+			if (p.ID != "" && k == p.ID) || (p.Name != "" && prog.Name == p.Name) {
+				prog.Cancelled = true
+				prog.State = "cancelled"
+				prog.UpdatedAt = extNowISO()
+				cancelled = true
+			}
+		}
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "cancelled": cancelled}, nil
+	})
+
+	r.Register("skills.delete", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		if err := d.skillManager.Delete(ctx, p.Name); err != nil {
+			return nil, err
+		}
+		_, _ = updateExtJSON(ctx, d, st, extKeySkillsManaged, map[string]managedSkillRecord{}, func(m *map[string]managedSkillRecord) error {
+			delete(*m, p.Name)
+			return nil
+		})
+		return map[string]any{"ok": true, "name": p.Name}, nil
+	})
+
+	r.Register("skills.discover", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Roots       []string `json:"roots"`
+			ArchivePath string   `json:"archivePath"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		var (
+			recs []skills.SkillRecord
+			err  error
+		)
+		if p.ArchivePath != "" {
+			recs, err = skills.DiscoverArchive(p.ArchivePath, skills.ArchiveLimits{})
+		} else {
+			roots := p.Roots
+			if len(roots) == 0 {
+				roots = []string{skillsRoot()}
+			}
+			recs, err = skills.DiscoverLocal(roots)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if recs == nil {
+			recs = []skills.SkillRecord{}
+		}
+		return map[string]any{"skills": recs, "count": len(recs)}, nil
+	})
+
+	r.Register("skills.planBundledOrca", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			TargetRoots []string `json:"targetRoots"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		local, err := skills.DiscoverLocal([]string{skillsRoot()})
+		if err != nil {
+			return nil, err
+		}
+		planID := st.nextID("skill-plan")
+		bState, _ := updateExtJSON(ctx, d, st, extKeySkillsBundled, bundledOrcaSkillState{}, func(s *bundledOrcaSkillState) error {
+			s.LastPlanID = planID
+			s.UpdatedAt = extNowISO()
+			return nil
+		})
+		return map[string]any{
+			"planId":     planID,
+			"skills":     local,
+			"targets":    p.TargetRoots,
+			"autoUpdate": bState.AutoUpdate,
+			"actions":    []any{},
+		}, nil
+	})
+
+	r.Register("skills.executeBundledOrca", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			PlanID      string   `json:"planId"`
+			TargetRoots []string `json:"targetRoots"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if len(p.TargetRoots) > 0 && d.skillManager != nil {
+			if err := d.skillManager.SyncTargets(ctx, p.TargetRoots); err != nil {
+				return nil, err
+			}
+		}
+		_, _ = updateExtJSON(ctx, d, st, extKeySkillsBundled, bundledOrcaSkillState{}, func(s *bundledOrcaSkillState) error {
+			if p.PlanID != "" {
+				s.LastPlanID = p.PlanID
+			}
+			s.LastExecutedAt = extNowISO()
+			s.UpdatedAt = s.LastExecutedAt
+			return nil
+		})
+		needsRecovery := false
+		if d.skillJournal != nil {
+			needsRecovery = d.skillJournal.NeedsRecovery()
+		}
+		return map[string]any{
+			"ok":            true,
+			"planId":        p.PlanID,
+			"syncedTargets": p.TargetRoots,
+			"needsRecovery": needsRecovery,
+		}, nil
+	})
+
+	r.Register("skills.getInstallProgress", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		items := make([]skillInstallProgress, 0, len(st.skillProgress))
+		for k, prog := range st.skillProgress {
+			if p.ID != "" && k != p.ID {
+				continue
+			}
+			if p.Name != "" && prog.Name != p.Name {
+				continue
+			}
+			items = append(items, *prog)
+		}
+		st.mu.Unlock()
+		return map[string]any{"progress": items, "count": len(items)}, nil
+	})
+
+	r.Register("skills.install", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			SrcDir      string `json:"srcDir"`
+			ArchivePath string `json:"archivePath"`
+			Overwrite   bool   `json:"overwrite"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if p.SrcDir == "" && p.ArchivePath == "" {
+			return nil, fmt.Errorf("%w: srcDir or archivePath is required", contracts.ErrInvalidParams)
+		}
+		if d.skillManager == nil {
+			return nil, fmt.Errorf("%w: skill manager unavailable", contracts.ErrUnavailable)
+		}
+		progID := st.nextID("skill-inst")
+		st.mu.Lock()
+		st.skillProgress[progID] = &skillInstallProgress{ID: progID, State: "installing", Percent: 10, UpdatedAt: extNowISO()}
+		st.mu.Unlock()
+		var (
+			rec skills.SkillRecord
+			err error
+		)
+		if p.ArchivePath != "" {
+			rec, err = d.skillManager.InstallFromArchive(ctx, p.ArchivePath, p.Overwrite)
+		} else {
+			rec, err = d.skillManager.Install(ctx, p.SrcDir, p.Overwrite)
+		}
+		st.mu.Lock()
+		if err != nil {
+			st.skillProgress[progID] = &skillInstallProgress{ID: progID, State: "failed", Message: err.Error(), UpdatedAt: extNowISO()}
+			st.mu.Unlock()
+			return nil, err
+		}
+		st.skillProgress[progID] = &skillInstallProgress{ID: progID, Name: rec.Metadata.Name, State: "completed", Percent: 100, UpdatedAt: extNowISO()}
+		st.mu.Unlock()
+		if err := d.recordManagedSkill(ctx, st, rec); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "id": progID, "skill": rec}, nil
+	})
+
+	r.Register("skills.installBundle", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ArchivePath string   `json:"archivePath"`
+			SrcDirs     []string `json:"srcDirs"`
+			Overwrite   bool     `json:"overwrite"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if p.ArchivePath == "" && len(p.SrcDirs) == 0 {
+			return nil, fmt.Errorf("%w: archivePath or srcDirs is required", contracts.ErrInvalidParams)
+		}
+		if d.skillManager == nil {
+			return nil, fmt.Errorf("%w: skill manager unavailable", contracts.ErrUnavailable)
+		}
+		installed := make([]skills.SkillRecord, 0)
+		errs := make([]string, 0)
+		if p.ArchivePath != "" {
+			rec, err := d.skillManager.InstallFromArchive(ctx, p.ArchivePath, p.Overwrite)
+			if err != nil {
+				errs = append(errs, err.Error())
+			} else {
+				installed = append(installed, rec)
+				_ = d.recordManagedSkill(ctx, st, rec)
+			}
+		}
+		for _, dir := range p.SrcDirs {
+			rec, err := d.skillManager.Install(ctx, dir, p.Overwrite)
+			if err != nil {
+				errs = append(errs, err.Error())
+				continue
+			}
+			installed = append(installed, rec)
+			_ = d.recordManagedSkill(ctx, st, rec)
+		}
+		return map[string]any{"ok": len(errs) == 0, "installed": installed, "errors": errs}, nil
+	})
+
+	r.Register("skills.listManagedInstalls", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		managed, err := loadExtJSON(ctx, d, extKeySkillsManaged, map[string]managedSkillRecord{})
+		if err != nil {
+			return nil, err
+		}
+		list := make([]managedSkillRecord, 0, len(managed))
+		for _, rec := range managed {
+			list = append(list, rec)
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+		local, _ := skills.DiscoverLocal([]string{skillsRoot()})
+		if local == nil {
+			local = []skills.SkillRecord{}
+		}
+		needsRecovery := false
+		var pending any
+		if d.skillJournal != nil {
+			needsRecovery = d.skillJournal.NeedsRecovery()
+			pending = d.skillJournal.Pending()
+		}
+		return map[string]any{
+			"needsRecovery": needsRecovery,
+			"pendingOp":     pending,
+			"skills":        list,
+			"discovered":    local,
+		}, nil
+	})
+
+	r.Register("skills.previewDelete", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if !skills.ValidateSkillName(p.Name) {
+			return nil, fmt.Errorf("%w: invalid skill name %q", skills.ErrInvalidSkill, p.Name)
+		}
+		dir := filepath.Join(skillsRoot(), p.Name)
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]any{"name": p.Name, "exists": false, "path": dir, "files": []string{}}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		files := make([]string, 0, len(entries))
+		for _, e := range entries {
+			files = append(files, e.Name())
+		}
+		return map[string]any{"name": p.Name, "exists": true, "path": dir, "files": files}, nil
+	})
+
+	r.Register("skills.previewInstall", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			SrcDir      string `json:"srcDir"`
+			ArchivePath string `json:"archivePath"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if p.SrcDir == "" && p.ArchivePath == "" {
+			return nil, fmt.Errorf("%w: srcDir or archivePath is required", contracts.ErrInvalidParams)
+		}
+		var (
+			found []skills.SkillRecord
+			err   error
+		)
+		if p.ArchivePath != "" {
+			found, err = skills.DiscoverArchive(p.ArchivePath, skills.ArchiveLimits{})
+		} else {
+			found, err = skills.DiscoverLocal([]string{p.SrcDir})
+		}
+		if err != nil {
+			return nil, err
+		}
+		managed, _ := loadExtJSON(ctx, d, extKeySkillsManaged, map[string]managedSkillRecord{})
+		conflicts := make([]string, 0)
+		for _, s := range found {
+			if _, exists := managed[s.Metadata.Name]; exists {
+				conflicts = append(conflicts, s.Metadata.Name)
+			}
+		}
+		return map[string]any{"valid": len(found) > 0, "skills": found, "conflicts": conflicts}, nil
+	})
+
+	r.Register("skills.removeInstall", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Name) == "" {
+			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		if err := d.skillManager.Remove(ctx, p.Name); err != nil {
+			return nil, err
+		}
+		_, _ = updateExtJSON(ctx, d, st, extKeySkillsManaged, map[string]managedSkillRecord{}, func(m *map[string]managedSkillRecord) error {
+			delete(*m, p.Name)
+			return nil
+		})
+		return map[string]any{"ok": true, "name": p.Name}, nil
+	})
+
+	r.Register("skills.share", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Name       string `json:"name"`
+			OutputPath string `json:"outputPath"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if !skills.ValidateSkillName(p.Name) {
+			return nil, fmt.Errorf("%w: invalid skill name %q", skills.ErrInvalidSkill, p.Name)
+		}
+		srcDir := filepath.Join(skillsRoot(), p.Name)
+		if info, err := os.Stat(srcDir); err != nil || !info.IsDir() {
+			return nil, fmt.Errorf("%w: skill %q not installed", skills.ErrSkillNotFound, p.Name)
+		}
+		outPath := p.OutputPath
+		if outPath == "" {
+			shareDir := filepath.Join(d.cfg.DataRoot, "skill-shares")
+			if err := os.MkdirAll(shareDir, 0o700); err != nil {
+				return nil, err
+			}
+			outPath = filepath.Join(shareDir, p.Name+".zip")
+		}
+		if err := skills.CreateZip(srcDir, outPath); err != nil {
+			return nil, err
+		}
+		info, err := os.Stat(outPath)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "name": p.Name, "archivePath": outPath, "size": info.Size()}, nil
+	})
+}
+
+func (d *Daemon) recordManagedSkill(ctx context.Context, st *remoteExtState, rec skills.SkillRecord) error {
+	_, err := updateExtJSON(ctx, d, st, extKeySkillsManaged, map[string]managedSkillRecord{}, func(m *map[string]managedSkillRecord) error {
+		if *m == nil {
+			*m = make(map[string]managedSkillRecord)
+		}
+		(*m)[rec.Metadata.Name] = managedSkillRecord{
+			Name:        rec.Metadata.Name,
+			Source:      rec.Source,
+			Path:        rec.Path,
+			Digest:      rec.Digest,
+			Metadata:    rec.Metadata,
+			InstalledAt: extNowISO(),
+		}
+		return nil
+	})
+	return err
+}
+
+// ============================================================================
+// 4. ssh (10 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
+	st := d.extState()
+
+	targetStatus := func(id string) transport.HostConnStatus {
+		if d.hostMgr == nil {
+			return transport.HostStatusDisconnected
+		}
+		if s, ok := d.hostMgr.Status(id); ok {
+			return s
+		}
+		return transport.HostStatusDisconnected
+	}
+
+	r.Register("ssh.addTarget", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p sshTargetRecord
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Host) == "" {
+			return nil, fmt.Errorf("%w: host is required", contracts.ErrInvalidParams)
+		}
+		if p.ID == "" {
+			p.ID = st.nextID("ssh")
+		}
+		if p.Label == "" {
+			p.Label = p.Host
+		}
+		if p.Port <= 0 {
+			p.Port = 22
+		}
+		now := extNowISO()
+		p.CreatedAt = now
+		p.UpdatedAt = now
+		_, err := updateExtJSON(ctx, d, st, extKeySSHTargets, map[string]sshTargetRecord{}, func(m *map[string]sshTargetRecord) error {
+			if *m == nil {
+				*m = make(map[string]sshTargetRecord)
+			}
+			(*m)[p.ID] = p
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if d.hostMgr != nil {
+			d.hostMgr.SetStatus(p.ID, transport.HostStatusDisconnected, nil)
+		}
+		return map[string]any{"ok": true, "target": p, "status": targetStatus(p.ID)}, nil
+	})
+
+	r.Register("ssh.browseDir", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			TargetID string `json:"targetId"`
+			HostID   string `json:"hostId"`
+			Path     string `json:"path"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.TargetID, p.HostID)
+		if id == "" {
+			return nil, fmt.Errorf("%w: targetId is required", contracts.ErrInvalidParams)
+		}
+		if d.hostMgr == nil {
+			return nil, fmt.Errorf("%w: host manager unavailable", contracts.ErrUnavailable)
+		}
+		client, ok := d.hostMgr.Get(id)
+		if !ok || client == nil {
+			return nil, fmt.Errorf("%w: ssh target %q is not connected", contracts.ErrUnavailable, id)
+		}
+		dir := extFirstNonEmpty(p.Path, ".")
+		res, err := client.Exec(ctx, "ls -1p -- "+extShellQuote(dir), nil)
+		if err != nil {
+			return nil, err
+		}
+		lines := strings.Split(strings.TrimSpace(res.Stdout), "\n")
+		entries := make([]map[string]any, 0, len(lines))
+		for _, line := range lines {
+			if line == "" {
+				continue
+			}
+			isDir := strings.HasSuffix(line, "/")
+			entries = append(entries, map[string]any{"name": strings.TrimSuffix(line, "/"), "isDir": isDir})
+		}
+		return map[string]any{"targetId": id, "path": dir, "entries": entries}, nil
+	})
+
+	r.Register("ssh.connect", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			TargetID       string `json:"targetId"`
+			ID             string `json:"id"`
+			Host           string `json:"host"`
+			Port           int    `json:"port"`
+			User           string `json:"user"`
+			KnownHostsFile string `json:"knownHostsFile"`
+			TimeoutMs      int    `json:"timeoutMs"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.TargetID, p.ID)
+		host := p.Host
+		port := p.Port
+		user := p.User
+		knownHosts := p.KnownHostsFile
+		if id != "" {
+			targets, err := loadExtJSON(ctx, d, extKeySSHTargets, map[string]sshTargetRecord{})
+			if err != nil {
+				return nil, err
+			}
+			if rec, ok := targets[id]; ok {
+				host = extFirstNonEmpty(host, rec.Host)
+				if port <= 0 {
+					port = rec.Port
+				}
+				user = extFirstNonEmpty(user, rec.User)
+				knownHosts = extFirstNonEmpty(knownHosts, rec.KnownHostsFile)
+			}
+		}
+		if host == "" {
+			return nil, fmt.Errorf("%w: targetId or host is required", contracts.ErrInvalidParams)
+		}
+		if port <= 0 {
+			port = 22
+		}
+		if id == "" {
+			id = fmt.Sprintf("%s:%d", host, port)
+		}
+		if d.hostMgr != nil {
+			d.hostMgr.SetStatus(id, transport.HostStatusConnecting, nil)
+		}
+		timeout := 10 * time.Second
+		if p.TimeoutMs > 0 {
+			timeout = time.Duration(p.TimeoutMs) * time.Millisecond
+		}
+		dialOpts := transport.SSHDialOptions{
+			Host:           host,
+			Port:           port,
+			User:           user,
+			ConnectTimeout: timeout,
+		}
+		if knownHosts != "" {
+			dialOpts.KnownHostsFiles = []string{knownHosts}
+		}
+		client, err := transport.DialSSH(ctx, dialOpts)
+		if err != nil {
+			if d.hostMgr != nil {
+				d.hostMgr.SetStatus(id, transport.HostStatusReconnectFailed, err)
+			}
+			return nil, err
+		}
+		gen := uint64(0)
+		if d.hostMgr != nil {
+			gen = d.hostMgr.Register(id, client)
+		}
+		return map[string]any{"ok": true, "targetId": id, "status": targetStatus(id), "generation": gen}, nil
+	})
+
+	r.Register("ssh.getState", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			TargetID string `json:"targetId"`
+			ID       string `json:"id"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		targets, err := loadExtJSON(ctx, d, extKeySSHTargets, map[string]sshTargetRecord{})
+		if err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.TargetID, p.ID)
+		if id != "" {
+			rec, ok := targets[id]
+			return map[string]any{
+				"targetId": id,
+				"found":    ok,
+				"target":   rec,
+				"status":   targetStatus(id),
+			}, nil
+		}
+		states := make([]map[string]any, 0, len(targets))
+		connected := 0
+		for tid, rec := range targets {
+			status := targetStatus(tid)
+			if status == transport.HostStatusConnected {
+				connected++
+			}
+			states = append(states, map[string]any{
+				"targetId": tid,
+				"label":    rec.Label,
+				"host":     rec.Host,
+				"status":   status,
+			})
+		}
+		sort.Slice(states, func(i, j int) bool { return states[i]["targetId"].(string) < states[j]["targetId"].(string) })
+		return map[string]any{"states": states, "count": len(states), "connected": connected}, nil
+	})
+
+	listTargets := func(ctx context.Context) ([]map[string]any, error) {
+		targets, err := loadExtJSON(ctx, d, extKeySSHTargets, map[string]sshTargetRecord{})
+		if err != nil {
+			return nil, err
+		}
+		out := make([]map[string]any, 0, len(targets))
+		for id, rec := range targets {
+			out = append(out, map[string]any{
+				"id":             rec.ID,
+				"label":          rec.Label,
+				"host":           rec.Host,
+				"port":           rec.Port,
+				"user":           rec.User,
+				"identityFile":   rec.IdentityFile,
+				"knownHostsFile": rec.KnownHostsFile,
+				"jumpHost":       rec.JumpHost,
+				"tags":           rec.Tags,
+				"status":         targetStatus(id),
+				"createdAt":      rec.CreatedAt,
+				"updatedAt":      rec.UpdatedAt,
+			})
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i]["id"].(string) < out[j]["id"].(string) })
+		return out, nil
+	}
+
+	r.Register("ssh.listTargets", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		items, err := listTargets(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"targets": items, "count": len(items)}, nil
+	})
+
+	r.Register("ssh.listEditableTargets", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		items, err := listTargets(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"targets": items, "count": len(items)}, nil
+	})
+
+	r.Register("ssh.listTargetSummaries", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		targets, err := loadExtJSON(ctx, d, extKeySSHTargets, map[string]sshTargetRecord{})
+		if err != nil {
+			return nil, err
+		}
+		summaries := make([]map[string]any, 0, len(targets))
+		for id, rec := range targets {
+			summaries = append(summaries, map[string]any{
+				"id":     rec.ID,
+				"label":  rec.Label,
+				"host":   rec.Host,
+				"port":   rec.Port,
+				"user":   rec.User,
+				"status": targetStatus(id),
+			})
+		}
+		sort.Slice(summaries, func(i, j int) bool { return summaries[i]["id"].(string) < summaries[j]["id"].(string) })
+		return map[string]any{"targets": summaries, "count": len(summaries)}, nil
+	})
+
+	r.Register("ssh.listRemovedTargetLabels", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		labels, err := loadExtJSON(ctx, d, extKeySSHRemovedLabels, []string{})
+		if err != nil {
+			return nil, err
+		}
+		if labels == nil {
+			labels = []string{}
+		}
+		return map[string]any{"labels": labels, "count": len(labels)}, nil
+	})
+
+	r.Register("ssh.removeTarget", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			TargetID string `json:"targetId"`
+			ID       string `json:"id"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.TargetID, p.ID)
+		if id == "" {
+			return nil, fmt.Errorf("%w: targetId is required", contracts.ErrInvalidParams)
+		}
+		var removedLabel string
+		removed := false
+		_, err := updateExtJSON(ctx, d, st, extKeySSHTargets, map[string]sshTargetRecord{}, func(m *map[string]sshTargetRecord) error {
+			if rec, ok := (*m)[id]; ok {
+				removedLabel = rec.Label
+				delete(*m, id)
+				removed = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if removedLabel != "" {
+			_, _ = updateExtJSON(ctx, d, st, extKeySSHRemovedLabels, []string{}, func(labels *[]string) error {
+				*labels = append(*labels, removedLabel)
+				return nil
+			})
+		}
+		if d.hostMgr != nil {
+			if client, ok := d.hostMgr.Get(id); ok && client != nil {
+				_ = client.Close()
+			}
+			d.hostMgr.SetStatus(id, transport.HostStatusClosed, nil)
+		}
+		return map[string]any{"ok": true, "targetId": id, "removed": removed}, nil
+	})
+
+	r.Register("ssh.updateTarget", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID             string   `json:"id"`
+			TargetID       string   `json:"targetId"`
+			Label          *string  `json:"label"`
+			Host           *string  `json:"host"`
+			Port           *int     `json:"port"`
+			User           *string  `json:"user"`
+			IdentityFile   *string  `json:"identityFile"`
+			KnownHostsFile *string  `json:"knownHostsFile"`
+			JumpHost       *string  `json:"jumpHost"`
+			Tags           []string `json:"tags"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.TargetID, p.ID)
+		if id == "" {
+			return nil, fmt.Errorf("%w: targetId is required", contracts.ErrInvalidParams)
+		}
+		var updated sshTargetRecord
+		_, err := updateExtJSON(ctx, d, st, extKeySSHTargets, map[string]sshTargetRecord{}, func(m *map[string]sshTargetRecord) error {
+			rec, ok := (*m)[id]
+			if !ok {
+				return fmt.Errorf("%w: ssh target %q not found", contracts.ErrInvalidParams, id)
+			}
+			if p.Label != nil {
+				rec.Label = *p.Label
+			}
+			if p.Host != nil && strings.TrimSpace(*p.Host) != "" {
+				rec.Host = *p.Host
+			}
+			if p.Port != nil && *p.Port > 0 {
+				rec.Port = *p.Port
+			}
+			if p.User != nil {
+				rec.User = *p.User
+			}
+			if p.IdentityFile != nil {
+				rec.IdentityFile = *p.IdentityFile
+			}
+			if p.KnownHostsFile != nil {
+				rec.KnownHostsFile = *p.KnownHostsFile
+			}
+			if p.JumpHost != nil {
+				rec.JumpHost = *p.JumpHost
+			}
+			if p.Tags != nil {
+				rec.Tags = append([]string(nil), p.Tags...)
+			}
+			rec.UpdatedAt = extNowISO()
+			(*m)[id] = rec
+			updated = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "target": updated}, nil
+	})
+}
+
+func extShellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
+}
+
+// ============================================================================
+// 5. orcad (8 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtOrcadFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("orcad.terminalCensus", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ptyIDsMu.Lock()
+		ids := make([]string, 0, len(d.ptyIDs))
+		for id := range d.ptyIDs {
+			ids = append(ids, id)
+		}
+		d.ptyIDsMu.Unlock()
+		sort.Strings(ids)
+		return map[string]any{"count": len(ids), "sessionIds": ids}, nil
+	})
+
+	r.Register("orcad.migration.catalogState", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		var phase any = "none"
+		var epoch uint64
+		if d.store != nil {
+			phase = d.store.Cutover().Phase()
+			epoch = d.store.Cutover().Epoch()
+		}
+		st.mu.Lock()
+		var active *migrationStage
+		if st.activeMigrationID != "" {
+			if m, ok := st.migrations[st.activeMigrationID]; ok {
+				cp := *m
+				active = &cp
+			}
+		}
+		st.mu.Unlock()
+		return map[string]any{
+			"phase":  phase,
+			"epoch":  epoch,
+			"active": active,
+		}, nil
+	})
+
+	r.Register("orcad.migration.stageCatalog", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID       string          `json:"id"`
+			Ref      string          `json:"ref"`
+			Epoch    uint64          `json:"epoch"`
+			Metadata json.RawMessage `json:"metadata"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.ID, st.nextID("mig"))
+		epoch := p.Epoch
+		if epoch == 0 && d.store != nil {
+			epoch = d.store.Cutover().Epoch()
+		}
+		m := &migrationStage{
+			ID:        id,
+			Ref:       p.Ref,
+			Phase:     "staged",
+			Epoch:     epoch,
+			Blobs:     make(map[string]int64),
+			Metadata:  p.Metadata,
+			UpdatedAt: extNowISO(),
+		}
+		st.mu.Lock()
+		st.migrations[id] = m
+		st.activeMigrationID = id
+		cp := *m
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "id": id, "migration": cp}, nil
+	})
+
+	r.Register("orcad.migration.stageSnapshotChunk", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID     string `json:"id"`
+			Data   string `json:"data"`
+			Base64 string `json:"base64"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		rawLen := int64(len(p.Data))
+		if p.Base64 != "" {
+			b, err := base64.StdEncoding.DecodeString(p.Base64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid base64: %v", contracts.ErrInvalidParams, err)
+			}
+			rawLen = int64(len(b))
+		}
+		st.mu.Lock()
+		id := extFirstNonEmpty(p.ID, st.activeMigrationID)
+		m, ok := st.migrations[id]
+		if !ok {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: migration %q not staged", contracts.ErrInvalidState, id)
+		}
+		m.SnapshotChunks++
+		m.SnapshotBytes += rawLen
+		m.UpdatedAt = extNowISO()
+		chunks, nbytes := m.SnapshotChunks, m.SnapshotBytes
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "id": id, "snapshotChunks": chunks, "snapshotBytes": nbytes}, nil
+	})
+
+	r.Register("orcad.migration.stageBlobChunk", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID     string `json:"id"`
+			BlobID string `json:"blobId"`
+			Data   string `json:"data"`
+			Base64 string `json:"base64"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		rawLen := int64(len(p.Data))
+		if p.Base64 != "" {
+			b, err := base64.StdEncoding.DecodeString(p.Base64)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid base64: %v", contracts.ErrInvalidParams, err)
+			}
+			rawLen = int64(len(b))
+		}
+		st.mu.Lock()
+		id := extFirstNonEmpty(p.ID, st.activeMigrationID)
+		m, ok := st.migrations[id]
+		if !ok {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: migration %q not staged", contracts.ErrInvalidState, id)
+		}
+		m.BlobChunks++
+		m.BlobBytes += rawLen
+		if p.BlobID != "" {
+			if m.Blobs == nil {
+				m.Blobs = make(map[string]int64)
+			}
+			m.Blobs[p.BlobID] += rawLen
+		}
+		m.UpdatedAt = extNowISO()
+		chunks, nbytes := m.BlobChunks, m.BlobBytes
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "id": id, "blobId": p.BlobID, "blobChunks": chunks, "blobBytes": nbytes}, nil
+	})
+
+	r.Register("orcad.migration.commitCatalog", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID string `json:"id"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		id := extFirstNonEmpty(p.ID, st.activeMigrationID)
+		m, ok := st.migrations[id]
+		if !ok {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: migration %q not staged", contracts.ErrInvalidState, id)
+		}
+		m.Phase = "committed"
+		m.UpdatedAt = extNowISO()
+		cp := *m
+		if st.activeMigrationID == id {
+			st.activeMigrationID = ""
+		}
+		st.mu.Unlock()
+		if err := saveExtJSON(ctx, d, extKeyOrcadLastMigration, cp); err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "id": id, "phase": "committed", "epoch": cp.Epoch}, nil
+	})
+
+	r.Register("orcad.migration.abortCatalog", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID     string `json:"id"`
+			Reason string `json:"reason"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		id := extFirstNonEmpty(p.ID, st.activeMigrationID)
+		m, ok := st.migrations[id]
+		if !ok {
+			st.mu.Unlock()
+			return map[string]any{"ok": true, "id": id, "aborted": false, "phase": "none"}, nil
+		}
+		m.Phase = "aborted"
+		m.Reason = p.Reason
+		m.UpdatedAt = extNowISO()
+		if st.activeMigrationID == id {
+			st.activeMigrationID = ""
+		}
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "id": id, "aborted": true, "phase": "aborted"}, nil
+	})
+
+	r.Register("orcad.migration.abortCatalogByReference", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Ref    string `json:"ref"`
+			Reason string `json:"reason"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Ref) == "" {
+			return nil, fmt.Errorf("%w: ref is required", contracts.ErrInvalidParams)
+		}
+		aborted := 0
+		st.mu.Lock()
+		for id, m := range st.migrations {
+			if m.Ref == p.Ref && m.Phase == "staged" {
+				m.Phase = "aborted"
+				m.Reason = p.Reason
+				m.UpdatedAt = extNowISO()
+				if st.activeMigrationID == id {
+					st.activeMigrationID = ""
+				}
+				aborted++
+			}
+		}
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "ref": p.Ref, "aborted": aborted}, nil
+	})
+}
+
+// ============================================================================
+// 6. host (8 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtHostFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("host.platform", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "hostId": d.cfg.HostID}, nil
+	})
+	r.Register("host.pwsh.isAvailable", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return map[string]any{"available": runtime.GOOS == "windows"}, nil
+	})
+	r.Register("host.gitBash.isAvailable", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return map[string]any{"available": runtime.GOOS == "windows"}, nil
+	})
+	r.Register("host.wsl.isAvailable", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return map[string]any{"available": false}, nil
+	})
+	r.Register("host.wsl.listDistros", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return map[string]any{"distros": []string{}}, nil
+	})
+	r.Register("host.peerDesktops", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return map[string]any{"peers": []any{}}, nil
+	})
+	r.Register("host.declareAccount", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			AccountID   string `json:"accountId"`
+			Provider    string `json:"provider"`
+			DisplayName string `json:"displayName"`
+			Email       string `json:"email"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.AccountID) == "" {
+			return nil, fmt.Errorf("%w: accountId is required", contracts.ErrInvalidParams)
+		}
+		rec := declaredAccountRecord{
+			AccountID:   p.AccountID,
+			Provider:    p.Provider,
+			DisplayName: p.DisplayName,
+			Email:       p.Email,
+			DeclaredAt:  extNowISO(),
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyHostAccounts, map[string]declaredAccountRecord{}, func(m *map[string]declaredAccountRecord) error {
+			if *m == nil {
+				*m = make(map[string]declaredAccountRecord)
+			}
+			(*m)[rec.AccountID] = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "account": rec}, nil
+	})
+	r.Register("host.declareClient", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ClientID     string   `json:"clientId"`
+			Name         string   `json:"name"`
+			Version      string   `json:"version"`
+			Platform     string   `json:"platform"`
+			Capabilities []string `json:"capabilities"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		cid := extCallClientKey(call, p.ClientID)
+		rec := declaredClientRecord{
+			ClientID:     cid,
+			Name:         p.Name,
+			Version:      p.Version,
+			Platform:     p.Platform,
+			Capabilities: append([]string(nil), p.Capabilities...),
+			DeclaredAt:   extNowISO(),
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyHostClients, map[string]declaredClientRecord{}, func(m *map[string]declaredClientRecord) error {
+			if *m == nil {
+				*m = make(map[string]declaredClientRecord)
+			}
+			(*m)[cid] = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		if p.Capabilities != nil {
+			cp := append([]string(nil), p.Capabilities...)
+			d.clientCapsMu.Lock()
+			d.clientCaps[cid] = cp
+			d.clientCapsMu.Unlock()
+		}
+		return map[string]any{"ok": true, "client": rec}, nil
+	})
+}
+
+// ============================================================================
+// 7. managedServer (7 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtManagedServerFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("managedServer.status", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return d.Health(), nil
+	})
+
+	r.Register("managedServer.stop", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ReceiptID string `json:"receiptId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if p.ReceiptID == "" {
+			return nil, fmt.Errorf("%w: receiptId is required", contracts.ErrInvalidParams)
+		}
+		if err := d.ManagedStop(ctx, p.ReceiptID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"receiptId": p.ReceiptID, "outcome": d.StopOutcome(p.ReceiptID)}, nil
+	})
+
+	r.Register("managedServer.cancelStop", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ReceiptID string `json:"receiptId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if p.ReceiptID == "" {
+			return nil, fmt.Errorf("%w: receiptId is required", contracts.ErrInvalidParams)
+		}
+		if err := d.CancelManagedStop(ctx, p.ReceiptID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"receiptId": p.ReceiptID, "outcome": d.StopOutcome(p.ReceiptID)}, nil
+	})
+
+	r.Register("managedServer.forget", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ServerID  string `json:"serverId"`
+			ReceiptID string `json:"receiptId"`
+			Reason    string `json:"reason"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		fid := extFirstNonEmpty(p.ServerID, p.ReceiptID, d.cfg.HostID)
+		saved, err := updateExtJSON(ctx, d, st, extKeyManagedServerState, managedServerStateRecord{}, func(s *managedServerStateRecord) error {
+			s.Forgotten = true
+			s.ForgottenID = fid
+			s.Reason = p.Reason
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.publishExtEvent("managedServer.forgotten", map[string]any{"serverId": fid, "reason": p.Reason})
+		return map[string]any{"ok": true, "serverId": fid, "state": saved}, nil
+	})
+
+	r.Register("managedServer.recover", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		reconciled := make([]string, 0)
+		if d.skillJournal != nil && d.skillJournal.NeedsRecovery() {
+			if err := d.skillJournal.Reconcile(ctx); err != nil {
+				return nil, err
+			}
+			reconciled = append(reconciled, "skillJournal")
+		}
+		if d.store != nil && d.store.NeedsReconciliation() {
+			if err := d.store.ReconcileFromDisk(ctx); err != nil {
+				return nil, err
+			}
+			reconciled = append(reconciled, "store")
+		}
+		saved, err := updateExtJSON(ctx, d, st, extKeyManagedServerState, managedServerStateRecord{}, func(s *managedServerStateRecord) error {
+			s.Forgotten = false
+			s.LastRecoveryAt = extNowISO()
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "reconciled": reconciled, "state": saved, "health": d.Health()}, nil
+	})
+
+	r.Register("managedServer.rollback", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			TargetVersion string `json:"targetVersion"`
+			Reason        string `json:"reason"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		saved, err := updateExtJSON(ctx, d, st, extKeyManagedServerState, managedServerStateRecord{}, func(s *managedServerStateRecord) error {
+			s.TargetVersion = p.TargetVersion
+			s.Reason = p.Reason
+			s.LastRollbackAt = extNowISO()
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":             true,
+			"currentVersion": d.cfg.AppVersion,
+			"targetVersion":  p.TargetVersion,
+			"status":         "rollback_recorded",
+			"state":          saved,
+		}, nil
+	})
+
+	r.Register("managedServer.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			TargetVersion string `json:"targetVersion"`
+			Channel       string `json:"channel"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		saved, err := updateExtJSON(ctx, d, st, extKeyManagedServerState, managedServerStateRecord{}, func(s *managedServerStateRecord) error {
+			s.TargetVersion = p.TargetVersion
+			s.Channel = extFirstNonEmpty(p.Channel, "stable")
+			s.LastUpdateAt = extNowISO()
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":             true,
+			"currentVersion": d.cfg.AppVersion,
+			"targetVersion":  p.TargetVersion,
+			"channel":        saved.Channel,
+			"status":         "up_to_date",
+			"state":          saved,
+		}, nil
+	})
+}
+
+// ============================================================================
+// 8. managedRuntime (4 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtManagedRuntimeFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("managedRuntime.install", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			Version string `json:"version"`
+			Kind    string `json:"kind"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.ID, p.Name)
+		if id == "" {
+			return nil, fmt.Errorf("%w: id or name is required", contracts.ErrInvalidParams)
+		}
+		rec := managedRuntimeRecord{
+			ID:        id,
+			Name:      extFirstNonEmpty(p.Name, id),
+			Version:   p.Version,
+			Kind:      p.Kind,
+			Status:    "installed",
+			UpdatedAt: extNowISO(),
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyManagedRuntimes, map[string]managedRuntimeRecord{}, func(m *map[string]managedRuntimeRecord) error {
+			if *m == nil {
+				*m = make(map[string]managedRuntimeRecord)
+			}
+			(*m)[id] = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.publishExtEvent("managedRuntime.installed", rec)
+		return map[string]any{"ok": true, "runtime": rec}, nil
+	})
+
+	r.Register("managedRuntime.cancel", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.ID, p.Name)
+		if id == "" {
+			return nil, fmt.Errorf("%w: id or name is required", contracts.ErrInvalidParams)
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyManagedRuntimes, map[string]managedRuntimeRecord{}, func(m *map[string]managedRuntimeRecord) error {
+			if rec, ok := (*m)[id]; ok {
+				rec.Status = "cancelled"
+				rec.UpdatedAt = extNowISO()
+				(*m)[id] = rec
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "id": id, "status": "cancelled"}, nil
+	})
+
+	r.Register("managedRuntime.remove", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.ID, p.Name)
+		if id == "" {
+			return nil, fmt.Errorf("%w: id or name is required", contracts.ErrInvalidParams)
+		}
+		removed := false
+		_, err := updateExtJSON(ctx, d, st, extKeyManagedRuntimes, map[string]managedRuntimeRecord{}, func(m *map[string]managedRuntimeRecord) error {
+			if _, ok := (*m)[id]; ok {
+				delete(*m, id)
+				removed = true
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "id": id, "removed": removed}, nil
+	})
+
+	r.Register("managedRuntime.subscribe", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID       string `json:"id"`
+			ClientID string `json:"clientId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		sub := managedRuntimeSub{
+			SubscriptionID: st.nextID("mr-sub"),
+			ClientID:       extCallClientKey(call, p.ClientID),
+			RuntimeID:      p.ID,
+			CreatedAt:      extNowISO(),
+		}
+		st.mu.Lock()
+		st.runtimeSubs[sub.SubscriptionID] = sub
+		st.mu.Unlock()
+		items, err := loadExtJSON(ctx, d, extKeyManagedRuntimes, map[string]managedRuntimeRecord{})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "subscriptionId": sub.SubscriptionID, "runtimes": items}, nil
+	})
+}
+
+// ============================================================================
+// 9. runtime (6 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtRuntimeFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("runtime.automaticWork.status", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return map[string]any{"enabled": true, "state": d.lifecycleState()}, nil
+	})
+
+	r.Register("runtime.automaticWork.resume", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Reason string `json:"reason"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		d.publishExtEvent("runtime.automaticWork.resumed", map[string]any{"reason": p.Reason, "state": d.lifecycleState()})
+		return map[string]any{"ok": true, "enabled": true, "state": d.lifecycleState()}, nil
+	})
+
+	r.Register("runtime.clientCapabilities.update", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Capabilities []string `json:"capabilities"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		key := extCallClientKey(call, "")
+		cp := make([]string, len(p.Capabilities))
+		copy(cp, p.Capabilities)
+		d.clientCapsMu.Lock()
+		d.clientCaps[key] = cp
+		d.clientCapsMu.Unlock()
+		return map[string]any{"ok": true, "capabilities": cp}, nil
+	})
+
+	r.Register("runtime.clientEvents.claimLegacyJournalRetirement", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ClaimID  string `json:"claimId"`
+			ClientID string `json:"clientId"`
+			Source   string `json:"source"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		cid := extCallClientKey(call, p.ClientID)
+		claimID := extFirstNonEmpty(p.ClaimID, "legacy-"+cid)
+		var claim legacyJournalClaim
+		alreadyClaimed := false
+		_, err := updateExtJSON(ctx, d, st, extKeyLegacyJournalClaims, map[string]legacyJournalClaim{}, func(m *map[string]legacyJournalClaim) error {
+			if *m == nil {
+				*m = make(map[string]legacyJournalClaim)
+			}
+			if prev, ok := (*m)[claimID]; ok {
+				claim = prev
+				alreadyClaimed = true
+				return nil
+			}
+			claim = legacyJournalClaim{
+				ClaimID:   claimID,
+				ClientID:  cid,
+				Source:    p.Source,
+				ClaimedAt: extNowISO(),
+			}
+			(*m)[claimID] = claim
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "claimed": true, "alreadyClaimed": alreadyClaimed, "claim": claim}, nil
+	})
+
+	r.Register("runtime.clientEvents.subscribe", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ClientID string   `json:"clientId"`
+			Topics   []string `json:"topics"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		sub := clientEventSub{
+			SubscriptionID: st.nextID("ce-sub"),
+			ClientID:       extCallClientKey(call, p.ClientID),
+			Topics:         append([]string(nil), p.Topics...),
+			CreatedAt:      extNowISO(),
+		}
+		st.mu.Lock()
+		st.clientEventSubs[sub.SubscriptionID] = sub
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "subscriptionId": sub.SubscriptionID, "topics": sub.Topics, "active": true}, nil
+	})
+
+	r.Register("runtime.clientEvents.unsubscribe", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			SubscriptionID string `json:"subscriptionId"`
+			ClientID       string `json:"clientId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		removed := 0
+		st.mu.Lock()
+		if p.SubscriptionID != "" {
+			if _, ok := st.clientEventSubs[p.SubscriptionID]; ok {
+				delete(st.clientEventSubs, p.SubscriptionID)
+				removed = 1
+			}
+		} else {
+			cid := extCallClientKey(call, p.ClientID)
+			for id, sub := range st.clientEventSubs {
+				if sub.ClientID == cid {
+					delete(st.clientEventSubs, id)
+					removed++
+				}
+			}
+		}
+		st.mu.Unlock()
+		return map[string]any{"ok": true, "removed": removed}, nil
+	})
+}
+
+// ============================================================================
+// 10. runtimeEnvironment (1 method)
+// ============================================================================
+
+func (d *Daemon) registerExtRuntimeEnvironmentFacades(r *rpc.Router) {
+	r.Register("runtimeEnvironment.wakeRecipeVm", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID       string `json:"id"`
+			VMID     string `json:"vmId"`
+			DeviceID string `json:"deviceId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.ID, p.VMID)
+		if id == "" {
+			return nil, fmt.Errorf("%w: id or vmId is required", contracts.ErrInvalidParams)
+		}
+		if d.ephemeralVMs == nil {
+			return nil, fmt.Errorf("%w: ephemeral VM manager unavailable", contracts.ErrUnavailable)
+		}
+		deviceID := extFirstNonEmpty(p.DeviceID, call.DeviceID)
+		rec, err := d.ephemeralVMs.Resume(ctx, id, deviceID)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "vm": rec, "asleep": d.ephemeralVMs.IsAsleep(id)}, nil
+	})
+}
+
+// ============================================================================
+// 11. environment (1 method)
+// ============================================================================
+
+func (d *Daemon) registerExtEnvironmentFacades(r *rpc.Router) {
+	r.Register("environment.doctor", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		health := d.Health()
+		checks := []map[string]any{
+			{"name": "daemon", "ok": health.State == StateReady, "detail": string(health.State)},
+			{"name": "sqlite", "ok": d.store != nil && !health.WALResetUnsafe, "detail": health.SQLiteVersion},
+			{"name": "skillJournal", "ok": !health.SkillNeedsRecovery, "detail": fmt.Sprintf("needsRecovery=%v", health.SkillNeedsRecovery)},
+			{"name": "reconciliation", "ok": !health.NeedsReconciliation, "detail": fmt.Sprintf("needsReconciliation=%v", health.NeedsReconciliation)},
+		}
+		if d.store != nil {
+			if sv, err := d.store.SchemaVersion(ctx); err == nil {
+				checks = append(checks, map[string]any{"name": "schema", "ok": sv > 0, "detail": fmt.Sprintf("v%d", sv)})
+			}
+		}
+		var agents any = []any{}
+		if d.agentRegistry != nil {
+			agents = d.agentRegistry.DetectAllCLI()
+		}
+		var relayEpoch uint64
+		if d.relayEpochs != nil {
+			relayEpoch = d.relayEpochs.Current()
+		}
+		healthy := health.State == StateReady && !health.SkillNeedsRecovery && !health.NeedsReconciliation
+		return map[string]any{
+			"healthy":    healthy,
+			"checks":     checks,
+			"health":     health,
+			"platform":   map[string]any{"os": runtime.GOOS, "arch": runtime.GOARCH, "hostId": d.cfg.HostID},
+			"dataRoot":   d.cfg.DataRoot,
+			"socketPath": d.cfg.SocketPath,
+			"relayEpoch": relayEpoch,
+			"agents":     agents,
+		}, nil
+	})
+}
+
+// ============================================================================
+// 12. mobileWeb (5 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtMobileWebFacades(r *rpc.Router) {
+	readBundleSlice := func(rel string, start, end int64, brotli bool) (map[string]any, error) {
+		if strings.TrimSpace(d.cfg.WebRoot) == "" {
+			return map[string]any{"available": false, "data": "", "bytes": 0, "total": 0}, nil
+		}
+		if strings.TrimSpace(rel) == "" {
+			rel = "index.html"
+		}
+		if brotli && !strings.HasSuffix(rel, ".br") {
+			rel += ".br"
+		}
+		safe, err := fs.ResolveSafePath(d.cfg.WebRoot, rel)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
+		}
+		f, err := os.Open(safe)
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]any{"available": false, "path": rel, "data": "", "bytes": 0, "total": 0}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			return nil, err
+		}
+		total := info.Size()
+		if start < 0 {
+			start = 0
+		}
+		if start > total {
+			start = total
+		}
+		if end <= 0 || end > total {
+			end = total
+		}
+		if end < start {
+			end = start
+		}
+		length := end - start
+		if length > maxBundleReadBytes {
+			length = maxBundleReadBytes
+			end = start + length
+		}
+		buf := make([]byte, length)
+		if length > 0 {
+			if _, err := f.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+		}
+		resp := map[string]any{
+			"available": true,
+			"path":      rel,
+			"start":     start,
+			"end":       end,
+			"total":     total,
+			"bytes":     len(buf),
+			"data":      base64.StdEncoding.EncodeToString(buf),
+		}
+		if brotli {
+			resp["encoding"] = "br"
+		}
+		return resp, nil
+	}
+
+	r.Register("mobileWeb.bundle.manifest", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		if strings.TrimSpace(d.cfg.WebRoot) == "" {
+			return map[string]any{"available": false, "version": d.cfg.AppVersion, "files": []any{}, "totalBytes": 0}, nil
+		}
+		files := make([]map[string]any, 0)
+		var totalBytes int64
+		err := filepath.WalkDir(d.cfg.WebRoot, func(path string, de os.DirEntry, werr error) error {
+			if werr != nil || de.IsDir() {
+				return nil
+			}
+			rel, err := filepath.Rel(d.cfg.WebRoot, path)
+			if err != nil {
+				return nil
+			}
+			info, err := de.Info()
+			if err != nil {
+				return nil
+			}
+			totalBytes += info.Size()
+			sum := ""
+			if data, rerr := extReadFileBounded(path, maxBundleReadBytes); rerr == nil {
+				h := sha256.Sum256(data)
+				sum = hex.EncodeToString(h[:])
+			}
+			files = append(files, map[string]any{"path": filepath.ToSlash(rel), "size": info.Size(), "sha256": sum})
+			return nil
+		})
+		if err != nil {
+			return map[string]any{"available": false, "version": d.cfg.AppVersion, "files": []any{}, "totalBytes": 0}, nil
+		}
+		return map[string]any{"available": true, "version": d.cfg.AppVersion, "files": files, "totalBytes": totalBytes}, nil
+	})
+
+	r.Register("mobileWeb.bundle.chunk", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Path   string `json:"path"`
+			File   string `json:"file"`
+			Offset int64  `json:"offset"`
+			Length int64  `json:"length"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		end := int64(0)
+		if p.Length > 0 {
+			end = p.Offset + p.Length
+		}
+		return readBundleSlice(extFirstNonEmpty(p.Path, p.File), p.Offset, end, false)
+	})
+
+	r.Register("mobileWeb.bundle.range", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Path  string `json:"path"`
+			File  string `json:"file"`
+			Start int64  `json:"start"`
+			End   int64  `json:"end"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		return readBundleSlice(extFirstNonEmpty(p.Path, p.File), p.Start, p.End, false)
+	})
+
+	r.Register("mobileWeb.bundle.brotliRange", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Path  string `json:"path"`
+			File  string `json:"file"`
+			Start int64  `json:"start"`
+			End   int64  `json:"end"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		return readBundleSlice(extFirstNonEmpty(p.Path, p.File), p.Start, p.End, true)
+	})
+
+	r.Register("mobileWeb.bundle.localeCatalog", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Locale string `json:"locale"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		locale := extFirstNonEmpty(p.Locale, "en")
+		if strings.TrimSpace(d.cfg.WebRoot) == "" {
+			return map[string]any{"available": false, "locale": locale, "messages": map[string]string{}}, nil
+		}
+		rel := filepath.ToSlash(filepath.Join("locales", locale+".json"))
+		safe, err := fs.ResolveSafePath(d.cfg.WebRoot, rel)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
+		}
+		data, err := extReadFileBounded(safe, maxBundleReadBytes)
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]any{"available": false, "locale": locale, "messages": map[string]string{}}, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		var msgs map[string]any
+		if err := json.Unmarshal(data, &msgs); err != nil {
+			return nil, fmt.Errorf("%w: invalid locale catalog: %v", contracts.ErrInvalidState, err)
+		}
+		return map[string]any{"available": true, "locale": locale, "messages": msgs}, nil
+	})
+}
+
+// ============================================================================
+// 13. mobileRelay (4 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtMobileRelayFacades(r *rpc.Router) {
+	st := d.extState()
+
+	relayMeta := func() map[string]any {
+		meta := map[string]any{}
+		if d.relayEpochs != nil {
+			meta["epoch"] = d.relayEpochs.Current()
+		}
+		if d.relayCursor != nil {
+			meta["cursor"] = d.relayCursor.Snapshot()
+		}
+		if d.relayQueue != nil {
+			meta["queueLen"] = d.relayQueue.Len()
+		}
+		if d.cloudRelay != nil {
+			meta["cohort"] = d.cloudRelay.Cohort()
+		}
+		return meta
+	}
+
+	r.Register("mobileRelay.hosts.list", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		hosts := []map[string]any{
+			{
+				"id":     d.cfg.HostID,
+				"label":  "local",
+				"local":  true,
+				"status": transport.HostStatusConnected,
+			},
+		}
+		targets, err := loadExtJSON(ctx, d, extKeySSHTargets, map[string]sshTargetRecord{})
+		if err != nil {
+			return nil, err
+		}
+		for id, rec := range targets {
+			status := transport.HostStatusDisconnected
+			if d.hostMgr != nil {
+				if s, ok := d.hostMgr.Status(id); ok {
+					status = s
+				}
+			}
+			hosts = append(hosts, map[string]any{
+				"id":     id,
+				"label":  rec.Label,
+				"host":   rec.Host,
+				"local":  false,
+				"status": status,
+			})
+		}
+		resp := relayMeta()
+		resp["hosts"] = hosts
+		resp["count"] = len(hosts)
+		return resp, nil
+	})
+
+	r.Register("mobileRelay.hosts.unwatchRows", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			HostID   string   `json:"hostId"`
+			Instance string   `json:"instance"`
+			RelayID  string   `json:"relayId"`
+			RowIDs   []string `json:"rowIds"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		key := extFirstNonEmpty(p.HostID, p.Instance, d.cfg.HostID)
+		unwatched := 0
+		st.mu.Lock()
+		if rows, ok := st.relayWatches[key]; ok {
+			if len(p.RowIDs) == 0 {
+				unwatched = len(rows)
+				delete(st.relayWatches, key)
+			} else {
+				for _, rid := range p.RowIDs {
+					if _, exists := rows[rid]; exists {
+						delete(rows, rid)
+						unwatched++
+					}
+				}
+			}
+		}
+		st.mu.Unlock()
+		var epoch uint64
+		if d.relayEpochs != nil {
+			epoch = d.relayEpochs.Bump(p.Instance, p.RelayID)
+		}
+		return map[string]any{"ok": true, "hostId": key, "unwatched": unwatched, "epoch": epoch}, nil
+	})
+
+	r.Register("mobileRelay.hosts.worktrees", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			HostID string `json:"hostId"`
+			RepoID string `json:"repoId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		var rows any = []any{}
+		if d.store != nil {
+			wts, err := d.store.ListWorktrees(ctx, p.RepoID)
+			if err != nil {
+				return nil, err
+			}
+			rows = wts
+		}
+		resp := relayMeta()
+		resp["hostId"] = extFirstNonEmpty(p.HostID, d.cfg.HostID)
+		resp["worktrees"] = rows
+		return resp, nil
+	})
+
+	r.Register("mobileRelay.projectSections", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			HostID string `json:"hostId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		sections := make([]map[string]any, 0)
+		if d.store != nil {
+			repos, err := d.store.ListRepos(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, repo := range repos {
+				sections = append(sections, map[string]any{
+					"id":   repo.ID,
+					"name": repo.Name,
+					"kind": "repo",
+				})
+			}
+			profiles, err := d.store.ListProfiles(ctx)
+			if err == nil {
+				for _, prof := range profiles {
+					sections = append(sections, map[string]any{
+						"id":   prof.ID,
+						"name": prof.Name,
+						"kind": "project",
+					})
+				}
+			}
+		}
+		resp := relayMeta()
+		resp["hostId"] = extFirstNonEmpty(p.HostID, d.cfg.HostID)
+		resp["sections"] = sections
+		resp["count"] = len(sections)
+		return resp, nil
+	})
+}
+
+// ============================================================================
+// 14. pairedServerAsks (4 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtPairedServerAsksFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("pairedServerAsks.list", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ServerID string `json:"serverId"`
+			Status   string `json:"status"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		items := make([]pairedServerAskRecord, 0, len(st.pairedAsks))
+		for _, ask := range st.pairedAsks {
+			if p.ServerID != "" && ask.ServerID != p.ServerID {
+				continue
+			}
+			if p.Status != "" && ask.Status != p.Status {
+				continue
+			}
+			items = append(items, *ask)
+		}
+		st.mu.Unlock()
+		sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+		return map[string]any{"asks": items, "count": len(items)}, nil
+	})
+
+	r.Register("pairedServerAsks.decide", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID       string `json:"id"`
+			Decision string `json:"decision"`
+			ByPerson bool   `json:"byPerson"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.ID) == "" {
+			return nil, fmt.Errorf("%w: id is required", contracts.ErrInvalidParams)
+		}
+		dec := strings.ToLower(strings.TrimSpace(p.Decision))
+		if dec != "allow" && dec != "deny" && dec != "approve" && dec != "reject" {
+			return nil, fmt.Errorf("%w: decision must be allow, deny, approve, or reject", contracts.ErrInvalidParams)
+		}
+		st.mu.Lock()
+		ask, ok := st.pairedAsks[p.ID]
+		if !ok {
+			ask = &pairedServerAskRecord{ID: p.ID}
+			st.pairedAsks[p.ID] = ask
+		}
+		ask.Decision = dec
+		ask.ByPerson = p.ByPerson
+		ask.Status = "decided"
+		ask.UpdatedAt = extNowISO()
+		cp := *ask
+		st.mu.Unlock()
+		d.publishExtEvent("pairedServerAsks.decided", cp)
+		return map[string]any{"ok": true, "ask": cp}, nil
+	})
+
+	r.Register("pairedServerAsks.servers", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		access, err := loadExtJSON(ctx, d, extKeyPairedServerAccess, map[string]pairedServerAccessRecord{})
+		if err != nil {
+			return nil, err
+		}
+		items := make([]pairedServerAccessRecord, 0, len(access))
+		for _, rec := range access {
+			items = append(items, rec)
+		}
+		sort.Slice(items, func(i, j int) bool { return items[i].ServerID < items[j].ServerID })
+		return map[string]any{"servers": items, "count": len(items)}, nil
+	})
+
+	r.Register("pairedServerAsks.setServerAccess", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ServerID string   `json:"serverId"`
+			Access   string   `json:"access"`
+			Allowed  *bool    `json:"allowed"`
+			Scopes   []string `json:"scopes"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.ServerID) == "" {
+			return nil, fmt.Errorf("%w: serverId is required", contracts.ErrInvalidParams)
+		}
+		allowed := true
+		if p.Allowed != nil {
+			allowed = *p.Allowed
+		} else if strings.EqualFold(p.Access, "deny") || strings.EqualFold(p.Access, "none") {
+			allowed = false
+		}
+		rec := pairedServerAccessRecord{
+			ServerID:  p.ServerID,
+			Access:    extFirstNonEmpty(p.Access, map[bool]string{true: "allow", false: "deny"}[allowed]),
+			Allowed:   allowed,
+			Scopes:    append([]string(nil), p.Scopes...),
+			UpdatedAt: extNowISO(),
+		}
+		_, err := updateExtJSON(ctx, d, st, extKeyPairedServerAccess, map[string]pairedServerAccessRecord{}, func(m *map[string]pairedServerAccessRecord) error {
+			if *m == nil {
+				*m = make(map[string]pairedServerAccessRecord)
+			}
+			(*m)[p.ServerID] = rec
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		d.publishExtEvent("pairedServerAsks.accessUpdated", rec)
+		return map[string]any{"ok": true, "server": rec}, nil
+	})
+}
+
+// ============================================================================
+// 15. network (2 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtNetworkFacades(r *rpc.Router) {
+	st := d.extState()
+
+	r.Register("network.portForward", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Op                 string `json:"op"`
+			Action             string `json:"action"`
+			ID                 string `json:"id"`
+			Direction          string `json:"direction"`
+			LocalHost          string `json:"localHost"`
+			LocalPort          int    `json:"localPort"`
+			PreferredLocalPort int    `json:"preferredLocalPort"`
+			RemoteHost         string `json:"remoteHost"`
+			RemotePort         int    `json:"remotePort"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if d.portForwards == nil {
+			return nil, fmt.Errorf("%w: port forward manager unavailable", contracts.ErrUnavailable)
+		}
+		op := strings.ToLower(extFirstNonEmpty(p.Op, p.Action, "list"))
+		switch op {
+		case "list":
+			active := d.portForwards.Active()
+			if active == nil {
+				active = []transport.ForwardEntry{}
+			}
+			return map[string]any{"forwards": active, "count": len(active)}, nil
+		case "stop", "remove", "close":
+			if strings.TrimSpace(p.ID) == "" {
+				return nil, fmt.Errorf("%w: id is required", contracts.ErrInvalidParams)
+			}
+			if err := d.portForwards.Stop(p.ID); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "id": p.ID}, nil
+		case "start", "create", "add":
+			spec := transport.ForwardSpec{
+				LocalHost:          extFirstNonEmpty(p.LocalHost, "127.0.0.1"),
+				LocalPort:          p.LocalPort,
+				PreferredLocalPort: p.PreferredLocalPort,
+				RemoteHost:         extFirstNonEmpty(p.RemoteHost, "127.0.0.1"),
+				RemotePort:         p.RemotePort,
+			}
+			var (
+				entry transport.ForwardEntry
+				err   error
+			)
+			if strings.EqualFold(p.Direction, "remote") || p.Direction == "R" {
+				spec.Direction = transport.ForwardRemote
+				entry, err = d.portForwards.StartRemote(ctx, spec)
+			} else {
+				spec.Direction = transport.ForwardLocal
+				entry, err = d.portForwards.StartLocal(ctx, spec)
+			}
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "forward": entry}, nil
+		default:
+			return nil, fmt.Errorf("%w: unknown portForward op %q", contracts.ErrInvalidParams, op)
+		}
+	})
+
+	r.Register("network.browserTunnel", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Op        string `json:"op"`
+			Action    string `json:"action"`
+			ID        string `json:"id"`
+			PageID    string `json:"pageId"`
+			TargetURL string `json:"targetUrl"`
+			LocalPort int    `json:"localPort"`
+			ForwardID string `json:"forwardId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		op := strings.ToLower(extFirstNonEmpty(p.Op, p.Action, "list"))
+		switch op {
+		case "list":
+			st.mu.Lock()
+			items := make([]browserTunnelRecord, 0, len(st.browserTunnels))
+			for _, t := range st.browserTunnels {
+				items = append(items, *t)
+			}
+			st.mu.Unlock()
+			sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+			return map[string]any{"tunnels": items, "count": len(items)}, nil
+		case "open", "start", "create":
+			id := extFirstNonEmpty(p.ID, st.nextID("btun"))
+			rec := &browserTunnelRecord{
+				ID:        id,
+				PageID:    p.PageID,
+				TargetURL: p.TargetURL,
+				LocalPort: p.LocalPort,
+				ForwardID: p.ForwardID,
+				Active:    true,
+				CreatedAt: extNowISO(),
+			}
+			st.mu.Lock()
+			st.browserTunnels[id] = rec
+			cp := *rec
+			st.mu.Unlock()
+			return map[string]any{"ok": true, "tunnel": cp}, nil
+		case "close", "stop", "remove":
+			if strings.TrimSpace(p.ID) == "" {
+				return nil, fmt.Errorf("%w: id is required", contracts.ErrInvalidParams)
+			}
+			st.mu.Lock()
+			_, existed := st.browserTunnels[p.ID]
+			delete(st.browserTunnels, p.ID)
+			st.mu.Unlock()
+			return map[string]any{"ok": true, "id": p.ID, "removed": existed}, nil
+		default:
+			return nil, fmt.Errorf("%w: unknown browserTunnel op %q", contracts.ErrInvalidParams, op)
+		}
+	})
+}
+
+// ============================================================================
+// 16. updater (5 methods)
+// ============================================================================
+
+func (d *Daemon) registerExtUpdaterFacades(r *rpc.Router) {
+	st := d.extState()
+
+	loadUpdater := func(ctx context.Context) (updaterStateRecord, error) {
+		cur, err := loadExtJSON(ctx, d, extKeyUpdaterState, updaterStateRecord{
+			Status:         "idle",
+			CurrentVersion: d.cfg.AppVersion,
+			Channel:        "stable",
+		})
+		if err != nil {
+			return updaterStateRecord{}, err
+		}
+		cur.CurrentVersion = d.cfg.AppVersion
+		if cur.Status == "" {
+			cur.Status = "idle"
+		}
+		if cur.Channel == "" {
+			cur.Channel = "stable"
+		}
+		return cur, nil
+	}
+
+	r.Register("updater.getStatus", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		cur, err := loadUpdater(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"status":           cur.Status,
+			"currentVersion":   cur.CurrentVersion,
+			"availableVersion": cur.AvailableVersion,
+			"downloaded":       cur.Downloaded,
+			"channel":          cur.Channel,
+			"lastCheckedAt":    cur.LastCheckedAt,
+			"lastError":        cur.LastError,
+			"managed":          d.cfg.Managed,
+			"headless":         true,
+		}, nil
+	})
+
+	r.Register("updater.check", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Channel string `json:"channel"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		checkedAt := extNowISO()
+		saved, err := updateExtJSON(ctx, d, st, extKeyUpdaterState, updaterStateRecord{CurrentVersion: d.cfg.AppVersion}, func(s *updaterStateRecord) error {
+			s.CurrentVersion = d.cfg.AppVersion
+			s.Channel = extFirstNonEmpty(p.Channel, s.Channel, "stable")
+			s.Status = "up_to_date"
+			s.LastCheckedAt = checkedAt
+			s.LastError = ""
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"ok":              true,
+			"updateAvailable": saved.AvailableVersion != "" && saved.AvailableVersion != saved.CurrentVersion,
+			"currentVersion":  saved.CurrentVersion,
+			"status":          saved.Status,
+			"channel":         saved.Channel,
+			"checkedAt":       checkedAt,
+		}, nil
+	})
+
+	r.Register("updater.download", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		cur, err := loadUpdater(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if cur.AvailableVersion == "" || cur.AvailableVersion == cur.CurrentVersion {
+			return map[string]any{
+				"ok":             true,
+				"downloaded":     false,
+				"currentVersion": cur.CurrentVersion,
+				"status":         "no_update_available",
+			}, nil
+		}
+		return map[string]any{
+			"ok":               true,
+			"downloaded":       cur.Downloaded,
+			"currentVersion":   cur.CurrentVersion,
+			"availableVersion": cur.AvailableVersion,
+			"status":           cur.Status,
+		}, nil
+	})
+
+	r.Register("updater.install", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		cur, err := loadUpdater(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !cur.Downloaded || cur.AvailableVersion == "" {
+			return map[string]any{
+				"ok":             true,
+				"installed":      false,
+				"currentVersion": cur.CurrentVersion,
+				"status":         "no_update_available",
+			}, nil
+		}
+		return map[string]any{
+			"ok":               true,
+			"installed":        false,
+			"currentVersion":   cur.CurrentVersion,
+			"availableVersion": cur.AvailableVersion,
+			"status":           "restart_required",
+		}, nil
+	})
+
+	r.Register("updater.restartImpact", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ptyIDsMu.Lock()
+		activeTerms := len(d.ptyIDs)
+		d.ptyIDsMu.Unlock()
+
+		activeForwards := 0
+		if d.portForwards != nil {
+			activeForwards = len(d.portForwards.Active())
+		}
+		activeMCP := 0
+		if d.mcpHost != nil {
+			activeMCP = len(d.mcpHost.Servers())
+		}
+		activePluginSlots := 0
+		if d.pluginSlotPool != nil {
+			activePluginSlots = d.pluginSlotPool.Stats().ActiveSlots
+		}
+		activeBrowserPages := 0
+		if d.browserPool != nil {
+			activeBrowserPages = d.browserPool.CountActive()
+		}
+		pendingSkillRecovery := false
+		if d.skillJournal != nil {
+			pendingSkillRecovery = d.skillJournal.NeedsRecovery()
+		}
+		safe := activeTerms == 0 && activeForwards == 0 && activePluginSlots == 0 && !pendingSkillRecovery
+		return map[string]any{
+			"safeToRestart":        safe,
+			"activeTerminals":      activeTerms,
+			"activePortForwards":   activeForwards,
+			"activeMcpServers":     activeMCP,
+			"activePluginSlots":    activePluginSlots,
+			"activeBrowserPages":   activeBrowserPages,
+			"pendingSkillRecovery": pendingSkillRecovery,
+		}, nil
+	})
+}
+
+func extReadFileBounded(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
+}

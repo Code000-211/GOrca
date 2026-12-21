@@ -266,6 +266,11 @@ test('wails-draggable transform and vite config entrypoints/alias', () => {
     true
   )
 
-  const injected = createDesktopEntryPlugin().transformIndexHtml('<html><head></head><body></body></html>')
-  assert.match(injected, /entry-desktop\.ts/)
+  const entryPlugin = createDesktopEntryPlugin()
+  const injected = entryPlugin.transform(
+    'import React from "react"\n',
+    resolve(REPO_ROOT, 'upstream/src/renderer/src/popout.tsx')
+  )
+  assert.ok(injected && injected.code.startsWith("import '@orca-desktop/entry-desktop.ts'\n"))
+  assert.equal(entryPlugin.transform('export const x = 1', '/other/file.ts'), null)
 })
