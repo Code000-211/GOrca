@@ -216,7 +216,7 @@ type aoCliUpdateRunResult struct {
 
 type aoAgentDetection struct {
 	ID       string `json:"id"`
-	Kind     string `json:"kind"` // registry | acp | structured
+	Kind     string `json:"kind"` // structured | acp | registry | tui
 	Binary   string `json:"binary"`
 	Path     string `json:"path,omitempty"`
 	Found    bool   `json:"found"`
@@ -224,12 +224,23 @@ type aoAgentDetection struct {
 	Steering string `json:"steeringMode,omitempty"`
 }
 
+type aoOptionChoice struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
 type aoModelSpec struct {
-	ID         string `json:"id"`
-	Agent      string `json:"agent"`
-	Label      string `json:"label,omitempty"`
-	QuotaGroup string `json:"quotaGroup,omitempty"`
-	Source     string `json:"source"`
+	ID               string             `json:"id"`
+	Agent            string             `json:"agent"`
+	Label            string             `json:"label,omitempty"`
+	Provider         string             `json:"provider,omitempty"`
+	ContextWindow    int64              `json:"contextWindow,omitempty"`
+	Reasoning        bool               `json:"reasoning,omitempty"`
+	Efforts          []aoOptionChoice   `json:"efforts"`
+	DefaultEffort    string             `json:"defaultEffort,omitempty"`
+	ThinkingLevelMap map[string]*string `json:"thinkingLevelMap,omitempty"`
+	QuotaGroup       string             `json:"quotaGroup,omitempty"`
+	Source           string             `json:"source"`
 }
 
 type aoQueuedMessage struct {
@@ -832,11 +843,23 @@ func (s *agentsOrchState) indexMessageVault(ctx context.Context, meta *aoSession
 func (s *agentsOrchState) resolveDriverBinary(agent, explicitBin string) (kind, binPath string, dialect *acp.Dialect, found bool) {
 	aid := strings.ToLower(strings.TrimSpace(agent))
 	lookup := func(bin string) (string, bool) {
-		p, err := exec.LookPath(bin)
+		p, err := registry.LookPathUser(bin)
 		if err != nil || p == "" {
 			return "", false
 		}
 		return p, true
+	}
+	lookupAny := func(bins ...string) (string, bool) {
+		_, p, err := registry.LookPathUserAny(bins...)
+		if err != nil || p == "" {
+			return "", false
+		}
+		return p, true
+	}
+	if explicitBin == "" {
+		if ov := s.loadAgentCmdOverrides()[aid]; ov != "" {
+			explicitBin = firstCommandToken(ov)
+		}
 	}
 	if explicitBin != "" {
 		p, ok := lookup(explicitBin)
@@ -844,7 +867,7 @@ func (s *agentsOrchState) resolveDriverBinary(agent, explicitBin string) (kind, 
 			return "", "", nil, false
 		}
 		switch aid {
-		case "claude", "codex", "pi":
+		case "claude", "codex", "pi", pi.MicroPiAgentID:
 			return aid, p, nil, true
 		default:
 			if dl, isACP := acp.LookupDialect(acp.AgentID(aid)); isACP {
@@ -863,11 +886,19 @@ func (s *agentsOrchState) resolveDriverBinary(agent, explicitBin string) (kind, 
 		p, ok := lookup("codex")
 		return "codex", p, nil, ok
 	case "pi":
-		p, ok := lookup(pi.DefaultExecutable)
+		p, ok := lookupAny(pi.DefaultExecutable, "pi-bolt")
 		return "pi", p, nil, ok
+	case pi.MicroPiAgentID:
+		p, ok := lookupAny(pi.MicroPiExecutable, pi.MicroPiAgentID)
+		return pi.MicroPiAgentID, p, nil, ok
 	}
 	if dl, isACP := acp.LookupDialect(acp.AgentID(aid)); isACP {
 		p, ok := lookup(dl.Binary)
+		if !ok {
+			if cfg, hasTUI := lookupTUIAgentConfig(aid); hasTUI {
+				p, ok = lookupAny(cfg.DetectCmds...)
+			}
+		}
 		if !ok {
 			return "acp", "", dl, false
 		}
@@ -877,8 +908,13 @@ func (s *agentsOrchState) resolveDriverBinary(agent, explicitBin string) (kind, 
 	}
 	if s.d.agentRegistry != nil {
 		for _, det := range s.d.agentRegistry.DetectAllCLI() {
-			if strings.EqualFold(det.ProviderID, aid) && det.Found {
-				return "", det.Path, nil, true
+			if strings.EqualFold(det.ProviderID, aid) {
+				if det.Found {
+					return "", det.Path, nil, true
+				}
+				if p, ok := lookup(det.Binary); ok {
+					return "", p, nil, true
+				}
 			}
 		}
 	}
@@ -1086,9 +1122,11 @@ func (s *agentsOrchState) getOrCreateLiveDriver(meta *aoSessionMeta, kind, binPa
 			ReadOnly:         readOnly,
 			ConnectionConfig: cfg,
 		})
-	case "pi":
+	case "pi", pi.MicroPiAgentID:
 		ld.driver = pi.NewDriver(pi.DriverConfig{
+			AgentID: kind,
 			Launch: pi.LaunchConfig{
+				AgentID:      kind,
 				Executable:   binPath,
 				WorktreePath: meta.CWD,
 				Model:        meta.Model,
@@ -1282,7 +1320,7 @@ func (s *agentsOrchState) dispatchDriverPromptAsync(meta *aoSessionMeta, kind, b
 				s.publish("agentSession.event", map[string]any{"sessionId": metaCP.ID, "kind": "driver_error", "error": err.Error()})
 				s.finishDriverTurn(metaCP.ID, "idle", err.Error())
 			}
-		case "pi":
+		case "pi", pi.MicroPiAgentID:
 			payload, _ := json.Marshal(map[string]any{
 				"type":    "prompt",
 				"message": text,
@@ -1563,47 +1601,289 @@ func (s *agentsOrchState) publish(topic string, payload any) {
 	}
 }
 
-func (s *agentsOrchState) detectAllAgents() []aoAgentDetection {
-	out := make([]aoAgentDetection, 0, 34)
-	if s.d.agentRegistry != nil {
-		for _, det := range s.d.agentRegistry.DetectAllCLI() {
-			out = append(out, aoAgentDetection{
-				ID:     det.ProviderID,
-				Kind:   "registry",
-				Binary: det.Binary,
-				Path:   det.Path,
-				Found:  det.Found,
-			})
+// tuiAgentEntry mirrors upstream/src/shared/agent-launch/catalog/tui-agent-config.ts
+// plus first-class µPi (`micropi` -> `upi`/`micropi`) and `pi-bolt` fallback.
+type tuiAgentEntry struct {
+	ID                     string
+	DetectCmds             []string
+	DetectRequiredCommands []string
+	LaunchCmd              string
+	SkipWindows            bool
+}
+
+var tuiAgentCatalog = []tuiAgentEntry{
+	{ID: "claude", DetectCmds: []string{"claude"}, LaunchCmd: "claude"},
+	{ID: "claude-agent-teams", DetectCmds: []string{"orca", "orca-dev", "orca-ide"}, DetectRequiredCommands: []string{"claude"}, LaunchCmd: "orca claude-teams", SkipWindows: true},
+	{ID: "codebuddy", DetectCmds: []string{"codebuddy", "cbc"}, LaunchCmd: "codebuddy"},
+	{ID: "openclaude", DetectCmds: []string{"openclaude"}, LaunchCmd: "openclaude"},
+	{ID: "codex", DetectCmds: []string{"codex"}, LaunchCmd: "codex"},
+	{ID: "autohand", DetectCmds: []string{"autohand"}, LaunchCmd: "autohand"},
+	{ID: "ante", DetectCmds: []string{"ante"}, LaunchCmd: "ante"},
+	{ID: "trae", DetectCmds: []string{"traecli"}, LaunchCmd: "traecli"},
+	{ID: "opencode", DetectCmds: []string{"opencode"}, LaunchCmd: "opencode"},
+	{ID: "opencode2", DetectCmds: []string{"opencode2"}, LaunchCmd: "opencode2 --standalone"},
+	{ID: "mimo-code", DetectCmds: []string{"mimo"}, LaunchCmd: "mimo"},
+	{ID: "minimax-code", DetectCmds: []string{"mcode"}, LaunchCmd: "mcode"},
+	{ID: "pi", DetectCmds: []string{"pi", "pi-bolt"}, LaunchCmd: "pi"},
+	{ID: pi.MicroPiAgentID, DetectCmds: []string{pi.MicroPiExecutable, pi.MicroPiAgentID}, LaunchCmd: pi.MicroPiExecutable},
+	{ID: "omp", DetectCmds: []string{"omp"}, LaunchCmd: "omp"},
+	{ID: "prime-agent", DetectCmds: []string{"prime-agent"}, LaunchCmd: "prime-agent"},
+	{ID: "qoder", DetectCmds: []string{"qodercli", "qoder"}, LaunchCmd: "qodercli"},
+	{ID: "qoder-cn", DetectCmds: []string{"qoderclicn", "qodercn"}, LaunchCmd: "qoderclicn"},
+	{ID: "gemini", DetectCmds: []string{"gemini"}, LaunchCmd: "gemini"},
+	{ID: "antigravity", DetectCmds: []string{"agy"}, LaunchCmd: "agy"},
+	{ID: "aider", DetectCmds: []string{"aider"}, LaunchCmd: "aider"},
+	{ID: "goose", DetectCmds: []string{"goose"}, LaunchCmd: "goose"},
+	{ID: "amp", DetectCmds: []string{"amp"}, LaunchCmd: "amp"},
+	{ID: "kilo", DetectCmds: []string{"kilo"}, LaunchCmd: "kilo"},
+	{ID: "kiro", DetectCmds: []string{"kiro-cli"}, LaunchCmd: "kiro-cli chat --tui"},
+	{ID: "crush", DetectCmds: []string{"crush"}, LaunchCmd: "crush"},
+	{ID: "aug", DetectCmds: []string{"auggie"}, LaunchCmd: "auggie"},
+	{ID: "cline", DetectCmds: []string{"cline"}, LaunchCmd: "cline"},
+	{ID: "freebuff", DetectCmds: []string{"freebuff"}, LaunchCmd: "freebuff"},
+	{ID: "codebuff", DetectCmds: []string{"codebuff"}, LaunchCmd: "codebuff"},
+	{ID: "command-code", DetectCmds: []string{"command-code"}, LaunchCmd: "command-code --trust"},
+	{ID: "continue", DetectCmds: []string{"cn"}, LaunchCmd: "cn"},
+	{ID: "cursor", DetectCmds: []string{"cursor-agent"}, LaunchCmd: "cursor-agent"},
+	{ID: "droid", DetectCmds: []string{"droid"}, LaunchCmd: "droid"},
+	{ID: "kimi", DetectCmds: []string{"kimi", "kimi-code"}, LaunchCmd: "kimi"},
+	{ID: "mistral-vibe", DetectCmds: []string{"vibe", "mistral-vibe"}, LaunchCmd: "vibe"},
+	{ID: "qwen-code", DetectCmds: []string{"qwen"}, LaunchCmd: "qwen"},
+	{ID: "rovo", DetectCmds: []string{"acli"}, LaunchCmd: "acli rovodev run"},
+	{ID: "hermes", DetectCmds: []string{"hermes"}, LaunchCmd: "hermes --tui"},
+	{ID: "openclaw", DetectCmds: []string{"openclaw"}, LaunchCmd: "openclaw"},
+	{ID: "copilot", DetectCmds: []string{"copilot"}, LaunchCmd: "copilot"},
+	{ID: "grok", DetectCmds: []string{"grok"}, LaunchCmd: "grok"},
+	{ID: "muse", DetectCmds: []string{"muse"}, LaunchCmd: "muse --trust-workspace"},
+	{ID: "dsh", DetectCmds: []string{"dsh-tui", "dst"}, DetectRequiredCommands: []string{"dsh"}, LaunchCmd: "dsh-tui ."},
+	{ID: "zcode", DetectCmds: []string{"zcode"}, LaunchCmd: "zcode"},
+	{ID: "devin", DetectCmds: []string{"devin"}, LaunchCmd: "devin"},
+	{ID: "jcode", DetectCmds: []string{"jcode"}, LaunchCmd: "jcode"},
+	{ID: "reasonix", DetectCmds: []string{"reasonix"}, LaunchCmd: "reasonix"},
+}
+
+var tuiAgentCatalogByID = func() map[string]tuiAgentEntry {
+	m := make(map[string]tuiAgentEntry, len(tuiAgentCatalog))
+	for _, entry := range tuiAgentCatalog {
+		m[strings.ToLower(entry.ID)] = entry
+	}
+	return m
+}()
+
+func lookupTUIAgentConfig(id string) (tuiAgentEntry, bool) {
+	entry, ok := tuiAgentCatalogByID[strings.ToLower(strings.TrimSpace(id))]
+	return entry, ok
+}
+
+func firstCommandToken(raw string) string {
+	fields := strings.Fields(strings.TrimSpace(raw))
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
+}
+
+func (s *agentsOrchState) loadAgentCmdOverrides() map[string]string {
+	if s.d.store == nil {
+		return nil
+	}
+	out := make(map[string]string)
+	merge := func(m map[string]string) {
+		for k, v := range m {
+			nk := strings.ToLower(strings.TrimSpace(k))
+			nv := strings.TrimSpace(v)
+			if nk != "" && nv != "" {
+				out[nk] = nv
+			}
 		}
 	}
+	if rec, ok, err := s.d.store.GetSetting(context.Background(), settingKeyFlat); err == nil && ok && strings.TrimSpace(rec.ValueJSON) != "" {
+		var flat struct {
+			AgentCmdOverrides map[string]string `json:"agentCmdOverrides"`
+		}
+		if json.Unmarshal([]byte(rec.ValueJSON), &flat) == nil {
+			merge(flat.AgentCmdOverrides)
+		}
+	}
+	if rec, ok, err := s.d.store.GetSetting(context.Background(), "agentCmdOverrides"); err == nil && ok && strings.TrimSpace(rec.ValueJSON) != "" {
+		var direct map[string]string
+		if json.Unmarshal([]byte(rec.ValueJSON), &direct) == nil {
+			merge(direct)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func aoDetectionPrecedence(kind string) int {
+	switch kind {
+	case "structured":
+		return 4
+	case "acp":
+		return 3
+	case "registry":
+		return 2
+	case "tui":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func probeAgentBinary(id string, primary []string, required []string, overrides map[string]string) (bin string, path string, found bool) {
+	key := strings.ToLower(strings.TrimSpace(id))
+	if ov := overrides[key]; ov != "" {
+		cmd := firstCommandToken(ov)
+		if p, err := registry.LookPathUser(cmd); err == nil && p != "" {
+			return cmd, p, true
+		}
+		if p, err := registry.LookPathUser(ov); err == nil && p != "" {
+			return ov, p, true
+		}
+	}
+	for _, req := range required {
+		if p, err := registry.LookPathUser(req); err != nil || p == "" {
+			if len(primary) > 0 {
+				return primary[0], "", false
+			}
+			return "", "", false
+		}
+	}
+	if len(primary) > 0 {
+		if matched, p, err := registry.LookPathUserAny(primary...); err == nil && p != "" {
+			return matched, p, true
+		}
+		return primary[0], "", false
+	}
+	return "", "", false
+}
+
+func (s *agentsOrchState) detectAllAgents() []aoAgentDetection {
+	overrides := s.loadAgentCmdOverrides()
+	byID := make(map[string]aoAgentDetection, len(tuiAgentCatalog)+8)
+	order := make([]string, 0, len(tuiAgentCatalog)+8)
+
+	put := func(det aoAgentDetection) {
+		key := strings.ToLower(strings.TrimSpace(det.ID))
+		if key == "" {
+			return
+		}
+		prev, exists := byID[key]
+		if !exists {
+			order = append(order, key)
+			byID[key] = det
+			return
+		}
+		if aoDetectionPrecedence(det.Kind) > aoDetectionPrecedence(prev.Kind) {
+			if !det.Found && prev.Found {
+				det.Found = prev.Found
+				det.Path = prev.Path
+				det.Binary = prev.Binary
+			}
+			byID[key] = det
+		} else if aoDetectionPrecedence(det.Kind) == aoDetectionPrecedence(prev.Kind) && !prev.Found && det.Found {
+			byID[key] = det
+		}
+	}
+
+	// 1. Structured drivers (highest precedence).
+	for _, drv := range []struct {
+		id   string
+		bins []string
+	}{
+		{"claude", []string{"claude"}},
+		{"codex", []string{"codex"}},
+		{"pi", []string{pi.DefaultExecutable, "pi-bolt"}},
+		{pi.MicroPiAgentID, []string{pi.MicroPiExecutable, pi.MicroPiAgentID}},
+	} {
+		bin, binPath, found := probeAgentBinary(drv.id, drv.bins, nil, overrides)
+		put(aoAgentDetection{
+			ID:     drv.id,
+			Kind:   "structured",
+			Binary: bin,
+			Path:   binPath,
+			Found:  found,
+		})
+	}
+
+	// 2. ACP dialects (also honor TUI catalog aliases & required commands).
 	for _, dialect := range acp.Dialects() {
-		binPath, err := exec.LookPath(dialect.Binary)
-		out = append(out, aoAgentDetection{
-			ID:       string(dialect.ID),
+		id := string(dialect.ID)
+		candidates := []string{dialect.Binary}
+		var required []string
+		if cfg, ok := lookupTUIAgentConfig(id); ok {
+			for _, cmd := range cfg.DetectCmds {
+				if !slices.Contains(candidates, cmd) {
+					candidates = append(candidates, cmd)
+				}
+			}
+			required = cfg.DetectRequiredCommands
+		}
+		bin, binPath, found := probeAgentBinary(id, candidates, required, overrides)
+		put(aoAgentDetection{
+			ID:       id,
 			Kind:     "acp",
-			Binary:   dialect.Binary,
+			Binary:   bin,
 			Path:     binPath,
-			Found:    err == nil && binPath != "",
+			Found:    found,
 			ModelCmd: string(dialect.ModelCommandMode),
 			Steering: string(dialect.SteeringMode),
 		})
 	}
-	for _, drv := range []struct {
-		id  string
-		bin string
-	}{
-		{"claude", "claude"},
-		{"codex", "codex"},
-		{"pi", pi.DefaultExecutable},
-	} {
-		binPath, err := exec.LookPath(drv.bin)
-		out = append(out, aoAgentDetection{
-			ID:     drv.id,
-			Kind:   "structured",
-			Binary: drv.bin,
+
+	// 3. Registry CLI providers (re-probed with LookPathUser + overrides).
+	if s.d.agentRegistry != nil {
+		for _, det := range s.d.agentRegistry.DetectAllCLI() {
+			candidates := []string{det.Binary}
+			var required []string
+			if cfg, ok := lookupTUIAgentConfig(det.ProviderID); ok {
+				for _, cmd := range cfg.DetectCmds {
+					if !slices.Contains(candidates, cmd) {
+						candidates = append(candidates, cmd)
+					}
+				}
+				required = cfg.DetectRequiredCommands
+			}
+			bin, binPath, found := probeAgentBinary(det.ProviderID, candidates, required, overrides)
+			if !found && det.Found && overrides[strings.ToLower(strings.TrimSpace(det.ProviderID))] == "" {
+				bin = det.Binary
+				binPath = det.Path
+				found = true
+			}
+			put(aoAgentDetection{
+				ID:     det.ProviderID,
+				Kind:   "registry",
+				Binary: bin,
+				Path:   binPath,
+				Found:  found,
+			})
+		}
+	}
+
+	// 4. All remaining upstream TUI_AGENT_CONFIG agents.
+	for _, entry := range tuiAgentCatalog {
+		if entry.SkipWindows && runtime.GOOS == "windows" {
+			continue
+		}
+		key := strings.ToLower(entry.ID)
+		if _, exists := byID[key]; exists {
+			continue
+		}
+		bin, binPath, found := probeAgentBinary(entry.ID, entry.DetectCmds, entry.DetectRequiredCommands, overrides)
+		put(aoAgentDetection{
+			ID:     entry.ID,
+			Kind:   "tui",
+			Binary: bin,
 			Path:   binPath,
-			Found:  err == nil && binPath != "",
+			Found:  found,
 		})
+	}
+
+	out := make([]aoAgentDetection, 0, len(order))
+	for _, key := range order {
+		out = append(out, byID[key])
 	}
 	s.mu.Lock()
 	s.lastDetectAt = nowISO()
@@ -1670,14 +1950,24 @@ func aoStructuredDrivers() []map[string]any {
 			"probeArgs":       codex.BuildShortLivedProbeAppServerArgs(),
 		},
 		piRuntimeSummary(),
+		microPiRuntimeSummary(),
 	}
 }
 
 func piRuntimeSummary() map[string]any {
 	meta := pi.DefaultRuntimeMetadata()
+	return runtimeSummaryMap(meta, pi.DefaultExecutable)
+}
+
+func microPiRuntimeSummary() map[string]any {
+	meta := pi.MicroPiRuntimeMetadata()
+	return runtimeSummaryMap(meta, pi.MicroPiExecutable)
+}
+
+func runtimeSummaryMap(meta pi.RuntimeMetadata, binary string) map[string]any {
 	return map[string]any{
 		"id":                    meta.Agent,
-		"binary":                pi.DefaultExecutable,
+		"binary":                binary,
 		"handleTransport":       meta.HandleTransport,
 		"accountHomeVariable":   meta.AccountHomeVariable,
 		"instructionsEachStart": meta.InstructionsEachStart,
@@ -1703,6 +1993,7 @@ func (s *agentsOrchState) resolveLaunch(providerID, sessionID, paneKey, worktree
 	if pid == "" {
 		return aoLaunchRecord{}, fmt.Errorf("%w: agent/providerId is required", contracts.ErrInvalidParams)
 	}
+	overrides := s.loadAgentCmdOverrides()
 	rec := aoLaunchRecord{
 		LaunchID:   s.nextID("launch"),
 		ProviderID: pid,
@@ -1712,6 +2003,67 @@ func (s *agentsOrchState) resolveLaunch(providerID, sessionID, paneKey, worktree
 		Cols:       cols,
 		Rows:       rows,
 		LaunchedAt: nowISO(),
+	}
+	switch pid {
+	case "claude":
+		args, err := claude.BuildArgs(claude.LaunchConfig{
+			Model:     model,
+			SessionID: sessionID,
+			ExtraArgs: extraArgs,
+		})
+		if err != nil {
+			return aoLaunchRecord{}, err
+		}
+		bin := "claude"
+		if ov := overrides[pid]; ov != "" {
+			bin = firstCommandToken(ov)
+		}
+		rec.Kind = "structured"
+		rec.Binary = bin
+		rec.Args = args
+		return rec, nil
+	case "codex":
+		args := append(codex.BuildReadOnlyAppServerArgs(), extraArgs...)
+		bin := "codex"
+		if ov := overrides[pid]; ov != "" {
+			bin = firstCommandToken(ov)
+		}
+		rec.Kind = "structured"
+		rec.Binary = bin
+		rec.Args = args
+		return rec, nil
+	case "pi":
+		bin := pi.DefaultExecutable
+		if ov := overrides[pid]; ov != "" {
+			bin = firstCommandToken(ov)
+		} else if matched, _, err := registry.LookPathUserAny(pi.DefaultExecutable, "pi-bolt"); err == nil && matched != "" {
+			bin = matched
+		}
+		rec.Kind = "structured"
+		rec.Binary = bin
+		rec.Args = pi.BuildArgs(pi.LaunchConfig{
+			AgentID:   "pi",
+			Model:     model,
+			SessionID: sessionID,
+			ExtraArgs: extraArgs,
+		})
+		return rec, nil
+	case pi.MicroPiAgentID:
+		bin := pi.MicroPiExecutable
+		if ov := overrides[pid]; ov != "" {
+			bin = firstCommandToken(ov)
+		} else if _, p, err := registry.LookPathUserAny(pi.MicroPiExecutable, pi.MicroPiAgentID); err == nil && p != "" {
+			bin = p
+		}
+		rec.Kind = "structured"
+		rec.Binary = bin
+		rec.Args = pi.BuildArgs(pi.LaunchConfig{
+			AgentID:   pi.MicroPiAgentID,
+			Model:     model,
+			SessionID: sessionID,
+			ExtraArgs: extraArgs,
+		})
+		return rec, nil
 	}
 	if s.d.agentRegistry != nil {
 		if spec, err := s.d.agentRegistry.ResolveLaunchSpec(registry.LaunchRequest{
@@ -1726,6 +2078,9 @@ func (s *agentsOrchState) resolveLaunch(providerID, sessionID, paneKey, worktree
 			rec.ProviderID = spec.ProviderID
 			rec.Kind = "registry"
 			rec.Binary = spec.Binary
+			if ov := overrides[pid]; ov != "" {
+				rec.Binary = firstCommandToken(ov)
+			}
 			rec.Args = spec.Args
 			rec.EnvKeys = sortedMapKeys(spec.Env)
 			return rec, nil
@@ -1734,45 +2089,46 @@ func (s *agentsOrchState) resolveLaunch(providerID, sessionID, paneKey, worktree
 	if dialect, ok := acp.LookupDialect(acp.AgentID(pid)); ok {
 		args := dialect.BuildArgs(acp.LaunchOptions{Model: model})
 		args = append(args, extraArgs...)
+		bin := dialect.Binary
+		if ov := overrides[pid]; ov != "" {
+			bin = firstCommandToken(ov)
+		} else if p, err := registry.LookPathUser(bin); err == nil && p != "" {
+			bin = p
+		}
 		rec.ProviderID = string(dialect.ID)
 		rec.Kind = "acp"
-		rec.Binary = dialect.Binary
+		rec.Binary = bin
 		rec.Args = args
 		rec.EnvKeys = sortedMapKeys(dialect.DefaultEnv)
 		return rec, nil
 	}
-	switch pid {
-	case "claude":
-		args, err := claude.BuildArgs(claude.LaunchConfig{
-			Model:     model,
-			SessionID: sessionID,
-			ExtraArgs: extraArgs,
-		})
-		if err != nil {
-			return aoLaunchRecord{}, err
+	if cfg, ok := lookupTUIAgentConfig(pid); ok {
+		fields := strings.Fields(cfg.LaunchCmd)
+		bin := ""
+		var args []string
+		if len(fields) > 0 {
+			bin = fields[0]
+			args = append(args, fields[1:]...)
 		}
-		rec.Kind = "structured"
-		rec.Binary = "claude"
+		if ov := overrides[pid]; ov != "" {
+			ovFields := strings.Fields(ov)
+			if len(ovFields) > 0 {
+				bin = ovFields[0]
+				args = append([]string(nil), ovFields[1:]...)
+			}
+		} else if p, err := registry.LookPathUser(bin); err == nil && p != "" {
+			bin = p
+		} else if _, p, err := registry.LookPathUserAny(cfg.DetectCmds...); err == nil && p != "" {
+			bin = p
+		}
+		args = append(args, extraArgs...)
+		rec.ProviderID = cfg.ID
+		rec.Kind = "tui"
+		rec.Binary = bin
 		rec.Args = args
 		return rec, nil
-	case "codex":
-		args := append(codex.BuildReadOnlyAppServerArgs(), extraArgs...)
-		rec.Kind = "structured"
-		rec.Binary = "codex"
-		rec.Args = args
-		return rec, nil
-	case "pi":
-		rec.Kind = "structured"
-		rec.Binary = pi.DefaultExecutable
-		rec.Args = pi.BuildArgs(pi.LaunchConfig{
-			Model:     model,
-			SessionID: sessionID,
-			ExtraArgs: extraArgs,
-		})
-		return rec, nil
-	default:
-		return aoLaunchRecord{}, fmt.Errorf("%w: unknown agent/provider %q", contracts.ErrInvalidParams, providerID)
 	}
+	return aoLaunchRecord{}, fmt.Errorf("%w: unknown agent/provider %q", contracts.ErrInvalidParams, providerID)
 }
 
 func (s *agentsOrchState) spawnPTYForLaunch(ctx context.Context, rec *aoLaunchRecord) error {
@@ -1800,7 +2156,7 @@ func (s *agentsOrchState) spawnPTYForLaunch(ctx context.Context, rec *aoLaunchRe
 		cmdPath = rec.Shell
 		useOpts = true
 	case rec.Binary != "":
-		if p, err := exec.LookPath(rec.Binary); err == nil && p != "" {
+		if p, err := registry.LookPathUser(rec.Binary); err == nil && p != "" {
 			cmdPath = p
 			useOpts = true
 		}
@@ -1913,6 +2269,44 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 	if want("pi") {
 		models = append(models, aoModelSpec{ID: "default", Agent: "pi", Label: "Pi Default", Source: "structured-catalog"})
 	}
+	if want(pi.MicroPiAgentID) {
+		var discovered []pi.ModelSpec
+		exe := ""
+		if ov := s.loadAgentCmdOverrides()[pi.MicroPiAgentID]; ov != "" {
+			cmd := firstCommandToken(ov)
+			if p, err := registry.LookPathUser(cmd); err == nil && p != "" {
+				exe = p
+			}
+		}
+		if exe == "" {
+			if _, p, err := registry.LookPathUserAny(pi.MicroPiExecutable, pi.MicroPiAgentID); err == nil && p != "" {
+				exe = p
+			}
+		}
+		if exe != "" {
+			probeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if ms, err := pi.DiscoverModels(probeCtx, exe, ""); err == nil && len(ms) > 0 {
+				discovered = ms
+			}
+			cancel()
+		}
+		if len(discovered) > 0 {
+			for _, m := range discovered {
+				models = append(models, aoModelSpec{
+					ID:               m.ID,
+					Agent:            pi.MicroPiAgentID,
+					Label:            firstNonEmpty(m.Name, m.ID),
+					Provider:         m.Provider,
+					ContextWindow:    m.ContextWindow,
+					Reasoning:        m.Reasoning,
+					ThinkingLevelMap: m.ThinkingLevelMap,
+					Source:           "micropi-rpc",
+				})
+			}
+		} else {
+			models = append(models, aoModelSpec{ID: "default", Agent: pi.MicroPiAgentID, Label: "µPi Default", Source: "structured-catalog"})
+		}
+	}
 	for _, dialect := range acp.Dialects() {
 		id := string(dialect.ID)
 		if !want(id) && !(dialect.UpstreamAlias != "" && strings.ToLower(dialect.UpstreamAlias) == filter) {
@@ -1943,7 +2337,48 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 			})
 		}
 	}
+	if len(models) == 0 {
+		models = make([]aoModelSpec, 0)
+	}
+	for i := range models {
+		if models[i].Efforts == nil {
+			models[i].Efforts = aoModelEffortsFromThinkingMap(models[i].ThinkingLevelMap, models[i].Reasoning)
+		}
+	}
 	return models
+}
+
+func aoModelEffortsFromThinkingMap(tmap map[string]*string, reasoning bool) []aoOptionChoice {
+	order := []struct {
+		key   string
+		label string
+	}{
+		{"minimal", "Minimal"},
+		{"low", "Low"},
+		{"medium", "Medium"},
+		{"high", "High"},
+		{"xhigh", "Extra High"},
+		{"max", "Max"},
+	}
+	out := make([]aoOptionChoice, 0, len(order))
+	if len(tmap) > 0 {
+		for _, item := range order {
+			if ptr, ok := tmap[item.key]; ok && ptr != nil && strings.TrimSpace(*ptr) != "" {
+				out = append(out, aoOptionChoice{Value: item.key, Label: item.label})
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if reasoning {
+		return []aoOptionChoice{
+			{Value: "low", Label: "Low"},
+			{Value: "medium", Label: "Medium"},
+			{Value: "high", Label: "High"},
+		}
+	}
+	return out
 }
 
 func (s *agentsOrchState) commandsForAgent(agentID string) []map[string]any {
@@ -1955,7 +2390,20 @@ func (s *agentsOrchState) commandsForAgent(agentID string) []map[string]any {
 		{"name": "checkpoint", "description": "Create rewind checkpoint"},
 		{"name": "rename", "description": "Rename conversation"},
 	}
-	if d, ok := acp.LookupDialect(acp.AgentID(strings.ToLower(agentID))); ok && len(d.WithheldCommands) > 0 {
+	aid := strings.ToLower(strings.TrimSpace(agentID))
+	if aid == "pi" || aid == pi.MicroPiAgentID {
+		cmds = append(cmds,
+			map[string]any{"name": "model", "description": "Switch active model"},
+			map[string]any{"name": "thinking", "description": "Set thinking/reasoning level"},
+			map[string]any{"name": "session", "description": "Show or manage session"},
+			map[string]any{"name": "fork", "description": "Fork current conversation"},
+			map[string]any{"name": "rewind", "description": "Rewind conversation to a previous message"},
+			map[string]any{"name": "tree", "description": "Navigate conversation branch tree"},
+			map[string]any{"name": "reload", "description": "Reload extensions, skills, and prompts"},
+		)
+		return cmds
+	}
+	if d, ok := acp.LookupDialect(acp.AgentID(aid)); ok && len(d.WithheldCommands) > 0 {
 		withheld := make(map[string]bool, len(d.WithheldCommands))
 		for _, w := range d.WithheldCommands {
 			withheld[strings.ToLower(w)] = true
@@ -2892,7 +3340,7 @@ func (d *Daemon) registerAgentTeamsNamespace(r *rpc.Router, st *agentsOrchState)
 	})
 
 	r.Register("agentTeams.tmuxCompat", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		tmuxPath, err := exec.LookPath("tmux")
+		tmuxPath, err := registry.LookPathUser("tmux")
 		available := err == nil && tmuxPath != ""
 		version := ""
 		if available {
@@ -3178,13 +3626,10 @@ func (d *Daemon) registerAgentCliUpdateNamespace(r *rpc.Router, st *agentsOrchSt
 
 func (d *Daemon) registerPreflightNamespace(r *rpc.Router, st *agentsOrchState) {
 	r.Register("preflight.check", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		var regAgents []registry.CLIDetection
-		if d.agentRegistry != nil {
-			regAgents = d.agentRegistry.DetectAllCLI()
-		}
-		_, gitErr := exec.LookPath("git")
-		_, ghErr := exec.LookPath("gh")
-		_, glabErr := exec.LookPath("glab")
+		allAgents := st.detectAllAgents()
+		_, gitErr := registry.LookPathUser("git")
+		_, ghErr := registry.LookPathUser("gh")
+		_, glabErr := registry.LookPathUser("glab")
 		return map[string]any{
 			"git":                  map[string]any{"installed": gitErr == nil},
 			"gh":                   map[string]any{"installed": ghErr == nil, "authenticated": false},
@@ -3193,9 +3638,9 @@ func (d *Daemon) registerPreflightNamespace(r *rpc.Router, st *agentsOrchState) 
 			"azureDevOps":          map[string]any{"configured": false, "authenticated": false, "account": nil, "baseUrl": nil, "tokenConfigured": false},
 			"gitea":                map[string]any{"configured": false, "authenticated": false, "account": nil, "baseUrl": nil, "tokenConfigured": false},
 			"health":               d.Health(),
-			"agents":               regAgents,
+			"agents":               allAgents,
 			"acpDialectCount":      len(acp.AllAgentIDs()),
-			"structuredDrivers":    []string{"claude", "codex", "pi"},
+			"structuredDrivers":    []string{"claude", "codex", "pi", pi.MicroPiAgentID},
 			"approvalHoldBudgetMs": approvals.HoldBudgetMs,
 		}, nil
 	})
@@ -3205,29 +3650,25 @@ func (d *Daemon) registerPreflightNamespace(r *rpc.Router, st *agentsOrchState) 
 	})
 
 	r.Register("preflight.installedAgents", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		found := make([]any, 0)
-		if d.agentRegistry != nil {
-			for _, a := range d.agentRegistry.DetectAllCLI() {
-				if a.Found {
-					found = append(found, a)
-				}
-			}
-		}
+		all := st.detectAllAgents()
 		allFound := make([]aoAgentDetection, 0)
-		for _, det := range st.detectAllAgents() {
+		for _, det := range all {
 			if det.Found {
 				allFound = append(allFound, det)
 			}
 		}
-		return map[string]any{"agents": found, "allInstalled": allFound}, nil
+		return map[string]any{
+			"agents": aoDetectedAgentIDs(all),
+			"settings": map[string]any{
+				"disabledTuiAgents": []string{},
+				"defaultTuiAgent":   nil,
+			},
+			"allInstalled": allFound,
+		}, nil
 	})
 
 	r.Register("preflight.refreshAgents", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		all := st.detectAllAgents()
-		st.mu.Lock()
-		refreshedAt := st.lastDetectAt
-		st.mu.Unlock()
-		return map[string]any{"refreshedAt": refreshedAt, "agents": all, "count": len(all)}, nil
+		return aoDetectedAgentIDs(st.detectAllAgents()), nil
 	})
 
 	r.Register("preflight.agentModels", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3501,7 +3942,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		return map[string]any{
 			"supportedAgents":   st.buildAgentEntries(),
 			"acpDialectCount":   len(acp.AllAgentIDs()),
-			"structuredDrivers": []string{"claude", "codex", "pi"},
+			"structuredDrivers": []string{"claude", "codex", "pi", pi.MicroPiAgentID},
 			"attachments":       true,
 			"rewind":            true,
 			"queuedMessages":    true,
@@ -4227,7 +4668,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			envKeys = dl.Auth.EnvKeys
 			loginCmd = dl.Auth.LoginCommand
 			accountHomeVar = dl.Auth.AccountHomeEnvVar
-		} else if agent == "pi" {
+		} else if agent == "pi" || agent == pi.MicroPiAgentID {
 			accountHomeVar = pi.AccountHomeEnvVar
 		} else if d.agentRegistry != nil {
 			if spec, ok := d.agentRegistry.Get(agent); ok && spec.BYOK != nil {
@@ -5321,9 +5762,17 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		return map[string]any{"subscriptionId": sub.ID, "sessionId": p.SessionID}, nil
 	})
 
-	r.Register("agentSession.subscribeAvailability", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("agentSession.subscribeAvailability", func(_ context.Context, call rpc.CallContext, _ json.RawMessage) (any, error) {
 		sub := st.recordSubscription("agentSession.availability", "")
-		return map[string]any{"subscriptionId": sub.ID, "agents": st.buildAgentEntries()}, nil
+		frame := st.buildAvailabilityFrame()
+		if call.Emit != nil {
+			call.Emit(frame)
+		}
+		return map[string]any{
+			"subscriptionId": sub.ID,
+			"type":           frame["type"],
+			"agents":         frame["agents"],
+		}, nil
 	})
 
 	r.Register("agentSession.subscribeStatus", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -5367,20 +5816,137 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 	})
 }
 
+// buildAgentEntries returns upstream AgentSessionRegisteredAgent rows matching
+// upstream/src/shared/agent-session/agent-discovery/agent-session-registered-agents.ts.
 func (s *agentsOrchState) buildAgentEntries() []map[string]any {
-	out := make([]map[string]any, 0, 34)
-	if s.d.agentRegistry != nil {
-		for _, spec := range s.d.agentRegistry.List() {
-			out = append(out, map[string]any{"id": spec.ID, "name": spec.DisplayName, "kind": "registry"})
+	out := make([]map[string]any, 0, 4+len(acp.AllAgentIDs()))
+	seen := make(map[string]struct{}, 4+len(acp.AllAgentIDs()))
+	add := func(agent string, caps map[string]any) {
+		key := strings.ToLower(strings.TrimSpace(agent))
+		if key == "" {
+			return
 		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, map[string]any{
+			"agent":        agent,
+			"capabilities": caps,
+		})
 	}
+
+	// Structured drivers (matching claude/codex/pi-rpc agent definitions upstream).
+	add("claude", map[string]any{
+		"rewind":              true,
+		"fork":                "checkpoint",
+		"compact":             true,
+		"mcpServers":          true,
+		"threadGoal":          false,
+		"contextUsage":        true,
+		"imagePrompts":        true,
+		"steering":            "inject",
+		"approvalEnforcement": "provider",
+	})
+	add("codex", map[string]any{
+		"rewind":              true,
+		"fork":                "checkpoint",
+		"compact":             true,
+		"mcpServers":          true,
+		"threadGoal":          true,
+		"contextUsage":        true,
+		"imagePrompts":        true,
+		"steering":            "inject",
+		"approvalEnforcement": "provider",
+	})
+	add("pi", map[string]any{
+		"rewind":              true,
+		"portableRewind":      true,
+		"fork":                "portable",
+		"compact":             true,
+		"threadGoal":          false,
+		"contextUsage":        true,
+		"imagePrompts":        true,
+		"steering":            "inject",
+		"approvalEnforcement": "provider",
+	})
+	add(pi.MicroPiAgentID, map[string]any{
+		"rewind":              true,
+		"portableRewind":      true,
+		"fork":                "portable",
+		"compact":             true,
+		"threadGoal":          false,
+		"contextUsage":        true,
+		"imagePrompts":        true,
+		"steering":            "inject",
+		"approvalEnforcement": "provider",
+	})
+
+	// ACP dialect agents.
 	for _, dl := range acp.Dialects() {
-		out = append(out, map[string]any{"id": string(dl.ID), "name": string(dl.ID), "kind": "acp", "binary": dl.Binary})
-	}
-	for _, drv := range aoStructuredDrivers() {
-		out = append(out, map[string]any{"id": drv["id"], "name": drv["id"], "kind": "structured", "binary": drv["binary"]})
+		steering := "queue"
+		if dl.SteeringMode == acp.SteeringSession || dl.SteeringMode == acp.SteeringCommand || dl.SteeringMode == acp.SteeringPrompt {
+			steering = "inject"
+		}
+		add(string(dl.ID), map[string]any{
+			"rewind":              false,
+			"compact":             dl.CompactCommand != "",
+			"threadGoal":          false,
+			"contextUsage":        false,
+			"imagePrompts":        true,
+			"steering":            steering,
+			"approvalEnforcement": "orca",
+		})
 	}
 	return out
+}
+
+// buildAvailabilityFrame returns an AgentSessionAvailabilityFrame matching
+// upstream/src/shared/agent-session/agent-discovery/agent-session-agent-availability.ts.
+func (s *agentsOrchState) buildAvailabilityFrame() map[string]any {
+	dets := s.detectAllAgents()
+	detByID := make(map[string]aoAgentDetection, len(dets))
+	for _, det := range dets {
+		detByID[strings.ToLower(strings.TrimSpace(det.ID))] = det
+	}
+
+	seen := make(map[string]struct{}, len(dets)+4)
+	rows := make([]map[string]any, 0, len(dets)+4)
+	addRow := func(agent string, found bool) {
+		key := strings.ToLower(strings.TrimSpace(agent))
+		if key == "" {
+			return
+		}
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		if found {
+			rows = append(rows, map[string]any{
+				"agent":       agent,
+				"state":       "available",
+				"chatProgram": "available",
+			})
+		} else {
+			rows = append(rows, map[string]any{
+				"agent":       agent,
+				"state":       "unknown",
+				"chatProgram": "missing",
+			})
+		}
+	}
+
+	for _, entry := range s.buildAgentEntries() {
+		agent, _ := entry["agent"].(string)
+		addRow(agent, detByID[strings.ToLower(agent)].Found)
+	}
+	for _, det := range dets {
+		addRow(det.ID, det.Found)
+	}
+	return map[string]any{
+		"type":   "availability",
+		"agents": rows,
+	}
 }
 
 // ============================================================================

@@ -3456,10 +3456,18 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		type skillRootSpec struct {
+			path        string
+			label       string
+			sourceKind  string
+			providers   []string
+			alwaysExist bool
+		}
 		var (
-			recs    []skills.SkillRecord
-			sources []map[string]any
-			err     error
+			recs          []skills.SkillRecord
+			recMeta       []skillRootSpec
+			sources       []map[string]any
+			err           error
 		)
 		kindFilter := make(map[string]struct{}, len(p.SourceKinds))
 		for _, k := range p.SourceKinds {
@@ -3475,39 +3483,114 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 		}
 		if p.ArchivePath != "" {
 			recs, err = skills.DiscoverArchive(p.ArchivePath, skills.ArchiveLimits{})
+			recMeta = make([]skillRootSpec, len(recs))
+			for i := range recs {
+				recMeta[i] = skillRootSpec{
+					label:      "Home",
+					sourceKind: "home",
+					providers:  []string{"agent-skills", "claude", "codex", "micropi", "pi"},
+				}
+			}
 			sources = []map[string]any{}
 		} else {
-			roots := p.Roots
-			if len(roots) == 0 {
-				roots = []string{skillsRoot()}
+			var rootSpecs []skillRootSpec
+			if len(p.Roots) > 0 {
+				rootSpecs = make([]skillRootSpec, 0, len(p.Roots))
+				for _, root := range p.Roots {
+					rootSpecs = append(rootSpecs, skillRootSpec{
+						path:        root,
+						label:       "Home",
+						sourceKind:  "home",
+						providers:   []string{"agent-skills", "claude", "codex"},
+						alwaysExist: true,
+					})
+				}
+			} else {
+				rootSpecs = append(rootSpecs, skillRootSpec{
+					path:        skillsRoot(),
+					label:       "Home",
+					sourceKind:  "home",
+					providers:   []string{"agent-skills", "claude", "codex", "micropi", "pi"},
+					alwaysExist: true,
+				})
+				if home, homeErr := os.UserHomeDir(); homeErr == nil && home != "" {
+					userRoots := []skillRootSpec{
+						{
+							path:       filepath.Join(home, ".micropi", "agent", "skills"),
+							label:      "µPi",
+							sourceKind: "home",
+							providers:  []string{"micropi", "pi"},
+						},
+						{
+							path:       filepath.Join(home, ".pi", "agent", "skills"),
+							label:      "Pi",
+							sourceKind: "home",
+							providers:  []string{"pi"},
+						},
+						{
+							path:       filepath.Join(home, ".claude", "skills"),
+							label:      "Claude",
+							sourceKind: "home",
+							providers:  []string{"claude"},
+						},
+						{
+							path:       filepath.Join(home, ".agents", "skills"),
+							label:      "Shared",
+							sourceKind: "home",
+							providers:  []string{"agent-skills", "claude", "codex", "micropi", "pi"},
+						},
+					}
+					for _, spec := range userRoots {
+						absRoot, absErr := filepath.Abs(spec.path)
+						if absErr != nil {
+							continue
+						}
+						if fi, statErr := os.Stat(absRoot); statErr == nil && fi.IsDir() {
+							spec.path = absRoot
+							rootSpecs = append(rootSpecs, spec)
+						}
+					}
+				}
 			}
-			recs, err = skills.DiscoverLocal(roots)
-			sources = make([]map[string]any, 0, len(roots))
+			sources = make([]map[string]any, 0, len(rootSpecs))
 			_, includeHome := kindFilter["home"]
-			if len(kindFilter) == 0 || includeHome {
-				seenRoots := make(map[string]struct{}, len(roots))
-				for _, root := range roots {
-					if strings.TrimSpace(root) == "" {
-						continue
-					}
-					absRoot, absErr := filepath.Abs(root)
-					if absErr != nil {
-						continue
-					}
-					if _, dup := seenRoots[absRoot]; dup {
-						continue
-					}
-					seenRoots[absRoot] = struct{}{}
-					_, statErr := os.Stat(absRoot)
+			seenRoots := make(map[string]struct{}, len(rootSpecs))
+			for _, spec := range rootSpecs {
+				if strings.TrimSpace(spec.path) == "" {
+					continue
+				}
+				absRoot, absErr := filepath.Abs(spec.path)
+				if absErr != nil {
+					continue
+				}
+				if _, dup := seenRoots[absRoot]; dup {
+					continue
+				}
+				seenRoots[absRoot] = struct{}{}
+				_, statErr := os.Stat(absRoot)
+				if !spec.alwaysExist && statErr != nil {
+					continue
+				}
+				spec.path = absRoot
+				if len(kindFilter) == 0 || includeHome {
 					sources = append(sources, map[string]any{
-						"id":         "home:" + absRoot,
-						"label":      "Home",
+						"id":         spec.sourceKind + ":" + absRoot,
+						"label":      spec.label,
 						"path":       absRoot,
-						"sourceKind": "home",
-						"providers":  []string{"agent-skills", "claude", "codex"},
+						"sourceKind": spec.sourceKind,
+						"providers":  spec.providers,
 						"owner":      nil,
 						"exists":     statErr == nil,
 					})
+				}
+				foundRecs, discoverErr := skills.DiscoverLocal([]string{absRoot})
+				if discoverErr != nil {
+					err = discoverErr
+					break
+				}
+				for _, r := range foundRecs {
+					recs = append(recs, r)
+					recMeta = append(recMeta, spec)
 				}
 			}
 		}
@@ -3533,9 +3616,17 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 			Digest        string               `json:"digest,omitempty"`
 		}
 		out := make([]discoveredSkillDTO, 0, len(recs))
-		for _, rec := range recs {
-			sourceKind := "home"
-			sourceLabel := "Home"
+		seenSkills := make(map[string]struct{}, len(recs))
+		for i, rec := range recs {
+			spec := recMeta[i]
+			sourceKind := spec.sourceKind
+			if sourceKind == "" {
+				sourceKind = "home"
+			}
+			sourceLabel := spec.label
+			if sourceLabel == "" {
+				sourceLabel = "Home"
+			}
 			if rec.Source == "bundle" {
 				sourceKind = "bundled"
 				sourceLabel = "Bundled"
@@ -3558,6 +3649,11 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 			if rootPath == "" && dirPath != "" {
 				rootPath = filepath.Dir(dirPath)
 			}
+			dedupKey := filepath.Clean(rootPath) + "\x00" + strings.ToLower(strings.TrimSpace(name))
+			if _, dup := seenSkills[dedupKey]; dup {
+				continue
+			}
+			seenSkills[dedupKey] = struct{}{}
 			skillFilePath := ""
 			var updatedAt *int64
 			if sourceKind != "bundled" && dirPath != "" {
@@ -3571,11 +3667,15 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 			if d := strings.TrimSpace(rec.Metadata.Description); d != "" {
 				desc = &d
 			}
+			provs := spec.providers
+			if len(provs) == 0 {
+				provs = []string{"agent-skills", "claude", "codex"}
+			}
 			out = append(out, discoveredSkillDTO{
 				ID:            sourceKind + ":" + name + ":" + dirPath,
 				Name:          name,
 				Description:   desc,
-				Providers:     []string{"agent-skills", "claude", "codex"},
+				Providers:     provs,
 				SourceKind:    sourceKind,
 				SourceLabel:   sourceLabel,
 				RootPath:      rootPath,

@@ -555,6 +555,7 @@ var validAiVaultAgents = map[string]struct{}{
 	"codex":       {},
 	"hermes":      {},
 	"pi":          {},
+	"micropi":     {},
 	"omp":         {},
 	"prime-agent": {},
 	"cursor":      {},

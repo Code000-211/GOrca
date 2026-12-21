@@ -9,8 +9,11 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 	"time"
+
+	"github.com/Code000-211/GORCA/internal/agent/registry"
 )
 
 // DefaultExecutable is the default Pi CLI binary name.
@@ -55,8 +58,9 @@ func DefaultRuntimeMetadata() RuntimeMetadata {
 	}
 }
 
-// LaunchConfig describes how to construct a `pi --mode rpc` subprocess invocation.
+// LaunchConfig describes how to construct a `pi`/`upi --mode rpc` subprocess invocation.
 type LaunchConfig struct {
+	AgentID            string
 	Executable         string
 	WorktreePath       string
 	Model              string
@@ -132,6 +136,19 @@ func BuildEnv(base []string, cfg LaunchConfig) []string {
 	}
 	if cfg.AgentDir != "" {
 		set(AccountHomeEnvVar, cfg.AgentDir)
+	} else if EffectiveAgentID(cfg.AgentID) == MicroPiAgentID {
+		// Never let µPi inherit PI_CODING_AGENT_DIR pointing at ~/.pi/agent.
+		defaultPiDir := DefaultPiAgentDir()
+		defaultMicroPiDir := DefaultMicroPiAgentDir()
+		cur, hasCur := envMap[AccountHomeEnvVar]
+		pointsToPi := hasCur && defaultPiDir != "" && filepath.Clean(cur) == filepath.Clean(defaultPiDir)
+		if !hasCur || pointsToPi {
+			if defaultMicroPiDir != "" {
+				set(AccountHomeEnvVar, defaultMicroPiDir)
+			} else if pointsToPi {
+				delete(envMap, AccountHomeEnvVar)
+			}
+		}
 	}
 	for k, v := range cfg.Env {
 		set(k, v)
@@ -139,23 +156,27 @@ func BuildEnv(base []string, cfg LaunchConfig) []string {
 
 	out := make([]string, 0, len(order))
 	for _, k := range order {
+		if _, ok := envMap[k]; !ok {
+			continue
+		}
 		out = append(out, k+"="+envMap[k])
 	}
 	return out
 }
 
-// BuildCommand creates an *exec.Cmd configured for `pi --mode rpc`.
+// BuildCommand creates an *exec.Cmd configured for `pi`/`upi --mode rpc`.
 func BuildCommand(ctx context.Context, cfg LaunchConfig) *exec.Cmd {
 	exe := cfg.Executable
 	if exe == "" {
-		exe = DefaultExecutable
+		exe = DefaultExecutableForAgent(cfg.AgentID)
 	}
+	exe = resolveExecutablePath(exe)
 	args := BuildArgs(cfg)
 	cmd := exec.CommandContext(ctx, exe, args...)
 	if cfg.WorktreePath != "" {
 		cmd.Dir = cfg.WorktreePath
 	}
-	cmd.Env = BuildEnv(os.Environ(), cfg)
+	cmd.Env = registry.EnrichEnvPATH(BuildEnv(os.Environ(), cfg), "")
 	return cmd
 }
 

@@ -118,6 +118,17 @@ const (
 	BrowserAudioMuteCapability          = "browser.audio-mute.v1"
 	BrowserPagePromptsCapability        = "browser.page-prompts.v1"
 
+	AgentSessionStructuredCapability       = "agent-session.structured.v1"
+	AgentSessionStructuredClaudeCapability = "agent-session.structured.claude.v1"
+	AgentSessionRegisteredAgentsCapability = "agent-session.structured.registered-agents.v1"
+	AgentSessionAvailabilityCapability     = "agent-session.structured.availability.v1"
+	AgentSessionPiDialogsCapability        = "agent-session.structured.pi-dialogs.v1"
+	AgentSessionHoldCapability             = "agent-session.structured.hold.v1"
+	AgentSessionRevealCapability           = "agent-session.structured.reveal.v1"
+	AgentSessionRenameCapability           = "agent-session.structured.rename.v1"
+	AgentSessionRegenerateNameCapability   = "agent-session.structured.regenerate-name.v1"
+	AgentSessionDeleteCapability           = "agentSession.delete.v1"
+
 	MethodCallInParts     = "rpc.callInParts"
 	MethodReadStagedReply = "rpc.readStagedReply"
 
@@ -180,6 +191,16 @@ var DefaultServerCapabilities = []string{
 	BotsAvatarColorCapability,
 	BotsAvatarOutfitCapability,
 	BotsProjectBindingCapability,
+	AgentSessionStructuredCapability,
+	AgentSessionStructuredClaudeCapability,
+	AgentSessionRegisteredAgentsCapability,
+	AgentSessionAvailabilityCapability,
+	AgentSessionPiDialogsCapability,
+	AgentSessionHoldCapability,
+	AgentSessionRevealCapability,
+	AgentSessionRenameCapability,
+	AgentSessionRegenerateNameCapability,
+	AgentSessionDeleteCapability,
 	AutomationListHostScopeCapability,
 	AutomationOwnerFencingCapability,
 	AutomationCreateIdempotencyCapability,

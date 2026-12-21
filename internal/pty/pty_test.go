@@ -1359,3 +1359,51 @@ func TestSpawnWithOptionsDefaultsCallbackAsyncAndClearErrors(t *testing.T) {
 		t.Fatalf("unexpected callback seqs: %v", seqs)
 	}
 }
+
+func TestBuildSpawnEnvEnrichesNonEmptyPATH(t *testing.T) {
+	home := t.TempDir()
+	localBin := filepath.Join(home, ".local", "bin")
+	micropiBin := filepath.Join(home, ".micropi", "bin")
+	cargoBin := filepath.Join(home, ".cargo", "bin")
+	for _, d := range []string{localBin, micropiBin, cargoBin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "/usr/bin")
+
+	env := buildSpawnEnv(SpawnOptions{})
+	var gotPath string
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			gotPath = strings.TrimPrefix(kv, "PATH=")
+			break
+		}
+	}
+	parts := filepath.SplitList(gotPath)
+	if len(parts) == 0 || parts[0] != "/usr/bin" {
+		t.Fatalf("expected existing PATH first, got %q", gotPath)
+	}
+	for _, want := range []string{localBin, micropiBin, cargoBin} {
+		found := false
+		for _, p := range parts {
+			if p == filepath.Clean(want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected %q in enriched PTY PATH %v", want, parts)
+		}
+	}
+
+	// Explicit empty PATH is preserved without probing HOME.
+	envEmpty := buildSpawnEnv(SpawnOptions{ExtraEnv: map[string]string{"PATH": ""}})
+	for _, kv := range envEmpty {
+		if strings.HasPrefix(kv, "PATH=") && kv != "PATH=" {
+			t.Fatalf("expected empty PATH preserved, got %q", kv)
+		}
+	}
+}

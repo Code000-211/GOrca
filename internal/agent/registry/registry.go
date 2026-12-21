@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -30,7 +29,7 @@ type SecretStore interface {
 // EnvLookup resolves an environment variable (defaults to os.LookupEnv).
 type EnvLookup func(key string) (string, bool)
 
-// BinaryFinder locates a provider CLI executable on PATH (defaults to exec.LookPath).
+// BinaryFinder locates a provider CLI executable (defaults to LookPathUser).
 type BinaryFinder func(name string) (string, error)
 
 // RegistryOption customizes a Registry.
@@ -132,7 +131,7 @@ func NewRegistry(opts ...RegistryOption) *Registry {
 		byID:       make(map[string]ProviderSpec, len(defaultProviderSpecs)),
 		aliases:    make(map[string]string),
 		envLookup:  os.LookupEnv,
-		findBinary: exec.LookPath,
+		findBinary: LookPathUser,
 	}
 	for _, spec := range r.specs {
 		r.byID[spec.ID] = spec

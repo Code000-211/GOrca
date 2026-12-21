@@ -133,6 +133,44 @@ func ReadTranscript(path string, opts TranscriptOptions) (*Transcript, error) {
 	return out, nil
 }
 
+// DefaultSessionsDir returns the default JSONL sessions directory for the given
+// Pi-family agent ("pi" -> ~/.pi/agent/sessions, "micropi" -> ~/.micropi/agent/sessions).
+func DefaultSessionsDir(agentID string) string {
+	var agentDir string
+	if EffectiveAgentID(agentID) == MicroPiAgentID {
+		agentDir = DefaultMicroPiAgentDir()
+	} else {
+		agentDir = DefaultPiAgentDir()
+	}
+	if agentDir == "" {
+		return ""
+	}
+	return filepath.Join(agentDir, "sessions")
+}
+
+// ListAgentTranscripts returns sorted paths to all .jsonl transcripts in the
+// default sessions directory for agentID ("pi" or "micropi"). If the sessions
+// directory does not exist, it returns nil, nil.
+func ListAgentTranscripts(agentID string) ([]string, error) {
+	dir := DefaultSessionsDir(agentID)
+	if dir == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return ListTranscripts(dir)
+}
+
+// ListMicroPiTranscripts returns sorted paths to all .jsonl transcripts under
+// ~/.micropi/agent/sessions/. If the directory does not exist, it returns nil, nil.
+func ListMicroPiTranscripts() ([]string, error) {
+	return ListAgentTranscripts(MicroPiAgentID)
+}
+
 // ListTranscripts returns sorted paths to all .jsonl files under sessionsDir.
 func ListTranscripts(sessionsDir string) ([]string, error) {
 	var files []string

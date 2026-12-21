@@ -931,3 +931,53 @@ func TestFacadeChatAuthPairingTokenPersistenceRelayAndCleanup(t *testing.T) {
 		t.Fatal("expected daemon removed from chatAuthStates on Stop via AddCleanup")
 	}
 }
+
+func TestFacadeChatAuthAiVaultMicroPi(t *testing.T) {
+	d, r := newFacadeChatAuthTestDaemon(t)
+	ctx := context.Background()
+
+	if !isValidAiVaultAgent("micropi") {
+		t.Fatal("expected micropi in validAiVaultAgents")
+	}
+
+	// Missing micropi session is rejected as undiscoverable-path (not unsupported-agent).
+	rejMissing := mustFacadeOK(t, r, "aiVault.deleteSession", map[string]any{
+		"agent":     "micropi",
+		"sessionId": "missing-upi-sess",
+	})
+	if rejMissing["outcome"] != "rejected" || rejMissing["reason"] != "undiscoverable-path" {
+		t.Fatalf("expected undiscoverable-path for missing micropi session, got %+v", rejMissing)
+	}
+
+	// Seed a real micropi session and verify listSessions, resolveSessionTitles, and deleteSession.
+	if err := d.vault.UpsertSession(ctx, chat.VaultSessionDoc{
+		SessionID:  "upi-vault-1",
+		Title:      "µPi Session Title",
+		WorktreeID: "wt-upi",
+		Agent:      "micropi",
+		UpdatedAt:  time.Now().UTC(),
+	}); err != nil {
+		t.Fatalf("UpsertSession: %v", err)
+	}
+
+	listed := mustFacadeOK(t, r, "aiVault.listSessions", map[string]any{"agent": "micropi"})
+	if listed["count"] != float64(1) {
+		t.Fatalf("expected 1 micropi session in listSessions, got %+v", listed)
+	}
+
+	titles := mustFacadeOK(t, r, "aiVault.resolveSessionTitles", map[string]any{
+		"requests": []map[string]any{{"agent": "micropi", "sessionId": "upi-vault-1"}},
+	})
+	tlist := titles["titles"].([]any)
+	if len(tlist) != 1 || tlist[0].(map[string]any)["agent"] != "micropi" || tlist[0].(map[string]any)["title"] != "µPi Session Title" {
+		t.Fatalf("unexpected resolveSessionTitles result: %+v", titles)
+	}
+
+	del := mustFacadeOK(t, r, "aiVault.deleteSession", map[string]any{
+		"agent":     "micropi",
+		"sessionId": "upi-vault-1",
+	})
+	if del["outcome"] != "deleted" {
+		t.Fatalf("expected outcome=deleted for micropi session, got %+v", del)
+	}
+}

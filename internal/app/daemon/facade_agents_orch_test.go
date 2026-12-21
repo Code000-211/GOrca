@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -283,7 +284,14 @@ func TestFacadeAgentsOrchAgentsHooksTeamsCliPreflight(t *testing.T) {
 		t.Fatalf("preflight.detectAgents must return non-nil JSON string array, got %s (err=%v)", string(detectResp.Result), err)
 	}
 	aoCallOK(t, ctx, r, "preflight.installedAgents", nil)
-	aoCallOK(t, ctx, r, "preflight.refreshAgents", nil)
+	refResp := r.HandleRPC(ctx, contracts.RPCRequest{ID: "preflight-refresh-1", Method: "preflight.refreshAgents"})
+	if refResp.OK == nil || !*refResp.OK {
+		t.Fatalf("preflight.refreshAgents failed: %+v", refResp.Error)
+	}
+	var refreshedIDs []string
+	if err := json.Unmarshal(refResp.Result, &refreshedIDs); err != nil || refreshedIDs == nil {
+		t.Fatalf("preflight.refreshAgents must return non-nil JSON string array, got %s (err=%v)", string(refResp.Result), err)
+	}
 	models := aoCallOK(t, ctx, r, "preflight.agentModels", nil)
 	if int(models["count"].(float64)) < 25 {
 		t.Fatalf("expected rich model catalog across structured + 22 ACP + registry, got %v", models["count"])
@@ -582,6 +590,7 @@ func newTestAgentsOrchDaemonAt(t *testing.T, dataRoot, sockDir string) (*Daemon,
 }
 
 func TestFacadeAgentsOrchVaultIndexingAndMissingCLIFallback(t *testing.T) {
+	t.Setenv("PATH", "")
 	d, r, ctx := newTestAgentsOrchDaemon(t)
 
 	evCh, unsub := d.events.Subscribe(64)
@@ -1061,7 +1070,7 @@ func TestFacadeAgentsOrchQARegressionFixes(t *testing.T) {
 
 	// BUG-1: preflight.detectAgents returns non-nil JSON array [] even with empty PATH.
 	t.Run("preflight.detectAgents_empty_array", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
+		t.Setenv("PATH", "")
 		resp := aoCall(ctx, r, "preflight.detectAgents", nil)
 		if resp.OK == nil || !*resp.OK {
 			t.Fatalf("preflight.detectAgents failed: %+v", resp.Error)
@@ -1095,7 +1104,7 @@ func TestFacadeAgentsOrchQARegressionFixes(t *testing.T) {
 
 	// BUG-3: agentCliUpdate.check returns upstream shape {updates:[], current:[], channelLags:[]}.
 	t.Run("agentCliUpdate.check_shape", func(t *testing.T) {
-		t.Setenv("PATH", t.TempDir())
+		t.Setenv("PATH", "")
 		res := aoCallOK(t, ctx, r, "agentCliUpdate.check", map[string]any{"agents": []string{"claude", "codex"}})
 		if _, hasLegacy := res["agents"]; hasLegacy {
 			t.Fatalf("unexpected legacy 'agents' field in %+v", res)
@@ -1157,4 +1166,235 @@ func TestFacadeAgentsOrchQARegressionFixes(t *testing.T) {
 			t.Fatalf("expected vault rows purged, got sessions=%d messages=%d", sessionCount, messageCount)
 		}
 	})
+}
+
+func TestFacadeAgentsOrchMicroPiAndFullCLIDetection(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	// Non-empty PATH omitting ~/.local/bin mirrors systemd daemon environment.
+	t.Setenv("PATH", "/usr/bin:/bin")
+
+	localBin := filepath.Join(home, ".local", "bin")
+	customBin := filepath.Join(home, "custom")
+	upiAgentDir := filepath.Join(home, ".micropi", "agent")
+	for _, dir := range []string{localBin, customBin, upiAgentDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeExe := func(dir, name string) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	writeExe(localBin, "claude")
+	upiPath := writeExe(localBin, "upi")
+	writeExe(localBin, "pi-bolt")
+	agyPath := writeExe(localBin, "agy")
+	writeExe(localBin, "dsh-tui")
+	writeExe(localBin, "kimi-code")
+	writeExe(localBin, "qoderclicn")
+	customAider := writeExe(customBin, "my-aider")
+
+	storeJSON := `{"models":[{"id":"micropi-fast-model","name":"µPi Fast","provider":"local","contextWindow":128000,"reasoning":true}]}`
+	if err := os.WriteFile(filepath.Join(upiAgentDir, "models-store.json"), []byte(storeJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+	overridePayload, _ := json.Marshal(map[string]any{
+		"agentCmdOverrides": map[string]string{
+			"aider": customAider,
+		},
+	})
+	if err := d.store.SetSetting(ctx, settingKeyFlat, string(overridePayload)); err != nil {
+		t.Fatalf("seed settings.flat: %v", err)
+	}
+
+	// dsh-tui without required `dsh` binary must NOT be detected.
+	detectResp := aoCall(ctx, r, "preflight.detectAgents", nil)
+	if detectResp.OK == nil || !*detectResp.OK {
+		t.Fatalf("preflight.detectAgents failed: %+v", detectResp.Error)
+	}
+	var ids []string
+	if err := json.Unmarshal(detectResp.Result, &ids); err != nil {
+		t.Fatalf("unmarshal detectAgents: %v", err)
+	}
+	idSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	for _, want := range []string{"claude", "micropi", "pi", "antigravity", "kimi", "qoder-cn", "aider"} {
+		if !idSet[want] {
+			t.Fatalf("expected %q detected in %v", want, ids)
+		}
+	}
+	if idSet["dsh"] {
+		t.Fatalf("expected dsh NOT detected without required 'dsh' binary, got %v", ids)
+	}
+
+	// Adding `dsh` makes dsh detected.
+	writeExe(localBin, "dsh")
+	inst := aoCallOK(t, ctx, r, "preflight.installedAgents", nil)
+	allInstalled := inst["allInstalled"].([]any)
+	instByID := make(map[string]map[string]any, len(allInstalled))
+	for _, raw := range allInstalled {
+		m := raw.(map[string]any)
+		id := m["id"].(string)
+		if _, dup := instByID[id]; dup {
+			t.Fatalf("duplicate installed agent ID %q", id)
+		}
+		instByID[id] = m
+	}
+	if instByID["micropi"]["kind"] != "structured" || instByID["micropi"]["path"] != upiPath {
+		t.Fatalf("unexpected micropi detection: %+v", instByID["micropi"])
+	}
+	if instByID["pi"]["kind"] != "structured" || instByID["pi"]["binary"] != "pi-bolt" {
+		t.Fatalf("expected pi detected via pi-bolt fallback, got %+v", instByID["pi"])
+	}
+	if instByID["antigravity"]["kind"] != "acp" || instByID["antigravity"]["path"] != agyPath {
+		t.Fatalf("expected antigravity detected as acp via agy, got %+v", instByID["antigravity"])
+	}
+	if instByID["aider"]["path"] != customAider {
+		t.Fatalf("expected aider override path %q, got %+v", customAider, instByID["aider"])
+	}
+	if instByID["dsh"] == nil {
+		t.Fatalf("expected dsh detected once required binary exists")
+	}
+
+	// preflight.refreshAgents returns detected TuiAgent[] matching upstream.
+	refResp := r.HandleRPC(ctx, contracts.RPCRequest{ID: "refresh-agents-micropi", Method: "preflight.refreshAgents"})
+	if refResp.OK == nil || !*refResp.OK {
+		t.Fatalf("preflight.refreshAgents failed: %+v", refResp.Error)
+	}
+	var refIDs []string
+	if err := json.Unmarshal(refResp.Result, &refIDs); err != nil {
+		t.Fatalf("preflight.refreshAgents decode: %v (raw=%s)", err, string(refResp.Result))
+	}
+	if !slices.Contains(refIDs, "micropi") || !slices.Contains(refIDs, "claude") || !slices.Contains(refIDs, "antigravity") {
+		t.Fatalf("expected micropi, claude, antigravity in refreshAgents, got %v", refIDs)
+	}
+
+	// agent.show and structuredDrivers include micropi.
+	shown := aoCallOK(t, ctx, r, "agent.show", map[string]any{"id": "micropi"})
+	if shown["id"] != "micropi" || shown["binary"] != "upi" {
+		t.Fatalf("unexpected agent.show(micropi): %+v", shown)
+	}
+	for _, method := range []string{"preflight.check", "agentSession.createSupport"} {
+		res := aoCallOK(t, ctx, r, method, nil)
+		drvs := fmt.Sprint(res["structuredDrivers"])
+		if !strings.Contains(drvs, "micropi") {
+			t.Fatalf("%s missing micropi in structuredDrivers: %s", method, drvs)
+		}
+	}
+
+	// agentSession.agents matches upstream AgentSessionRegisteredAgent schema.
+	agentsRes := aoCallOK(t, ctx, r, "agentSession.agents", nil)
+	agentRows := agentsRes["agents"].([]any)
+	var upiRow map[string]any
+	for _, raw := range agentRows {
+		row := raw.(map[string]any)
+		if row["agent"] == "micropi" {
+			upiRow = row
+		}
+		if _, ok := row["capabilities"].(map[string]any); !ok {
+			t.Fatalf("agent row missing capabilities object: %+v", row)
+		}
+	}
+	if upiRow == nil {
+		t.Fatalf("micropi missing from agentSession.agents")
+	}
+	caps := upiRow["capabilities"].(map[string]any)
+	if caps["rewind"] != true || caps["portableRewind"] != true || caps["compact"] != true ||
+		caps["contextUsage"] != true || caps["imagePrompts"] != true ||
+		caps["fork"] != "portable" || caps["steering"] != "inject" || caps["approvalEnforcement"] != "provider" {
+		t.Fatalf("unexpected micropi capabilities: %+v", caps)
+	}
+
+	// agentSession.subscribeAvailability emits availability frame via call.Emit.
+	var emitted []any
+	subResp := r.Dispatch(ctx, rpc.CallContext{
+		Scope: rpc.CallerScopeDesktop,
+		Emit: func(v any) bool {
+			emitted = append(emitted, v)
+			return true
+		},
+	}, contracts.RPCRequest{ID: "sub-avail-1", Method: "agentSession.subscribeAvailability"})
+	if subResp.OK == nil || !*subResp.OK {
+		t.Fatalf("subscribeAvailability failed: %+v", subResp.Error)
+	}
+	if len(emitted) != 1 {
+		t.Fatalf("expected 1 emitted availability frame, got %d", len(emitted))
+	}
+	frame := emitted[0].(map[string]any)
+	if frame["type"] != "availability" {
+		t.Fatalf("expected type=availability, got %+v", frame["type"])
+	}
+	availByAgent := make(map[string]map[string]any)
+	for _, raw := range frame["agents"].([]map[string]any) {
+		availByAgent[raw["agent"].(string)] = raw
+	}
+	for _, want := range []string{"claude", "micropi", "pi", "antigravity"} {
+		row := availByAgent[want]
+		if row == nil || row["state"] != "available" || row["chatProgram"] != "available" {
+			t.Fatalf("expected %q available in availability frame, got %+v", want, row)
+		}
+	}
+
+	// agentSession.modelCatalog & preflight.agentModels return live µPi models from models-store.json.
+	mc := aoCallOK(t, ctx, r, "agentSession.modelCatalog", map[string]any{"agent": "micropi"})
+	mcModels := mc["models"].([]any)
+	if len(mcModels) != 1 || mcModels[0].(map[string]any)["id"] != "micropi-fast-model" {
+		t.Fatalf("unexpected micropi modelCatalog: %+v", mc)
+	}
+	pm := aoCallOK(t, ctx, r, "preflight.agentModels", map[string]any{"agent": "micropi"})
+	pmModels := pm["models"].([]any)
+	if len(pmModels) != 1 || pmModels[0].(map[string]any)["id"] != "micropi-fast-model" {
+		t.Fatalf("unexpected micropi preflight.agentModels: %+v", pm)
+	}
+
+	// agentSession.commands includes µPi/Pi slash commands.
+	cmdsRes := aoCallOK(t, ctx, r, "agentSession.commands", map[string]any{"agent": "micropi"})
+	cmdNames := make(map[string]bool)
+	for _, raw := range cmdsRes["commands"].([]any) {
+		cmdNames[raw.(map[string]any)["name"].(string)] = true
+	}
+	for _, want := range []string{"compact", "model", "thinking", "session", "fork", "rewind", "tree", "reload"} {
+		if !cmdNames[want] {
+			t.Fatalf("micropi commands missing %q: %+v", want, cmdsRes["commands"])
+		}
+	}
+
+	// agentSession.signInEnv returns PI_CODING_AGENT_DIR for micropi.
+	signIn := aoCallOK(t, ctx, r, "agentSession.signInEnv", map[string]any{"agent": "micropi"})
+	if signIn["accountHomeEnvVar"] != "PI_CODING_AGENT_DIR" {
+		t.Fatalf("unexpected micropi signInEnv: %+v", signIn)
+	}
+
+	// resolveLaunch supports micropi, antigravity, and TUI-only agents with override.
+	st := newAgentsOrchState(d)
+	upiLaunch, err := st.resolveLaunch("micropi", "s-upi", "p-upi", "wt-1", "micropi-fast-model", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("resolveLaunch(micropi): %v", err)
+	}
+	if upiLaunch.Binary != upiPath || !strings.Contains(strings.Join(upiLaunch.Args, " "), "--mode rpc") {
+		t.Fatalf("unexpected micropi launch: %+v", upiLaunch)
+	}
+	agyLaunch, err := st.resolveLaunch("antigravity", "s-agy", "p-agy", "wt-1", "", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("resolveLaunch(antigravity): %v", err)
+	}
+	if agyLaunch.Binary != agyPath {
+		t.Fatalf("unexpected antigravity launch: %+v", agyLaunch)
+	}
+	tuiLaunch, err := st.resolveLaunch("aider", "s-aider", "p-aider", "wt-1", "", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("resolveLaunch(aider): %v", err)
+	}
+	if tuiLaunch.Kind != "tui" || tuiLaunch.Binary != customAider {
+		t.Fatalf("unexpected aider launch: %+v", tuiLaunch)
+	}
 }

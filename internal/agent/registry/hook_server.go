@@ -85,9 +85,10 @@ var extraHookProviders = buildExtraHookProviders()
 
 func buildExtraHookProviders() map[string]struct{} {
 	out := map[string]struct{}{
-		"claude": {},
-		"codex":  {},
-		"pi":     {},
+		"claude":  {},
+		"codex":   {},
+		"pi":      {},
+		"micropi": {},
 	}
 	for _, id := range acp.AllAgentIDs() {
 		if norm := strings.ToLower(strings.TrimSpace(string(id))); norm != "" {

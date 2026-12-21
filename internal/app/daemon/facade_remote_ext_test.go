@@ -1277,3 +1277,55 @@ func TestFacadeRemoteExtSkillsDiscoverFlatShapeAndFilters(t *testing.T) {
 		t.Fatalf("expected empty skills and sources for sourceKinds=[repo], got %+v", byKindRepo)
 	}
 }
+
+func TestFacadeRemoteExtSkillsDiscoverUserAgentRoots(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_, r, ctx := newRemoteExtTestDaemon(t)
+
+	writeSkill := func(relRoot, dirName, name, desc string) {
+		t.Helper()
+		dir := filepath.Join(home, relRoot, dirName)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := "---\nname: " + name + "\ndescription: " + desc + "\n---\n# Skill\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSkill(".micropi/agent/skills", "upi-s", "upi-skill", "uPi Skill")
+	writeSkill(".pi/agent/skills", "pi-s", "pi-skill", "Pi Skill")
+	writeSkill(".claude/skills", "cl-s", "claude-skill", "Claude Skill")
+	writeSkill(".agents/skills", "sh-s", "shared-skill", "Shared Skill")
+
+	res := callExtOK(t, ctx, r, "skills.discover", nil)
+	byName := make(map[string]map[string]any)
+	for _, raw := range res["skills"].([]any) {
+		m := raw.(map[string]any)
+		byName[m["name"].(string)] = m
+	}
+	wantLabels := map[string]string{
+		"upi-skill":    "µPi",
+		"pi-skill":     "Pi",
+		"claude-skill": "Claude",
+		"shared-skill": "Shared",
+	}
+	for name, wantLabel := range wantLabels {
+		row := byName[name]
+		if row == nil {
+			t.Fatalf("missing skill %q in %+v", name, res["skills"])
+		}
+		if row["sourceKind"] != "home" || row["sourceLabel"] != wantLabel {
+			t.Fatalf("skill %q: got kind=%v label=%v, want home/%s", name, row["sourceKind"], row["sourceLabel"], wantLabel)
+		}
+	}
+
+	filtered := callExtOK(t, ctx, r, "skills.discover", map[string]any{
+		"names":       []string{"UPI-SKILL"},
+		"sourceKinds": []string{"home"},
+	})
+	if filtered["count"] != float64(1) {
+		t.Fatalf("expected count=1 for filtered upi-skill, got %+v", filtered)
+	}
+}

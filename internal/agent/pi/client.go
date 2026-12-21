@@ -243,8 +243,9 @@ type Event struct {
 	Message      string                `json:"message,omitempty"`
 }
 
-// DriverConfig configures a structured Pi Driver.
+// DriverConfig configures a structured Pi/µPi Driver.
 type DriverConfig struct {
+	AgentID          string
 	Launch           LaunchConfig
 	PeerOptions      jsonlrpc.Options
 	Approvals        *approvals.ApprovalBook
@@ -256,9 +257,10 @@ type DriverConfig struct {
 	OnEvent          func(Event)
 }
 
-// Driver manages a single `pi --mode rpc` subprocess lifecycle and implements contracts.AgentDriver.
+// Driver manages a single `pi`/`upi --mode rpc` subprocess lifecycle and implements contracts.AgentDriver.
 type Driver struct {
-	cfg DriverConfig
+	agentID string
+	cfg     DriverConfig
 
 	mu          sync.Mutex
 	cmd         *exec.Cmd
@@ -274,8 +276,15 @@ type Driver struct {
 	stopped     bool
 }
 
-// NewDriver constructs an unstarted Pi Driver.
+// NewDriver constructs an unstarted Pi or µPi Driver.
 func NewDriver(cfg DriverConfig) *Driver {
+	agentID := cfg.AgentID
+	if agentID == "" {
+		agentID = cfg.Launch.AgentID
+	}
+	agentID = EffectiveAgentID(agentID)
+	cfg.AgentID = agentID
+	cfg.Launch.AgentID = agentID
 	book := cfg.Approvals
 	if book == nil {
 		book = approvals.NewApprovalBook()
@@ -285,6 +294,7 @@ func NewDriver(cfg DriverConfig) *Driver {
 		inc = 1
 	}
 	return &Driver{
+		agentID:     agentID,
 		cfg:         cfg,
 		book:        book,
 		incarnation: inc,
@@ -295,7 +305,7 @@ func NewDriver(cfg DriverConfig) *Driver {
 
 // ID implements contracts.AgentDriver.
 func (d *Driver) ID() string {
-	return "pi"
+	return d.agentID
 }
 
 // Approvals returns the ApprovalBook used for confirm dialog settlement.

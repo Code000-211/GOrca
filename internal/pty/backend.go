@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -171,6 +173,9 @@ func buildSpawnEnv(opts SpawnOptions) []string {
 			envMap[k] = v
 		}
 	}
+	if p := envMap["PATH"]; strings.TrimSpace(p) != "" {
+		envMap["PATH"] = enrichPTYPath(p)
+	}
 	keys := make([]string, 0, len(envMap))
 	for k := range envMap {
 		keys = append(keys, k)
@@ -181,6 +186,47 @@ func buildSpawnEnv(opts SpawnOptions) []string {
 		out = append(out, k+"="+envMap[k])
 	}
 	return out
+}
+
+func enrichPTYPath(basePath string) string {
+	home, _ := os.UserHomeDir()
+	var candidates []string
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, ".local", "bin"),
+			filepath.Join(home, "bin"),
+			filepath.Join(home, ".micropi", "bin"),
+			filepath.Join(home, "go", "bin"),
+			filepath.Join(home, ".cargo", "bin"),
+			filepath.Join(home, ".bun", "bin"),
+		)
+	}
+	if runtime.GOOS != "windows" {
+		candidates = append(candidates, "/opt/homebrew/bin", "/usr/local/bin")
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	for _, p := range filepath.SplitList(basePath) {
+		add(p)
+	}
+	for _, dir := range candidates {
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			add(dir)
+		}
+	}
+	return strings.Join(out, string(os.PathListSeparator))
 }
 
 // Read reads output bytes from the PTY master file descriptor.

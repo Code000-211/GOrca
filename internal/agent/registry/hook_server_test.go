@@ -337,8 +337,8 @@ func TestHookServerRealPayloadsAndProviders(t *testing.T) {
 		t.Fatalf("unexpected codex store entry: %+v ok=%v", entry, ok)
 	}
 
-	// 3. pi and all 22 ACP dialect IDs are accepted on /hook/<provider>.
-	ids := append([]string{"pi"}, func() []string {
+	// 3. pi, micropi, and all 22 ACP dialect IDs are accepted on /hook/<provider>.
+	ids := append([]string{"pi", "micropi"}, func() []string {
 		all := acp.AllAgentIDs()
 		out := make([]string, len(all))
 		for i, id := range all {
@@ -351,6 +351,9 @@ func TestHookServerRealPayloadsAndProviders(t *testing.T) {
 		if status != http.StatusOK || !res.Accepted {
 			t.Fatalf("POST /%s got (%d, %+v), want (200, accepted)", id, status, res)
 		}
+	}
+	if entry, ok := store.Get("p-micropi"); !ok || entry.ProviderID != "micropi" || entry.State != AgentStateIdle {
+		t.Fatalf("unexpected micropi store entry: %+v ok=%v", entry, ok)
 	}
 
 	// Unknown provider slug still fails closed with 400 unknown_provider.

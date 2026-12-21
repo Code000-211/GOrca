@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -268,5 +270,39 @@ func TestCLIDetectionJSONUsesCamelCase(t *testing.T) {
 	}
 	if got["providerId"] != ProviderOpenClaude || got["binary"] != "openclaude" || got["path"] != "/usr/local/bin/openclaude" || got["found"] != true {
 		t.Fatalf("unexpected CLIDetection JSON values: %s", string(raw))
+	}
+}
+
+func TestDefaultRegistryDetectCLIUsesLookPathUser(t *testing.T) {
+	home := t.TempDir()
+	localBin := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(localBin, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", localBin, err)
+	}
+	binPath := filepath.Join(localBin, "muse")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write %s: %v", binPath, err)
+	}
+
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", "/usr/bin")
+
+	reg := NewRegistry()
+	det, err := reg.DetectCLI(ProviderMuse)
+	if err != nil {
+		t.Fatalf("DetectCLI(muse) failed: %v", err)
+	}
+	if !det.Found || det.Path != binPath {
+		t.Fatalf("expected muse detected at %q via LookPathUser, got %+v", binPath, det)
+	}
+
+	// Explicit empty PATH stays isolated.
+	t.Setenv("PATH", "")
+	det, err = reg.DetectCLI(ProviderMuse)
+	if err != nil {
+		t.Fatalf("DetectCLI(muse) with empty PATH failed: %v", err)
+	}
+	if det.Found {
+		t.Fatalf("expected muse not found when PATH is empty, got %+v", det)
 	}
 }

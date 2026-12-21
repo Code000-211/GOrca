@@ -1,0 +1,1140 @@
+diff --git a/src/renderer/src/components/agent/icons/agent-favicon-assets.ts b/src/renderer/src/components/agent/icons/agent-favicon-assets.ts
+index 99d202f0..d799de32 100644
+--- a/src/renderer/src/components/agent/icons/agent-favicon-assets.ts
++++ b/src/renderer/src/components/agent/icons/agent-favicon-assets.ts
+@@ -5,6 +5,7 @@ import minimaxCodeUrl from '../../../../../shared/agent-icons/minimax-code.png?u
+ import anteUrl from '../../../../../shared/agent-icons/ante.png?url'
+ import traeUrl from '../../../../../shared/agent-icons/trae.png?url'
+ import primeAgentUrl from '../../../../../shared/agent-icons/prime-agent.png?url'
++import micropiUrl from '../../../../../shared/agent-icons/micropi.png?url'
+ import geminiUrl from '../../../../../shared/agent-icons/gemini.png?url'
+ import antigravityUrl from '../../../../../shared/agent-icons/antigravity.png?url'
+ import gooseUrl from '../../../../../shared/agent-icons/goose.png?url'
+@@ -40,6 +41,7 @@ export const AGENT_FAVICON_ASSETS: Partial<Record<TuiAgent, string>> = {
+   ante: anteUrl,
+   trae: traeUrl,
+   'prime-agent': primeAgentUrl,
++  micropi: micropiUrl,
+   qoder: qoderUrl,
+   'qoder-cn': qoderUrl,
+   gemini: geminiUrl,
+diff --git a/src/renderer/src/components/onboarding/AgentStep.tsx b/src/renderer/src/components/onboarding/AgentStep.tsx
+index 2145026a..d2e965bc 100644
+--- a/src/renderer/src/components/onboarding/AgentStep.tsx
++++ b/src/renderer/src/components/onboarding/AgentStep.tsx
+@@ -35,6 +35,7 @@ const FEATURED_AGENT_ORDER: readonly TuiAgent[] = [
+   'grok',
+   'opencode2',
+   'pi',
++  'micropi',
+   'omp',
+   'copilot',
+   'cursor'
+diff --git a/src/renderer/src/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume-in-chat-workspace.ts b/src/renderer/src/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume-in-chat-workspace.ts
+index e45d47ed..0b83f493 100644
+--- a/src/renderer/src/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume-in-chat-workspace.ts
++++ b/src/renderer/src/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume-in-chat-workspace.ts
+@@ -66,6 +66,7 @@ export function resolveAiVaultSessionResumeInChatForWorkspace(args: {
+   const workspaceMatters = aiVaultSessionResumeInChatWorkspaceMatters(args.session.agent)
+   const aliasDependent =
+     args.session.agent !== 'pi' &&
++    args.session.agent !== 'micropi' &&
+     workspaceMatters &&
+     aiVaultSessionCwdInWorkspace(args.session.cwd, targetWorkspacePath) !== 'same'
+   const subfolderDependent =
+diff --git a/src/renderer/src/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume-in-chat.ts b/src/renderer/src/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume-in-chat.ts
+index 7c7cb580..9b48f77c 100644
+--- a/src/renderer/src/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume-in-chat.ts
++++ b/src/renderer/src/components/right-sidebar/ai-vault/session-actions/ai-vault-session-resume-in-chat.ts
+@@ -47,7 +47,8 @@ export function aiVaultSessionResumeInChatWorkspaceMatters(
+     agent === 'omp' ||
+     agent === 'opencode' ||
+     agent === 'opencode2' ||
+-    agent === 'pi'
++    agent === 'pi' ||
++    agent === 'micropi'
+   )
+ }
+ 
+diff --git a/src/renderer/src/components/terminal-quick-commands/terminal-quick-command-agent-options.ts b/src/renderer/src/components/terminal-quick-commands/terminal-quick-command-agent-options.ts
+index a471d3ca..d1ed14b5 100644
+--- a/src/renderer/src/components/terminal-quick-commands/terminal-quick-command-agent-options.ts
++++ b/src/renderer/src/components/terminal-quick-commands/terminal-quick-command-agent-options.ts
+@@ -9,6 +9,7 @@ const QUICK_COMMAND_AGENT_PRESENTATION_ORDER = [
+   'copilot',
+   'opencode',
+   'pi',
++  'micropi',
+   'omp',
+   'cursor',
+   'droid',
+diff --git a/src/renderer/src/lib/agent-catalog/agent-catalog-entries-primary.ts b/src/renderer/src/lib/agent-catalog/agent-catalog-entries-primary.ts
+index 64427912..c4553b60 100644
+--- a/src/renderer/src/lib/agent-catalog/agent-catalog-entries-primary.ts
++++ b/src/renderer/src/lib/agent-catalog/agent-catalog-entries-primary.ts
+@@ -1,5 +1,6 @@
+ import { getCatalogPlatform } from './agent-catalog-platform'
+ import openClaudeLogoUrl from '../../../../../resources/openclaude-logo.png?url'
++import micropiUrl from '../../../../shared/agent-icons/micropi.png?url'
+ import {
+   getTuiAgentLaunchCommand,
+   TUI_AGENT_CONFIG
+@@ -124,6 +125,14 @@ export function primaryAgentCatalogEntries(): AgentCatalogEntry[] {
+       cmd: 'pi',
+       homepageUrl: 'https://pi.dev'
+     },
++    {
++      id: 'micropi',
++      label: 'µPi',
++      cmd: 'upi',
++      iconUrl: micropiUrl,
++      searchAliases: ['upi', 'micropi', 'micro-pi', 'pig'],
++      homepageUrl: 'https://github.com/Code000-211/microPi'
++    },
+     {
+       id: 'omp',
+       label: translate('auto.lib.agent.catalog.09973b4d84', 'OMP'),
+diff --git a/src/renderer/src/runtime/hosted-terminals/creation/agent-launch/agent-resume-host-authority-capability.ts b/src/renderer/src/runtime/hosted-terminals/creation/agent-launch/agent-resume-host-authority-capability.ts
+index 297a8f0f..fad69f1a 100644
+--- a/src/renderer/src/runtime/hosted-terminals/creation/agent-launch/agent-resume-host-authority-capability.ts
++++ b/src/renderer/src/runtime/hosted-terminals/creation/agent-launch/agent-resume-host-authority-capability.ts
+@@ -33,6 +33,7 @@ const RESUME_HOST_AUTHORITY_CAPABILITY_BY_AGENT = {
+   opencode: undefined,
+   opencode2: AGENT_SESSION_OPENCODE2_RESUME_RUNTIME_CAPABILITY,
+   pi: undefined,
++  micropi: undefined,
+   'mimo-code': undefined,
+   droid: undefined,
+   grok: undefined,
+diff --git a/src/shared/agent-hook-listener/normalization/turnless-post-placeholder.ts b/src/shared/agent-hook-listener/normalization/turnless-post-placeholder.ts
+index 357d003a..927d5b05 100644
+--- a/src/shared/agent-hook-listener/normalization/turnless-post-placeholder.ts
++++ b/src/shared/agent-hook-listener/normalization/turnless-post-placeholder.ts
+@@ -21,7 +21,7 @@ export function readTurnlessPost(
+ ): TurnlessPost {
+   // A transcript session_start carries resume identity while idle.
+   if (
+-    (source === 'pi' || source === 'prime-agent' || source === 'jcode') &&
++    (source === 'pi' || source === 'micropi' || source === 'prime-agent' || source === 'jcode') &&
+     eventName === 'session_start' &&
+     evidence.hasProviderSession
+   ) {
+diff --git a/src/shared/agent-hook-listener/provider-dispatch.ts b/src/shared/agent-hook-listener/provider-dispatch.ts
+index aae6aa8d..3db3dd0a 100644
+--- a/src/shared/agent-hook-listener/provider-dispatch.ts
++++ b/src/shared/agent-hook-listener/provider-dispatch.ts
+@@ -156,6 +156,7 @@ export function normalizeProviderEvent(input: {
+       payload = normalizeCursorEvent(state, eventName, promptText, paneKey, hookPayload)
+       break
+     case 'pi':
++    case 'micropi':
+     case 'omp':
+     case 'prime-agent':
+       payload = normalizePiCompatibleEvent(
+diff --git a/src/shared/agent-hook-listener/provider-event-routing.ts b/src/shared/agent-hook-listener/provider-event-routing.ts
+index 10099b36..cc8cdca9 100644
+--- a/src/shared/agent-hook-listener/provider-event-routing.ts
++++ b/src/shared/agent-hook-listener/provider-event-routing.ts
+@@ -62,6 +62,7 @@ export function isNewTurnEvent(source: AgentHookSource, eventName: unknown): boo
+     case 'cursor':
+       return eventName === 'beforeSubmitPrompt' || eventName === 'sessionStart'
+     case 'pi':
++    case 'micropi':
+     case 'omp':
+     case 'prime-agent':
+       return eventName === 'before_agent_start'
+@@ -136,6 +137,7 @@ export function isTurnEndEvent(source: AgentHookSource, eventName: unknown): boo
+     case 'opencode2':
+     case 'mimo-code':
+     case 'pi':
++    case 'micropi':
+     case 'omp':
+     case 'prime-agent':
+       // Why: their done events are status snapshots or milestones that can repeat within one turn.
+@@ -246,6 +248,7 @@ export function extractToolFields(
+     case 'cursor':
+       return extractCursorToolFields(eventName, hookPayload)
+     case 'pi':
++    case 'micropi':
+     case 'omp':
+     case 'prime-agent':
+       return extractPiToolFields(eventName, hookPayload, source)
+diff --git a/src/shared/agent-hook-listener/providers/pi-family/pi-family-events.ts b/src/shared/agent-hook-listener/providers/pi-family/pi-family-events.ts
+index 7078ff69..8c484e79 100644
+--- a/src/shared/agent-hook-listener/providers/pi-family/pi-family-events.ts
++++ b/src/shared/agent-hook-listener/providers/pi-family/pi-family-events.ts
+@@ -10,15 +10,16 @@ import { readString } from '../../tool-input-preview'
+ import { isPiRowRestatement, restatePiRow } from './pi-row-restatement'
+ import { parseOmpPlanReviewPrompt } from '../../../native-chat/input/questions/omp-plan-review-prompt'
+ 
+-/** Normalize Pi/OMP/Prime lifecycle, question waits and live roster/model evidence; ignore events with no status. */
++/** Normalize Pi/µPi/OMP/Prime lifecycle, question waits and live roster/model evidence; ignore events with no status. */
+ export function normalizePiCompatibleEvent(
+   state: HookListenerState,
+-  agentType: 'pi' | 'omp' | 'prime-agent',
++  agentType: 'pi' | 'micropi' | 'omp' | 'prime-agent',
+   eventName: unknown,
+   promptText: string,
+   paneKey: string,
+   hookPayload: Record<string, unknown>
+ ): ParsedAgentStatusPayload | null {
++  const isPiLike = agentType === 'pi' || agentType === 'micropi'
+   // Only OMP stamps provider/id on every post.
+   const model = readString(hookPayload, 'model')
+   const modelSwitchCommand =
+@@ -30,7 +31,7 @@ export function normalizePiCompatibleEvent(
+     // Open/resume is idle; discard stale turn details without starting work.
+     clearPaneTurnCacheState(state, paneKey)
+     // Why: a custom modal can switch sessions before its promise resolves.
+-    if (agentType !== 'pi' || hookPayload.ui_prompt_active !== true) {
++    if (!isPiLike || hookPayload.ui_prompt_active !== true) {
+       return null
+     }
+   }
+@@ -48,7 +49,7 @@ export function normalizePiCompatibleEvent(
+   // Use this event's tool_name so a cached question cannot reopen its wait.
+   const toolName = readString(hookPayload, 'tool_name')
+   const isPiCompatibleAsk =
+-    ((agentType === 'pi' && isAskUserQuestionTool(toolName)) ||
++    ((isPiLike && isAskUserQuestionTool(toolName)) ||
+       (agentType === 'omp' && toolName === 'ask')) &&
+     (eventName === 'tool_call' || eventName === 'tool_execution_start')
+   // OMP emits approvals only after policy chooses a human prompt; ambient approval_mode (even yolo) cannot override that verdict.
+@@ -57,10 +58,10 @@ export function normalizePiCompatibleEvent(
+   const isOmpPlanReview = agentType === 'omp' && eventName === 'plan_review_requested'
+   const isOmpPlanReviewEnd = agentType === 'omp' && eventName === 'plan_review_resolved'
+   const isPiUiPrompt =
+-    agentType === 'pi' && (eventName === 'ui_prompt_start' || hookPayload.ui_prompt_active === true)
+-  const isPiUiPromptEnd = agentType === 'pi' && eventName === 'ui_prompt_end'
++    isPiLike && (eventName === 'ui_prompt_start' || hookPayload.ui_prompt_active === true)
++  const isPiUiPromptEnd = isPiLike && eventName === 'ui_prompt_end'
+   // Why: Pi posts this only for a compaction between a finished reply and its settle.
+-  const isPiCompactionStart = agentType === 'pi' && eventName === 'compaction_start'
++  const isPiCompactionStart = isPiLike && eventName === 'compaction_start'
+ 
+   let stateName =
+     isPiCompatibleAsk || isOmpApprovalRequest || isOmpPlanReview
+@@ -160,7 +161,7 @@ const OMP_APPROVAL_RELEASE_EVENTS: ReadonlySet<unknown> = new Set([
+ /** OMP tool_execution_start may precede the human decision; only approval resolution/new turn clears it. ask waits end with their own tool. */
+ function holdsOmpApproval(
+   state: HookListenerState,
+-  agentType: 'pi' | 'omp' | 'prime-agent',
++  agentType: 'pi' | 'micropi' | 'omp' | 'prime-agent',
+   eventName: unknown,
+   paneKey: string
+ ): boolean {
+@@ -176,7 +177,7 @@ function holdsOmpApproval(
+ /** Earlier async children can emit agent_end under an open plan overlay; only review resolution/new session clears it. */
+ function holdsOmpPlanReview(
+   state: HookListenerState,
+-  agentType: 'pi' | 'omp' | 'prime-agent',
++  agentType: 'pi' | 'micropi' | 'omp' | 'prime-agent',
+   hookPayload: Record<string, unknown>,
+   paneKey: string
+ ): boolean {
+diff --git a/src/shared/agent-hook-listener/providers/pi-family/pi-family-tool-fields.ts b/src/shared/agent-hook-listener/providers/pi-family/pi-family-tool-fields.ts
+index d3a45557..c4813bed 100644
+--- a/src/shared/agent-hook-listener/providers/pi-family/pi-family-tool-fields.ts
++++ b/src/shared/agent-hook-listener/providers/pi-family/pi-family-tool-fields.ts
+@@ -30,22 +30,22 @@ function serializePlanReviewPrompt(hookPayload: Record<string, unknown>): string
+ }
+ 
+ function isPiCompatibleAskTool(
+-  agentKind: 'pi' | 'omp' | 'prime-agent',
++  agentKind: 'pi' | 'micropi' | 'omp' | 'prime-agent',
+   toolName: string | undefined
+ ): boolean {
+   return agentKind === 'omp'
+     ? toolName === 'ask'
+-    : agentKind === 'pi' && isAskUserQuestionTool(toolName)
++    : (agentKind === 'pi' || agentKind === 'micropi') && isAskUserQuestionTool(toolName)
+ }
+ 
+ export function extractPiToolFields(
+   eventName: unknown,
+   hookPayload: Record<string, unknown>,
+-  agentKind: 'pi' | 'omp' | 'prime-agent'
++  agentKind: 'pi' | 'micropi' | 'omp' | 'prime-agent'
+ ): ToolSnapshot {
+   // Custom modals carry neither approvals nor structured questions.
+   if (
+-    agentKind === 'pi' &&
++    (agentKind === 'pi' || agentKind === 'micropi') &&
+     (hookPayload.ui_prompt_active === true ||
+       eventName === 'ui_prompt_start' ||
+       eventName === 'ui_prompt_end')
+diff --git a/src/shared/agent-hook-listener/providers/pi-family/pi-row-restatement.ts b/src/shared/agent-hook-listener/providers/pi-family/pi-row-restatement.ts
+index cbc92f3d..1e28560f 100644
+--- a/src/shared/agent-hook-listener/providers/pi-family/pi-row-restatement.ts
++++ b/src/shared/agent-hook-listener/providers/pi-family/pi-row-restatement.ts
+@@ -14,7 +14,7 @@ type PiRowChange = {
+ /** Pi posts that change the model or children of an existing row without stating its turn. */
+ export function isPiRowRestatement(source: unknown, eventName: unknown): boolean {
+   return (
+-    (source === 'pi' || source === 'omp' || source === 'prime-agent') &&
++    (source === 'pi' || source === 'micropi' || source === 'omp' || source === 'prime-agent') &&
+     (eventName === 'model_select' || eventName === 'subagents_update')
+   )
+ }
+diff --git a/src/shared/agent-hook-listener/source-routing.ts b/src/shared/agent-hook-listener/source-routing.ts
+index 06728e92..7c862dad 100644
+--- a/src/shared/agent-hook-listener/source-routing.ts
++++ b/src/shared/agent-hook-listener/source-routing.ts
+@@ -15,6 +15,7 @@ export const HOOK_SOURCE_BY_PATHNAME: Readonly<Record<string, AgentHookSource>>
+   '/hook/mimo-code': 'mimo-code',
+   '/hook/cursor': 'cursor',
+   '/hook/pi': 'pi',
++  '/hook/micropi': 'micropi',
+   '/hook/omp': 'omp',
+   '/hook/prime-agent': 'prime-agent',
+   '/hook/droid': 'droid',
+diff --git a/src/shared/agent-hook-listener/transport/agent-hook-relay.ts b/src/shared/agent-hook-listener/transport/agent-hook-relay.ts
+index fe286a49..f4a1416b 100644
+--- a/src/shared/agent-hook-listener/transport/agent-hook-relay.ts
++++ b/src/shared/agent-hook-listener/transport/agent-hook-relay.ts
+@@ -27,6 +27,7 @@ const AGENT_HOOK_SOURCES = [
+   'mimo-code',
+   'cursor',
+   'pi',
++  'micropi',
+   'omp',
+   'prime-agent',
+   'droid',
+diff --git a/src/shared/agent-launch/catalog/pi-agent-kind.ts b/src/shared/agent-launch/catalog/pi-agent-kind.ts
+index e8fca381..a56868dd 100644
+--- a/src/shared/agent-launch/catalog/pi-agent-kind.ts
++++ b/src/shared/agent-launch/catalog/pi-agent-kind.ts
+@@ -8,16 +8,18 @@ import { extractAgentLaunchCommand } from '../startup/agent-command-line-intent'
+ 
+ /** Pi-compatible agents share PI_CODING_AGENT_DIR and extension APIs but have separate user directories.
+  * Never cross-fallback: switching agents must not shadow the other agent’s extensions. */
+-export type PiAgentKind = 'pi' | 'omp' | 'prime-agent'
++export type PiAgentKind = 'pi' | 'micropi' | 'omp' | 'prime-agent'
+ 
+ export const PRIMARY_AGENT_DIR_ENV_BY_KIND: Readonly<Record<PiAgentKind, string>> = {
+   pi: 'PI_CODING_AGENT_DIR',
++  micropi: 'PI_CODING_AGENT_DIR',
+   omp: 'PI_CODING_AGENT_DIR',
+   'prime-agent': 'PRIME_AGENT_CODING_AGENT_DIR'
+ }
+ 
+ export const SOURCE_AGENT_DIR_ENV_BY_KIND: Readonly<Record<PiAgentKind, string>> = {
+   pi: 'ORCA_PI_SOURCE_AGENT_DIR',
++  micropi: 'ORCA_MICROPI_SOURCE_AGENT_DIR',
+   omp: 'ORCA_OMP_SOURCE_AGENT_DIR',
+   'prime-agent': 'ORCA_PRIME_AGENT_SOURCE_AGENT_DIR'
+ }
+@@ -26,7 +28,12 @@ export const SOURCE_AGENT_DIR_ENV_BY_KIND: Readonly<Record<PiAgentKind, string>>
+ export function isPiCompatibleAgentType(
+   agentType: string | null | undefined
+ ): agentType is PiAgentKind {
+-  return agentType === 'pi' || agentType === 'omp' || agentType === 'prime-agent'
++  return (
++    agentType === 'pi' ||
++    agentType === 'micropi' ||
++    agentType === 'omp' ||
++    agentType === 'prime-agent'
++  )
+ }
+ 
+ function getLaunchBinary(command: string): string {
+@@ -36,6 +43,8 @@ function getLaunchBinary(command: string): string {
+ }
+ 
+ const PI_LAUNCH_BINARY = getLaunchBinary(TUI_AGENT_CONFIG.pi.launchCmd)
++const MICROPI_LAUNCH_BINARY = getLaunchBinary(TUI_AGENT_CONFIG.micropi.launchCmd)
++const MICROPI_ALIAS_BINARIES = new Set(TUI_AGENT_CONFIG.micropi.detectCmdAliases ?? [])
+ const OMP_LAUNCH_BINARY = getLaunchBinary(TUI_AGENT_CONFIG.omp.launchCmd)
+ const PRIME_AGENT_LAUNCH_BINARY = getLaunchBinary(TUI_AGENT_CONFIG['prime-agent'].launchCmd)
+ 
+@@ -53,6 +62,9 @@ export function detectExplicitPiAgentKindFromCommand(
+   if (binary === PRIME_AGENT_LAUNCH_BINARY) {
+     return 'prime-agent'
+   }
++  if (binary === MICROPI_LAUNCH_BINARY || MICROPI_ALIAS_BINARIES.has(binary)) {
++    return 'micropi'
++  }
+   return binary === PI_LAUNCH_BINARY ? 'pi' : null
+ }
+ 
+diff --git a/src/shared/agent-launch/catalog/tui-agent-config.ts b/src/shared/agent-launch/catalog/tui-agent-config.ts
+index f88058ee..f1301a35 100644
+--- a/src/shared/agent-launch/catalog/tui-agent-config.ts
++++ b/src/shared/agent-launch/catalog/tui-agent-config.ts
+@@ -144,6 +144,15 @@ const TUI_AGENT_CONFIG_SOURCE: Record<TuiAgent, TuiAgentConfigSource> = {
+     // Why: Pi decodes CSI-u; Esc+CR submits after tool subprocesses reset live KKP state (#9703).
+     windowsShiftEnterEncoding: 'csi-u'
+   },
++  micropi: {
++    detectCmd: 'upi',
++    detectCmdAliases: ['micropi'],
++    promptInjectionMode: 'argv',
++    argvPromptSeparator: '--',
++    draftPromptEnvVar: 'ORCA_MICROPI_PREFILL',
++    submitRetryBudgetMs: 20_000,
++    windowsShiftEnterEncoding: 'csi-u'
++  },
+   omp: {
+     detectCmd: 'omp',
+     promptInjectionMode: 'argv',
+diff --git a/src/shared/agent-launch/catalog/tui-agent-display-names.ts b/src/shared/agent-launch/catalog/tui-agent-display-names.ts
+index 28bd9837..06f02ee3 100644
+--- a/src/shared/agent-launch/catalog/tui-agent-display-names.ts
++++ b/src/shared/agent-launch/catalog/tui-agent-display-names.ts
+@@ -20,6 +20,7 @@ export const TUI_AGENT_DISPLAY_NAMES: Record<TuiAgent, string> = {
+   'mimo-code': 'MiMo Code',
+   'minimax-code': 'MiniMax Code',
+   pi: 'Pi',
++  micropi: 'µPi',
+   omp: 'OMP',
+   'prime-agent': 'Prime Agent',
+   qoder: 'Qoder CLI',
+diff --git a/src/shared/agent-launch/catalog/tui-agent-selection.ts b/src/shared/agent-launch/catalog/tui-agent-selection.ts
+index 018ada64..cab26d94 100644
+--- a/src/shared/agent-launch/catalog/tui-agent-selection.ts
++++ b/src/shared/agent-launch/catalog/tui-agent-selection.ts
+@@ -42,6 +42,7 @@ export const TUI_AGENT_AUTO_PICK_ORDER = [
+   'qoder-cn',
+   'zcode',
+   'pi',
++  'micropi',
+   'omp',
+   'prime-agent',
+   'gemini',
+diff --git a/src/shared/agent-launch/catalog/tui-agent.ts b/src/shared/agent-launch/catalog/tui-agent.ts
+index e6d908bc..c2e7c30e 100644
+--- a/src/shared/agent-launch/catalog/tui-agent.ts
++++ b/src/shared/agent-launch/catalog/tui-agent.ts
+@@ -10,6 +10,7 @@ export type TuiAgent =
+   | 'mimo-code'
+   | 'minimax-code' // MiniMax Code
+   | 'pi' // Pi (pi.dev)
++  | 'micropi' // µPi (github.com/Code000-211/microPi)
+   | 'omp' // OMP (omp.sh)
+   | 'qoder'
+   | 'qoder-cn' // Qoder CLI China
+diff --git a/src/shared/agent-launch/choices/agent-launch-model-preferences.ts b/src/shared/agent-launch/choices/agent-launch-model-preferences.ts
+index 1cc62c81..c44fb60c 100644
+--- a/src/shared/agent-launch/choices/agent-launch-model-preferences.ts
++++ b/src/shared/agent-launch/choices/agent-launch-model-preferences.ts
+@@ -80,7 +80,10 @@ export function checkAgentLaunchModelPreferences(args: {
+     return refuse('invalid_argument', structuredOnlyModelLaunchRefusal(args.agent))
+   }
+ 
+-  const piRefusal = args.agent === 'pi' ? piModelOptionIdRefusal(args.model) : undefined
++  const piRefusal =
++    args.agent === 'pi' || args.agent === 'micropi'
++      ? piModelOptionIdRefusal(args.model, args.agent)
++      : undefined
+   if (piRefusal) {
+     return refuse('invalid_argument', piRefusal)
+   }
+diff --git a/src/shared/agent-launch/permissions/agent-chat-permission-support.ts b/src/shared/agent-launch/permissions/agent-chat-permission-support.ts
+index bc281082..ed32c323 100644
+--- a/src/shared/agent-launch/permissions/agent-chat-permission-support.ts
++++ b/src/shared/agent-launch/permissions/agent-chat-permission-support.ts
+@@ -43,6 +43,7 @@ export const NATIVE_CHAT_AGENTS = [
+   'kimi',
+   'kiro',
+   'pi',
++  'micropi',
+   'antigravity',
+   'hermes',
+   'goose',
+@@ -80,6 +81,8 @@ const AGENT_CHAT_PERMISSION_MODES_BY_AGENT: Record<
+   droid: ASK_WHEN_NEEDED_CHAT_PERMISSION_MODES,
+   // Pi asks no approvals, so its chats run with every tool it has, as its terminal does.
+   pi: null,
++  // µPi asks no approvals, matching Pi's terminal and RPC behavior.
++  micropi: null,
+   // AGY offers native Accept edits and Auto modes; full access is a launch flag.
+   antigravity: CLAUDE_CHAT_PERMISSION_MODES,
+   hermes: EDIT_ACCEPTING_CHAT_PERMISSION_MODES,
+diff --git a/src/shared/agent-launch/startup/agent-resume-argv.ts b/src/shared/agent-launch/startup/agent-resume-argv.ts
+index 9aba06f7..25631e68 100644
+--- a/src/shared/agent-launch/startup/agent-resume-argv.ts
++++ b/src/shared/agent-launch/startup/agent-resume-argv.ts
+@@ -68,6 +68,10 @@ export function getAgentResumeArgv(
+       return providerSession.key === 'session_id' && providerSession.transcriptPath
+         ? ['pi', '--session', providerSession.transcriptPath]
+         : null
++    case 'micropi':
++      return providerSession.key === 'session_id' && providerSession.transcriptPath
++        ? ['upi', '--session', providerSession.transcriptPath]
++        : null
+     case 'prime-agent':
+       return providerSession.key === 'session_id' && providerSession.transcriptPath
+         ? ['prime-agent', '--resume', providerSession.transcriptPath]
+@@ -121,7 +125,8 @@ const FORK_ARGV: Partial<
+   claude: ({ id }) => ['claude', '--resume', id, '--fork-session'],
+   codex: ({ id }) => ['codex', 'fork', id],
+   grok: ({ id }) => ['grok', '--resume', id, '--fork-session'],
+-  pi: ({ transcriptPath }) => (transcriptPath ? ['pi', '--fork', transcriptPath] : null)
++  pi: ({ transcriptPath }) => (transcriptPath ? ['pi', '--fork', transcriptPath] : null),
++  micropi: ({ transcriptPath }) => (transcriptPath ? ['upi', '--fork', transcriptPath] : null)
+ }
+ 
+ /** OpenCode2.0.14/OMP17.0.5 fork through ACP session/fork then resume the copy. Refuse without host-advertised fork; OpenCode2 chats list as opencode2. */
+diff --git a/src/shared/agent-launch/startup/automation-extra-agent-args.ts b/src/shared/agent-launch/startup/automation-extra-agent-args.ts
+index e88e834b..5d130b75 100644
+--- a/src/shared/agent-launch/startup/automation-extra-agent-args.ts
++++ b/src/shared/agent-launch/startup/automation-extra-agent-args.ts
+@@ -68,6 +68,10 @@ const EXTRA_AGENT_ARG_OPTIONS: Partial<Record<TuiAgent, readonly ExtraAgentArgOp
+   pi: [
+     { ...MODEL_OPTION, separateValue: true },
+     { kind: 'effort', aliases: ['--thinking'], values: PI_THINKING_LEVELS, separateValue: true }
++  ],
++  micropi: [
++    { ...MODEL_OPTION, separateValue: true },
++    { kind: 'effort', aliases: ['--thinking'], values: PI_THINKING_LEVELS, separateValue: true }
+   ]
+ }
+ 
+diff --git a/src/shared/agent-launch/startup/tui-agent-resume-startup.ts b/src/shared/agent-launch/startup/tui-agent-resume-startup.ts
+index ef2637c3..29d0c2ee 100644
+--- a/src/shared/agent-launch/startup/tui-agent-resume-startup.ts
++++ b/src/shared/agent-launch/startup/tui-agent-resume-startup.ts
+@@ -29,7 +29,13 @@ import {
+ } from './agent-resume-recorded-os'
+ 
+ // These open their session by path (Hermes by store), which reads across the WSL boundary.
+-const OPENS_SESSION_BY_PATH: ReadonlySet<TuiAgent> = new Set(['pi', 'prime-agent', 'omp', 'hermes'])
++const OPENS_SESSION_BY_PATH: ReadonlySet<TuiAgent> = new Set([
++  'pi',
++  'micropi',
++  'prime-agent',
++  'omp',
++  'hermes'
++])
+ 
+ export function buildAgentResumeStartupPlan(args: {
+   agent: ResumableTuiAgent
+diff --git a/src/shared/agent-session/lifecycle/agent-session-resume.ts b/src/shared/agent-session/lifecycle/agent-session-resume.ts
+index d68f519f..7cfb655d 100644
+--- a/src/shared/agent-session/lifecycle/agent-session-resume.ts
++++ b/src/shared/agent-session/lifecycle/agent-session-resume.ts
+@@ -22,6 +22,7 @@ export const RESUMABLE_TUI_AGENTS = [
+   'opencode',
+   'opencode2',
+   'pi',
++  'micropi',
+   'mimo-code',
+   'droid',
+   'grok',
+@@ -249,6 +250,7 @@ export function extractAgentProviderSession(
+       return id ? { key: 'session_id', id } : null
+     }
+     case 'pi':
++    case 'micropi':
+     case 'prime-agent': {
+       const id = readSessionId(payload, ['session_id'])
+       const providerSession = id
+diff --git a/src/shared/agent-session/lifecycle/launch/agent-session-setup-commands.ts b/src/shared/agent-session/lifecycle/launch/agent-session-setup-commands.ts
+index 64a92325..b9ec9730 100644
+--- a/src/shared/agent-session/lifecycle/launch/agent-session-setup-commands.ts
++++ b/src/shared/agent-session/lifecycle/launch/agent-session-setup-commands.ts
+@@ -38,6 +38,7 @@ export const AGENT_SESSION_SETUP_COMMANDS = [
+   },
+   { agent: 'opencode2', loginCommand: ['opencode2', 'auth', 'login'] },
+   { agent: 'pi', loginCommand: ['pi'], slashCommand: '/login' },
++  { agent: 'micropi', loginCommand: ['upi'], slashCommand: '/login' },
+   { agent: 'omp', loginCommand: ['omp'], slashCommand: '/login' },
+   {
+     agent: 'copilot',
+diff --git a/src/shared/agent-session/lifecycle/resume/agent-provider-session-equality.ts b/src/shared/agent-session/lifecycle/resume/agent-provider-session-equality.ts
+index 635b8d91..c519f973 100644
+--- a/src/shared/agent-session/lifecycle/resume/agent-provider-session-equality.ts
++++ b/src/shared/agent-session/lifecycle/resume/agent-provider-session-equality.ts
+@@ -2,7 +2,7 @@ import type { AgentProviderSessionMetadata } from '../agent-session-resume'
+ 
+ /** Agents whose transcript file, not only the session id, names the conversation they resume. */
+ export function providerSessionLocatorIdentifies(agent: string | undefined): boolean {
+-  return agent === 'pi' || agent === 'prime-agent'
++  return agent === 'pi' || agent === 'micropi' || agent === 'prime-agent'
+ }
+ 
+ /** Compare the provider-owned values that identify the CLI resume target.
+diff --git a/src/shared/agent-session/lifecycle/resume/pane-resume-hint.ts b/src/shared/agent-session/lifecycle/resume/pane-resume-hint.ts
+index a1e28b93..1844ee1e 100644
+--- a/src/shared/agent-session/lifecycle/resume/pane-resume-hint.ts
++++ b/src/shared/agent-session/lifecycle/resume/pane-resume-hint.ts
+@@ -10,7 +10,13 @@ import {
+ } from '../agent-session-resume'
+ 
+ // Why excluded: these resume from a file path or profile a hint never carries.
+-const PATH_RESUMED_AGENTS: ReadonlySet<string> = new Set(['pi', 'prime-agent', 'omp', 'hermes'])
++const PATH_RESUMED_AGENTS: ReadonlySet<string> = new Set([
++  'pi',
++  'micropi',
++  'prime-agent',
++  'omp',
++  'hermes'
++])
+ 
+ // Every resumable agent's id fits: uuids, ses_/session_ prefixes, dated ids.
+ const HINT_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,511}$/
+diff --git a/src/shared/agent-session/lifecycle/resume/sleeping-record-legacy-pane-key.ts b/src/shared/agent-session/lifecycle/resume/sleeping-record-legacy-pane-key.ts
+index f7c31ab8..c1b108ab 100644
+--- a/src/shared/agent-session/lifecycle/resume/sleeping-record-legacy-pane-key.ts
++++ b/src/shared/agent-session/lifecycle/resume/sleeping-record-legacy-pane-key.ts
+@@ -6,7 +6,7 @@ import { parseLegacyNumericPaneKey } from '../../../workspace-layout/stable-pane
+ /** One provider conversation in a workspace; aliases of one conversation share it. */
+ export function getProviderSessionClaimKey(record: SleepingAgentSessionRecord): string {
+   const base = `${record.worktreeId}\0${record.agent}\0${record.providerSession.key}\0${record.providerSession.id}`
+-  return record.agent === 'pi' || record.agent === 'prime-agent'
++  return record.agent === 'pi' || record.agent === 'micropi' || record.agent === 'prime-agent'
+     ? `${base}\0${record.providerSession.transcriptPath ?? ''}`
+     : base
+ }
+diff --git a/src/shared/agent-session/options/agent-session-option-catalog.ts b/src/shared/agent-session/options/agent-session-option-catalog.ts
+index 47a0e512..dfa6653d 100644
+--- a/src/shared/agent-session/options/agent-session-option-catalog.ts
++++ b/src/shared/agent-session/options/agent-session-option-catalog.ts
+@@ -15,7 +15,10 @@ import {
+ import { GROK_SESSION_OPTION_CATALOG } from './catalog-providers/agent-session-option-catalog-grok'
+ import { MUSE_SESSION_OPTION_CATALOG } from './catalog-providers/agent-session-option-catalog-muse'
+ import { OMP_SESSION_OPTION_CATALOG } from './catalog-providers/agent-session-option-catalog-omp'
+-import { PI_LAUNCH_OPTION_CATALOG } from './catalog-providers/agent-session-option-catalog-pi'
++import {
++  MICROPI_LAUNCH_OPTION_CATALOG,
++  PI_LAUNCH_OPTION_CATALOG
++} from './catalog-providers/agent-session-option-catalog-pi'
+ import type {
+   AgentSessionOptionCatalog,
+   AgentSessionOptionCatalogMap,
+@@ -101,7 +104,9 @@ export function getAgentSessionOptionLaunchCatalog(
+       ? OPENCODE_LAUNCH_OPTION_CATALOG
+       : agent === 'pi'
+         ? PI_LAUNCH_OPTION_CATALOG
+-        : agent === 'dsh'
+-          ? DSH_LAUNCH_OPTION_CATALOG
+-          : getAgentSessionOptionCatalog(agent)
++        : agent === 'micropi'
++          ? MICROPI_LAUNCH_OPTION_CATALOG
++          : agent === 'dsh'
++            ? DSH_LAUNCH_OPTION_CATALOG
++            : getAgentSessionOptionCatalog(agent)
+ }
+diff --git a/src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-pi.ts b/src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-pi.ts
+index 43e56131..0607255e 100644
+--- a/src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-pi.ts
++++ b/src/shared/agent-session/options/catalog-providers/agent-session-option-catalog-pi.ts
+@@ -8,53 +8,64 @@ export function isPiModelOptionId(value: string): boolean {
+   return slash > 0 && slash < value.length - 1
+ }
+ 
+-export function piModelOptionIdRefusal(value: string): string | undefined {
++export function piModelOptionIdRefusal(
++  value: string,
++  agent: 'pi' | 'micropi' = 'pi'
++): string | undefined {
+   return isPiModelOptionId(value)
+     ? undefined
+-    : `Agent pi needs a provider/id model, such as anthropic/claude-sonnet-4-5; got ${value}.`
++    : `Agent ${agent} needs a provider/id model, such as anthropic/claude-sonnet-4-5; got ${value}.`
+ }
+ 
+-// Why: terminal launches need Pi's CLI flags; Pi chats keep applying picks over RPC.
+-export const PI_LAUNCH_OPTION_CATALOG: AgentSessionOptionCatalog = {
+-  supportsWorkerLaunchPreferences: true,
+-  // Pi models depend on configured providers; ids are opaque `provider/id` selectors.
+-  models: [],
+-  modelApply: agentChoiceCliApply(
+-    'pi',
+-    [
++function createPiLaunchOptionCatalog(agent: 'pi' | 'micropi'): AgentSessionOptionCatalog {
++  return {
++    supportsWorkerLaunchPreferences: true,
++    // Pi-compatible models depend on configured providers; ids are opaque `provider/id` selectors.
++    models: [],
++    modelApply: agentChoiceCliApply(
++      agent,
++      [
++        {
++          kind: 'value',
++          names: ['--model'],
++          lift: 'separate-and-long-equals',
++          // Pi's CLI fuzzy-matches `--model`; chats need exact ids, so Arguments never become a model choice.
++          recognizes: () => false
++        }
++      ],
++      '--model'
++    ),
++    unknownModelOptions: [
+       {
+-        kind: 'value',
+-        names: ['--model'],
+-        lift: 'separate-and-long-equals',
+-        // Pi's CLI fuzzy-matches `--model`; chats need exact ids, so Arguments never become a model choice.
+-        recognizes: () => false
++        id: 'effort',
++        label: 'Reasoning effort',
++        category: 'thought_level',
++        kind: {
++          type: 'select',
++          choices: PI_THINKING_LEVELS.map((level) => ({ value: level, label: level })),
++          // The agent's own config decides the level when none is sent.
++          defaultValue: ''
++        },
++        apply: agentChoiceCliApply(
++          agent,
++          [
++            {
++              kind: 'value',
++              names: ['--thinking'],
++              lift: 'separate-and-long-equals',
++              recognizes: (value) => PI_THINKING_LEVELS.includes(value)
++            }
++          ],
++          '--thinking'
++        )
+       }
+-    ],
+-    '--model'
+-  ),
+-  unknownModelOptions: [
+-    {
+-      id: 'effort',
+-      label: 'Reasoning effort',
+-      category: 'thought_level',
+-      kind: {
+-        type: 'select',
+-        choices: PI_THINKING_LEVELS.map((level) => ({ value: level, label: level })),
+-        // Pi's own config decides the level when none is sent.
+-        defaultValue: ''
+-      },
+-      apply: agentChoiceCliApply(
+-        'pi',
+-        [
+-          {
+-            kind: 'value',
+-            names: ['--thinking'],
+-            lift: 'separate-and-long-equals',
+-            recognizes: (value) => PI_THINKING_LEVELS.includes(value)
+-          }
+-        ],
+-        '--thinking'
+-      )
+-    }
+-  ]
++    ]
++  }
+ }
++
++// Why: terminal launches need Pi's CLI flags; Pi chats keep applying picks over RPC.
++export const PI_LAUNCH_OPTION_CATALOG: AgentSessionOptionCatalog =
++  createPiLaunchOptionCatalog('pi')
++
++export const MICROPI_LAUNCH_OPTION_CATALOG: AgentSessionOptionCatalog =
++  createPiLaunchOptionCatalog('micropi')
+diff --git a/src/shared/agent-session/options/launch/agent-session-option-agent-args.ts b/src/shared/agent-session/options/launch/agent-session-option-agent-args.ts
+index 20a1c819..1cd844ee 100644
+--- a/src/shared/agent-session/options/launch/agent-session-option-agent-args.ts
++++ b/src/shared/agent-session/options/launch/agent-session-option-agent-args.ts
+@@ -2,6 +2,33 @@ import { findOptionOccurrence } from '../../../cli/command-option-occurrence'
+ import type { AgentType } from '../../../agent-status/contracts/agent-status-types'
+ import { optionCatalogAgent } from '../option-catalog-agent'
+ 
++// Pi 1.5.0 parseArgs (dist/cli/args.js); --mode, --use-theme, --tui-mode refuse dash-leading values.
++const PI_REQUIRED_VALUE_OPTIONS: readonly string[] = [
++  '--provider',
++  '--model',
++  '--api-key',
++  '--system-prompt',
++  '--append-system-prompt',
++  '--name',
++  '-n',
++  '--session',
++  '--session-id',
++  '--fork',
++  '--session-dir',
++  '--models',
++  '--tools',
++  '-t',
++  '--exclude-tools',
++  '-xt',
++  '--thinking',
++  '--export',
++  '--extension',
++  '-e',
++  '--skill',
++  '--prompt-template',
++  '--theme'
++]
++
+ // Required values consume dash-leading text; boolean and optional-valued options are excluded.
+ // Codex (clap) and OpenCode (yargs) never take a dash-leading value, so they have no entry.
+ const AGENT_REQUIRED_VALUE_OPTIONS: Partial<Record<AgentType, readonly string[]>> = {
+@@ -45,32 +72,8 @@ const AGENT_REQUIRED_VALUE_OPTIONS: Partial<Record<AgentType, readonly string[]>
+     '--system-prompt-snapshot',
+     '--tools'
+   ],
+-  // Pi 1.5.0 parseArgs (dist/cli/args.js); --mode, --use-theme, --tui-mode refuse dash-leading values.
+-  pi: [
+-    '--provider',
+-    '--model',
+-    '--api-key',
+-    '--system-prompt',
+-    '--append-system-prompt',
+-    '--name',
+-    '-n',
+-    '--session',
+-    '--session-id',
+-    '--fork',
+-    '--session-dir',
+-    '--models',
+-    '--tools',
+-    '-t',
+-    '--exclude-tools',
+-    '-xt',
+-    '--thinking',
+-    '--export',
+-    '--extension',
+-    '-e',
+-    '--skill',
+-    '--prompt-template',
+-    '--theme'
+-  ],
++  pi: PI_REQUIRED_VALUE_OPTIONS,
++  micropi: PI_REQUIRED_VALUE_OPTIONS,
+   cursor: [
+     '--api-key',
+     '-H',
+diff --git a/src/shared/agent-session/options/model-catalog/agent-model-catalog-ownership.ts b/src/shared/agent-session/options/model-catalog/agent-model-catalog-ownership.ts
+index c2734ebb..2e563558 100644
+--- a/src/shared/agent-session/options/model-catalog/agent-model-catalog-ownership.ts
++++ b/src/shared/agent-session/options/model-catalog/agent-model-catalog-ownership.ts
+@@ -24,7 +24,13 @@ export const EXPIRING_AGENT_MODEL_LISTING_TTL_MS = 15 * 60_000
+  *  change their advertised models without touching watched local files, so their listings expire
+  *  on a clock. opencode2 is the same CLI under its 2.x alias. */
+ export function expiresAgentModelListing(agent: string): boolean {
+-  return agent === 'opencode' || agent === 'opencode2' || agent === 'codex' || agent === 'pi'
++  return (
++    agent === 'opencode' ||
++    agent === 'opencode2' ||
++    agent === 'codex' ||
++    agent === 'pi' ||
++    agent === 'micropi'
++  )
+ }
+ 
+ export function usesModelSpecificAcpEfforts(agent: string): boolean {
+diff --git a/src/shared/agent-session/options/model-catalog/structured-agent-session-discovered-model.ts b/src/shared/agent-session/options/model-catalog/structured-agent-session-discovered-model.ts
+index c5d4c140..1d52e0ab 100644
+--- a/src/shared/agent-session/options/model-catalog/structured-agent-session-discovered-model.ts
++++ b/src/shared/agent-session/options/model-catalog/structured-agent-session-discovered-model.ts
+@@ -21,7 +21,7 @@ function effortOption(
+ ): CatalogOption | null {
+   const levels = structuredModelEfforts(model)
+   // Pi menus are exact; other agents (OMP's recorded menus) still offer unconfirmed choices.
+-  if ((agent === 'pi' && model.effortsKnown === false) || levels.length === 0) {
++  if (((agent === 'pi' || agent === 'micropi') && model.effortsKnown === false) || levels.length === 0) {
+     return null
+   }
+   return {
+diff --git a/src/shared/agent-session/options/model-catalog/structured-agent-session-unlisted-effort.ts b/src/shared/agent-session/options/model-catalog/structured-agent-session-unlisted-effort.ts
+index 5eae64ab..18b5af15 100644
+--- a/src/shared/agent-session/options/model-catalog/structured-agent-session-unlisted-effort.ts
++++ b/src/shared/agent-session/options/model-catalog/structured-agent-session-unlisted-effort.ts
+@@ -19,6 +19,7 @@ export function withUnlistedEffort(
+   }
+   if (
+     agent !== 'pi' &&
++    agent !== 'micropi' &&
+     snapshot.some(
+       (entry) =>
+         entry.id === 'effort' &&
+@@ -32,7 +33,7 @@ export function withUnlistedEffort(
+     .find((model) => model.id === modelId)
+     ?.options.find((option) => option.id === 'effort')
+   if (
+-    (listed?.includes(modelId) || (agent === 'pi' && !listed)) &&
++    (listed?.includes(modelId) || ((agent === 'pi' || agent === 'micropi') && !listed)) &&
+     offered?.kind.type === 'select' &&
+     offered.kind.choices.some((choice) => choice.value === effort.value)
+   ) {
+diff --git a/src/shared/agent-session/options/reconciliation/structured-agent-session-effective-effort.ts b/src/shared/agent-session/options/reconciliation/structured-agent-session-effective-effort.ts
+index 4fc120b1..3a486a58 100644
+--- a/src/shared/agent-session/options/reconciliation/structured-agent-session-effective-effort.ts
++++ b/src/shared/agent-session/options/reconciliation/structured-agent-session-effective-effort.ts
+@@ -46,7 +46,11 @@ export function savedEffectiveEffort(
+   }: { inventory: AgentSessionModelCatalogResult; listedModelIds?: readonly string[] }
+ ): string | undefined {
+   const row =
+-    model && listedModelIds && inventory.origin !== 'unknown' && agent !== 'pi'
++    model &&
++    listedModelIds &&
++    inventory.origin !== 'unknown' &&
++    agent !== 'pi' &&
++    agent !== 'micropi'
+       ? listedModelDescribing(inventory.models, listedModelIds, model)
+       : undefined
+   const levels = agentSessionEffortLevels(row)
+diff --git a/src/shared/agent-session/options/structured-agent-session-options.ts b/src/shared/agent-session/options/structured-agent-session-options.ts
+index 0a97d57e..59038938 100644
+--- a/src/shared/agent-session/options/structured-agent-session-options.ts
++++ b/src/shared/agent-session/options/structured-agent-session-options.ts
+@@ -213,7 +213,10 @@ export function applyStructuredAgentSessionOptions(
+     acceptedInputsStale: undefined,
+     interactionModeSupported: current.interactionMode !== undefined,
+     sessionNeverStarted: result.sessionNeverStarted,
+-    reportedEffort: state.record.agent === 'pi' ? current.reportedEffort : undefined,
++    reportedEffort:
++      state.record.agent === 'pi' || state.record.agent === 'micropi'
++        ? current.reportedEffort
++        : undefined,
+     fallbackModel: current.fallbackModel,
+     catalog: keepCatalog ? state.catalog : answeredCatalog,
+     fastModeRestricted:
+diff --git a/src/shared/agent-session/options/view/model-menu-options.ts b/src/shared/agent-session/options/view/model-menu-options.ts
+index 87a76202..e58b7c4a 100644
+--- a/src/shared/agent-session/options/view/model-menu-options.ts
++++ b/src/shared/agent-session/options/view/model-menu-options.ts
+@@ -53,7 +53,7 @@ export function modelMenuOptions(
+       )
+   // Config default is an execution mode (omit --model), rather than a model-list entry.
+   const configDefault =
+-    input.agent === 'pi' || input.agent === 'opencode2'
++    input.agent === 'pi' || input.agent === 'micropi' || input.agent === 'opencode2'
+       ? input.seed.models.find((model) => model.id === 'default')
+       : undefined
+   if (
+diff --git a/src/shared/agent-session/options/view/structured-agent-session-option-snapshot.ts b/src/shared/agent-session/options/view/structured-agent-session-option-snapshot.ts
+index 28998df1..c6956b05 100644
+--- a/src/shared/agent-session/options/view/structured-agent-session-option-snapshot.ts
++++ b/src/shared/agent-session/options/view/structured-agent-session-option-snapshot.ts
+@@ -169,13 +169,16 @@ function drawnModelControls(state: StructuredAgentSessionOptionState) {
+   let values = normalises
+     ? valuesUnderControls(catalog, controls, record.values, state.olderHost === true)
+     : record.values
+-  if (record.agent === 'pi' && state.reportedEffort !== undefined) {
++  if (
++    (record.agent === 'pi' || record.agent === 'micropi') &&
++    state.reportedEffort !== undefined
++  ) {
+     values = { ...values, effort: { value: state.reportedEffort, source: 'reported' } }
+   }
+   const requested = values.effort
+   if (
+     normalises &&
+-    record.agent === 'pi' &&
++    (record.agent === 'pi' || record.agent === 'micropi') &&
+     typeof requested?.value === 'string' &&
+     requested.source !== 'reported'
+   ) {
+diff --git a/src/shared/agent-session/options/view/structured-agent-session-option-view.ts b/src/shared/agent-session/options/view/structured-agent-session-option-view.ts
+index d28e4663..264a9b7a 100644
+--- a/src/shared/agent-session/options/view/structured-agent-session-option-view.ts
++++ b/src/shared/agent-session/options/view/structured-agent-session-option-view.ts
+@@ -263,7 +263,8 @@ export function structuredAgentSessionMessageSelection(
+     }
+     const raw =
+       (id === 'effort' && view.acceptedInputSources !== undefined) ||
+-      (view.record.agent === 'pi' && (id === 'model' || id === 'effort'))
++      ((view.record.agent === 'pi' || view.record.agent === 'micropi') &&
++        (id === 'model' || id === 'effort'))
+         ? view.record.values[id]?.value
+         : undefined
+     const value =
+diff --git a/src/shared/agent-session/view/structured-agent-cli-conversation-adoption.ts b/src/shared/agent-session/view/structured-agent-cli-conversation-adoption.ts
+index 61dc6341..d688667a 100644
+--- a/src/shared/agent-session/view/structured-agent-cli-conversation-adoption.ts
++++ b/src/shared/agent-session/view/structured-agent-cli-conversation-adoption.ts
+@@ -20,7 +20,8 @@ export const CLI_CONVERSATION_ADOPTING_AGENTS = {
+   opencode: ['opencode'],
+   // OpenCode 2 chats require 2.x; ordinary OpenCode chats can adopt when their installed opencode is 2.x.
+   opencode2: ['opencode2', 'opencode'],
+-  pi: ['pi']
++  pi: ['pi'],
++  micropi: ['micropi', 'pi']
+ } as const
+ 
+ /** A Session History row agent whose conversations a chat can take over. */
+diff --git a/src/shared/agent-status/identity/agent-kind.ts b/src/shared/agent-status/identity/agent-kind.ts
+index 3d9f0eca..d271502f 100644
+--- a/src/shared/agent-status/identity/agent-kind.ts
++++ b/src/shared/agent-status/identity/agent-kind.ts
+@@ -17,6 +17,7 @@ const TUI_AGENT_KIND_BY_AGENT = {
+   'mimo-code': 'mimo-code',
+   'minimax-code': 'minimax-code',
+   pi: 'pi',
++  micropi: 'micropi',
+   omp: 'omp',
+   'prime-agent': 'prime-agent',
+   qoder: 'qoder',
+diff --git a/src/shared/agent-status/lifecycle/agent-interrupt-intent.ts b/src/shared/agent-status/lifecycle/agent-interrupt-intent.ts
+index 9c61b029..1a0c07a9 100644
+--- a/src/shared/agent-status/lifecycle/agent-interrupt-intent.ts
++++ b/src/shared/agent-status/lifecycle/agent-interrupt-intent.ts
+@@ -36,6 +36,7 @@ const ESCAPE_ALSO_NAVIGATES_AGENT_TYPES: ReadonlySet<AgentType> = new Set([
+   'codex',
+   'omp',
+   'pi',
++  'micropi',
+   'prime-agent'
+ ])
+ 
+diff --git a/src/shared/agent-status/presentation/agent-type-icon-agent.ts b/src/shared/agent-status/presentation/agent-type-icon-agent.ts
+index 03523d6c..59539a0b 100644
+--- a/src/shared/agent-status/presentation/agent-type-icon-agent.ts
++++ b/src/shared/agent-status/presentation/agent-type-icon-agent.ts
+@@ -14,6 +14,7 @@ const ICONABLE_AGENT_TYPES: Record<TerminalAgent, true> = {
+   'mimo-code': true,
+   'minimax-code': true,
+   pi: true,
++  micropi: true,
+   omp: true,
+   'prime-agent': true,
+   qoder: true,
+diff --git a/src/shared/ai-vault/contracts/ai-vault-session-deletion.ts b/src/shared/ai-vault/contracts/ai-vault-session-deletion.ts
+index be59ea20..3efae139 100644
+--- a/src/shared/ai-vault/contracts/ai-vault-session-deletion.ts
++++ b/src/shared/ai-vault/contracts/ai-vault-session-deletion.ts
+@@ -28,6 +28,7 @@ export const AI_VAULT_FILE_DELETABLE_AGENTS = [
+   'openclaw',
+   'droid',
+   'pi',
++  'micropi',
+   'omp',
+   'claude',
+   'codebuddy',
+diff --git a/src/shared/ai-vault/contracts/ai-vault-types.ts b/src/shared/ai-vault/contracts/ai-vault-types.ts
+index 0c2e8548..3ef9ee4c 100644
+--- a/src/shared/ai-vault/contracts/ai-vault-types.ts
++++ b/src/shared/ai-vault/contracts/ai-vault-types.ts
+@@ -10,6 +10,7 @@ export const AI_VAULT_AGENTS = [
+   'codex',
+   'hermes',
+   'pi',
++  'micropi',
+   'omp',
+   'prime-agent',
+   'cursor',
+@@ -74,6 +75,7 @@ export const AI_VAULT_AGENT_LABELS = {
+   codex: 'Codex',
+   hermes: 'Hermes',
+   pi: 'Pi',
++  micropi: 'µPi',
+   omp: 'OMP',
+   'prime-agent': 'Prime Agent',
+   cursor: 'Cursor',
+diff --git a/src/shared/ai-vault/resume/ai-vault-resume-command.ts b/src/shared/ai-vault/resume/ai-vault-resume-command.ts
+index 0331b5c0..11a16d2e 100644
+--- a/src/shared/ai-vault/resume/ai-vault-resume-command.ts
++++ b/src/shared/ai-vault/resume/ai-vault-resume-command.ts
+@@ -37,9 +37,9 @@ export function buildAiVaultResumeCommand(args: {
+     commandOverride?.trim() || defaultAiVaultResumeCommandBase(agent),
+     shell
+   )
+-  // OMP/Prime --resume accepts absolute transcript paths across custom roots/WSL; default-store ID lookup would miss them. Fall back to ID without a path.
++  // OMP/Prime/µPi --resume accepts absolute transcript paths across custom roots/WSL; default-store ID lookup would miss them. Fall back to ID without a path.
+   const resumeTarget =
+-    (agent === 'omp' || agent === 'prime-agent') && resumeFilePath?.trim()
++    (agent === 'omp' || agent === 'prime-agent' || agent === 'micropi') && resumeFilePath?.trim()
+       ? resumeFilePath.trim()
+       : sessionId
+   const sessionArg =
+@@ -227,6 +227,7 @@ function buildAgentResumeInvocation(
+     case 'opencode2':
+     case 'opencode':
+     case 'pi':
++    case 'micropi':
+     // Kimi --session/-S is workspace-scoped; retain the cwd prefix or resume fails.
+     // falls through
+     case 'kimi':
+diff --git a/src/shared/ai-vault/resume/ai-vault-resume-startup.ts b/src/shared/ai-vault/resume/ai-vault-resume-startup.ts
+index 1d2ca2ed..876e80f1 100644
+--- a/src/shared/ai-vault/resume/ai-vault-resume-startup.ts
++++ b/src/shared/ai-vault/resume/ai-vault-resume-startup.ts
+@@ -84,7 +84,7 @@ export function getAiVaultAgentProviderSession(
+   if (session.agent === 'antigravity' || session.agent === 'cursor') {
+     return { key: 'conversation_id', id: session.sessionId }
+   }
+-  if (session.agent === 'pi' || session.agent === 'prime-agent') {
++  if (session.agent === 'pi' || session.agent === 'micropi' || session.agent === 'prime-agent') {
+     return session.filePath
+       ? { key: 'session_id', id: session.sessionId, transcriptPath: session.filePath }
+       : null
+diff --git a/src/shared/ai-vault/session-display/ai-vault-session-log-resource.ts b/src/shared/ai-vault/session-display/ai-vault-session-log-resource.ts
+index 41e5a236..d8400ae5 100644
+--- a/src/shared/ai-vault/session-display/ai-vault-session-log-resource.ts
++++ b/src/shared/ai-vault/session-display/ai-vault-session-log-resource.ts
+@@ -47,6 +47,7 @@ const logFileResolvers = {
+   codex: jsonlLog,
+   hermes: () => null,
+   pi: jsonlLog,
++  micropi: jsonlLog,
+   omp: jsonlLog,
+   'prime-agent': jsonlLog,
+   cursor: jsonlLog,
+diff --git a/src/shared/bots/bot-agents.ts b/src/shared/bots/bot-agents.ts
+index 101f8c9e..f2dd5df5 100644
+--- a/src/shared/bots/bot-agents.ts
++++ b/src/shared/bots/bot-agents.ts
+@@ -13,6 +13,7 @@ export const BOT_AGENTS = [
+   'opencode',
+   'omp',
+   'pi',
++  'micropi',
+   'cursor',
+   'hermes',
+   'copilot',
+diff --git a/src/shared/native-chat/input/commands/native-chat-agent-profiles.ts b/src/shared/native-chat/input/commands/native-chat-agent-profiles.ts
+index c74a41aa..f80864c2 100644
+--- a/src/shared/native-chat/input/commands/native-chat-agent-profiles.ts
++++ b/src/shared/native-chat/input/commands/native-chat-agent-profiles.ts
+@@ -89,6 +89,13 @@ const NATIVE_CHAT_AGENT_PROFILES: Record<NativeChatAgent, NativeChatAgentProfile
+     skillSourceOwner: 'pi',
+     skillNamePrefix: 'skill:'
+   },
++  // µPi expands `/skill:<name>` like Pi and also reads Pi's skill folders.
++  micropi: {
++    skillPrefix: '/',
++    skillSourceOwner: 'micropi',
++    skillNamePrefix: 'skill:',
++    readsSkillFoldersOf: ['pi']
++  },
+   // Copilot reads Claude's project skills, not its home ones, and reports skills only in a session.
+   copilot: {
+     skillPrefix: '/',
+diff --git a/src/shared/skills/installation/skill-install-providers.ts b/src/shared/skills/installation/skill-install-providers.ts
+index c0def028..072e2fbc 100644
+--- a/src/shared/skills/installation/skill-install-providers.ts
++++ b/src/shared/skills/installation/skill-install-providers.ts
+@@ -176,6 +176,12 @@ export const SKILL_INSTALL_PROVIDERS = Object.freeze([
+     globalSegments: null,
+     workspaceSegments: null
+   },
++  {
++    id: 'micropi',
++    displayName: 'µPi',
++    globalSegments: null,
++    workspaceSegments: null
++  },
+   {
+     id: 'amp',
+     displayName: 'Amp',
+diff --git a/src/shared/skills/installation/skills-cli-agent-keys.ts b/src/shared/skills/installation/skills-cli-agent-keys.ts
+index f89007bb..a909c481 100644
+--- a/src/shared/skills/installation/skills-cli-agent-keys.ts
++++ b/src/shared/skills/installation/skills-cli-agent-keys.ts
+@@ -16,6 +16,7 @@ export const SKILLS_CLI_AGENT_KEY_BY_TUI_AGENT = {
+   // Why: the community skills CLI has no MiniMax Code target key yet.
+   'minimax-code': null,
+   pi: 'pi',
++  micropi: null,
+   omp: null,
+   'prime-agent': null,
+   qoder: 'qoder',
+diff --git a/src/shared/telemetry/schemas/telemetry-property-schemas.ts b/src/shared/telemetry/schemas/telemetry-property-schemas.ts
+index c92a2940..166c8a74 100644
+--- a/src/shared/telemetry/schemas/telemetry-property-schemas.ts
++++ b/src/shared/telemetry/schemas/telemetry-property-schemas.ts
+@@ -21,6 +21,7 @@ export const AGENT_KIND_VALUES = [
+   'mimo-code',
+   'minimax-code',
+   'pi',
++  'micropi',
+   'omp',
+   'prime-agent',
+   'qoder',
