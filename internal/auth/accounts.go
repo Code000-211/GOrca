@@ -1,0 +1,524 @@
+package auth
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/Code000-211/GORCA/internal/contracts"
+)
+
+// AccountProvider parameterizes all 10 consolidated upstream *Accounts /
+// *Credentials window.api keys defined in docs/SLIM_ARCHITECTURE.md and
+// internal/contracts/window_api_classification.go.
+type AccountProvider string
+
+const (
+	ProviderCodexAccounts       AccountProvider = "codexAccounts"
+	ProviderClaudeAccounts      AccountProvider = "claudeAccounts"
+	ProviderAntigravityAccounts AccountProvider = "antigravityAccounts"
+	ProviderOpenCodeGo          AccountProvider = "opencodeGoCredentials"
+	ProviderMinimax             AccountProvider = "minimaxCredentials"
+	ProviderZcodePlan           AccountProvider = "zcodePlanCredentials"
+	ProviderDeepSeek            AccountProvider = "deepseekCredentials"
+	ProviderGrokAccounts        AccountProvider = "grokAccounts"
+	ProviderCursorAccounts      AccountProvider = "cursorAccounts"
+	ProviderCopilotAccounts     AccountProvider = "copilotAccounts"
+)
+
+var allAccountProviders = []AccountProvider{
+	ProviderCodexAccounts,
+	ProviderClaudeAccounts,
+	ProviderAntigravityAccounts,
+	ProviderOpenCodeGo,
+	ProviderMinimax,
+	ProviderZcodePlan,
+	ProviderDeepSeek,
+	ProviderGrokAccounts,
+	ProviderCursorAccounts,
+	ProviderCopilotAccounts,
+}
+
+var validAccountProviders = func() map[AccountProvider]struct{} {
+	m := make(map[AccountProvider]struct{}, len(allAccountProviders))
+	for _, p := range allAccountProviders {
+		m[p] = struct{}{}
+	}
+	return m
+}()
+
+// AllAccountProviders returns a fresh slice containing all 10 consolidated providers.
+func AllAccountProviders() []AccountProvider {
+	out := make([]AccountProvider, len(allAccountProviders))
+	copy(out, allAccountProviders)
+	return out
+}
+
+// IsValidAccountProvider reports whether p is one of the 10 supported providers.
+func IsValidAccountProvider(p AccountProvider) bool {
+	_, ok := validAccountProviders[p]
+	return ok
+}
+
+// Sentinel errors returned by AccountsService.
+var (
+	ErrUnknownProvider     = fmt.Errorf("%w: unknown account provider", contracts.ErrInvalidParams)
+	ErrAccountNotFound     = fmt.Errorf("%w: account not found", contracts.ErrInvalidState)
+	ErrAccountAlreadyExist = fmt.Errorf("%w: account already exists", contracts.ErrInvalidState)
+)
+
+// AddAccountInput carries non-secret metadata for registering an account.
+type AddAccountInput struct {
+	ID          string
+	DisplayName string
+	Email       string
+	Subject     string
+	AuthMethod  string
+}
+
+// AccountRecord is the secret-free view returned by AccountsService.List and Add.
+type AccountRecord struct {
+	ID                 string
+	Provider           AccountProvider
+	DisplayName        string
+	Email              string
+	Subject            string
+	AuthMethod         string
+	Selected           bool
+	HasCredential      bool
+	LoginGeneration    uint64
+	AccessTokenVersion uint64
+	HasRefreshToken    bool
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+}
+
+// ProviderStatus summarizes account and credential configuration without exposing secrets.
+type ProviderStatus struct {
+	Provider             AccountProvider
+	AccountCount         int
+	SelectedAccountID    string
+	CredentialConfigured bool
+	APIKeyConfigured     bool
+}
+
+// AccountSummary exports secret-free status across all 10 consolidated providers.
+type AccountSummary struct {
+	Providers map[AccountProvider]ProviderStatus
+}
+
+type accountKey struct {
+	provider  AccountProvider
+	accountID string
+}
+
+type storedAccount struct {
+	id          string
+	provider    AccountProvider
+	displayName string
+	email       string
+	subject     string
+	authMethod  string
+	createdAt   time.Time
+	updatedAt   time.Time
+}
+
+type providerBucket struct {
+	accounts       map[string]*storedAccount
+	selectedID     string
+	credentialKeys map[string]struct{}
+}
+
+// AccountsService consolidates all 10 upstream *Accounts / *Credentials keys
+// into a single parameterized service over an injected Keyring and per-account
+// SingleFlightRefresher instances.
+//
+// Lock order (strictly internal to the auth leaf tier):
+//
+//	opMu (serializes keyring I/O + mutations) -> mu (fast metadata snapshot)
+//
+// List, Status, and ExportSummary acquire only mu and never block on keyring I/O.
+type AccountsService struct {
+	opMu       sync.Mutex
+	mu         sync.Mutex
+	keyring    Keyring
+	now        func() time.Time
+	buckets    map[AccountProvider]*providerBucket
+	refreshers map[accountKey]*SingleFlightRefresher
+}
+
+// NewAccountsService constructs an AccountsService backed by kr.
+// If kr is nil, OSKeyring is used (never silently downgrading to plaintext).
+func NewAccountsService(kr Keyring) *AccountsService {
+	if kr == nil {
+		kr = NewOSKeyring()
+	}
+	buckets := make(map[AccountProvider]*providerBucket, len(allAccountProviders))
+	for _, p := range allAccountProviders {
+		buckets[p] = &providerBucket{
+			accounts:       make(map[string]*storedAccount),
+			credentialKeys: make(map[string]struct{}),
+		}
+	}
+	return &AccountsService{
+		keyring:    kr,
+		now:        time.Now,
+		buckets:    buckets,
+		refreshers: make(map[accountKey]*SingleFlightRefresher),
+	}
+}
+
+func keyringService(p AccountProvider) string {
+	return KeyringServicePrefix + ":" + string(p)
+}
+
+func validateProviderAndID(p AccountProvider, accountID string) error {
+	if !IsValidAccountProvider(p) {
+		return ErrUnknownProvider
+	}
+	if accountID == "" {
+		return fmt.Errorf("%w: empty accountID", contracts.ErrInvalidParams)
+	}
+	return nil
+}
+
+func (s *AccountsService) refresherLocked(p AccountProvider, accountID string) *SingleFlightRefresher {
+	key := accountKey{provider: p, accountID: accountID}
+	r, ok := s.refreshers[key]
+	if !ok {
+		r = NewSingleFlightRefresher(true)
+		s.refreshers[key] = r
+	}
+	return r
+}
+
+func (s *AccountsService) recordLocked(b *providerBucket, a *storedAccount) AccountRecord {
+	_, hasCred := b.credentialKeys[a.id]
+	r := s.refreshers[accountKey{provider: a.provider, accountID: a.id}]
+	var gen, ver uint64
+	var hasRT bool
+	if r != nil {
+		gen = r.LoginGeneration()
+		ver = r.AccessTokenVersion()
+		hasRT = r.HasRefreshToken()
+	}
+	return AccountRecord{
+		ID:                 a.id,
+		Provider:           a.provider,
+		DisplayName:        a.displayName,
+		Email:              a.email,
+		Subject:            a.subject,
+		AuthMethod:         a.authMethod,
+		Selected:           b.selectedID == a.id,
+		HasCredential:      hasCred,
+		LoginGeneration:    gen,
+		AccessTokenVersion: ver,
+		HasRefreshToken:    hasRT,
+		CreatedAt:          a.createdAt,
+		UpdatedAt:          a.updatedAt,
+	}
+}
+
+// List returns secret-free records for all accounts registered under p, sorted by ID.
+func (s *AccountsService) List(p AccountProvider) ([]AccountRecord, error) {
+	if !IsValidAccountProvider(p) {
+		return nil, ErrUnknownProvider
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.buckets[p]
+	ids := make([]string, 0, len(b.accounts))
+	for id := range b.accounts {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]AccountRecord, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, s.recordLocked(b, b.accounts[id]))
+	}
+	return out, nil
+}
+
+// Add registers a new account under p, auto-selecting it when it is the first
+// account for that provider. If the accountID was previously removed, its
+// retained refresher advances loginGeneration to fence any stale refresh.
+func (s *AccountsService) Add(p AccountProvider, in AddAccountInput) (AccountRecord, error) {
+	if err := validateProviderAndID(p, in.ID); err != nil {
+		return AccountRecord{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.buckets[p]
+	if _, exists := b.accounts[in.ID]; exists {
+		return AccountRecord{}, ErrAccountAlreadyExist
+	}
+	now := s.now()
+	acct := &storedAccount{
+		id:          in.ID,
+		provider:    p,
+		displayName: in.DisplayName,
+		email:       in.Email,
+		subject:     in.Subject,
+		authMethod:  in.AuthMethod,
+		createdAt:   now,
+		updatedAt:   now,
+	}
+	b.accounts[in.ID] = acct
+	if b.selectedID == "" {
+		b.selectedID = in.ID
+	}
+	key := accountKey{provider: p, accountID: in.ID}
+	if r, exists := s.refreshers[key]; exists {
+		r.ReplaceAccount()
+	} else {
+		s.refreshers[key] = NewSingleFlightRefresher(true)
+	}
+	return s.recordLocked(b, acct), nil
+}
+
+// Remove advances loginGeneration (superseding any in-flight refresh), deletes
+// the stored secret from the keyring, and removes the account record.
+func (s *AccountsService) Remove(p AccountProvider, accountID string) error {
+	if err := validateProviderAndID(p, accountID); err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	b := s.buckets[p]
+	if _, exists := b.accounts[accountID]; !exists {
+		s.mu.Unlock()
+		return ErrAccountNotFound
+	}
+	s.refresherLocked(p, accountID).Logout()
+	s.mu.Unlock()
+
+	if err := s.keyring.Delete(keyringService(p), accountID); err != nil && !errors.Is(err, ErrSecretNotFound) {
+		return err
+	}
+
+	s.mu.Lock()
+	delete(b.accounts, accountID)
+	delete(b.credentialKeys, accountID)
+	if b.selectedID == accountID {
+		b.selectedID = ""
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// Select marks accountID as the active account for p.
+func (s *AccountsService) Select(p AccountProvider, accountID string) error {
+	if err := validateProviderAndID(p, accountID); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.buckets[p]
+	if _, exists := b.accounts[accountID]; !exists {
+		return ErrAccountNotFound
+	}
+	b.selectedID = accountID
+	return nil
+}
+
+// SetCredential stores secret for (p, accountID) in the keyring.
+func (s *AccountsService) SetCredential(p AccountProvider, accountID, secret string) error {
+	if err := validateProviderAndID(p, accountID); err != nil {
+		return err
+	}
+	if secret == "" {
+		return fmt.Errorf("%w: credential secret must be non-empty", contracts.ErrInvalidParams)
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	if err := s.keyring.Set(keyringService(p), accountID, secret); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	b := s.buckets[p]
+	b.credentialKeys[accountID] = struct{}{}
+	if acct, ok := b.accounts[accountID]; ok {
+		acct.updatedAt = s.now()
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// GetCredential retrieves secret for (p, accountID) from the keyring.
+func (s *AccountsService) GetCredential(p AccountProvider, accountID string) (string, error) {
+	if err := validateProviderAndID(p, accountID); err != nil {
+		return "", err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	return s.keyring.Get(keyringService(p), accountID)
+}
+
+// DeleteCredential removes secret for (p, accountID) from the keyring.
+// Treating ErrSecretNotFound as success makes deletion idempotent.
+func (s *AccountsService) DeleteCredential(p AccountProvider, accountID string) error {
+	if err := validateProviderAndID(p, accountID); err != nil {
+		return err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	if err := s.keyring.Delete(keyringService(p), accountID); err != nil && !errors.Is(err, ErrSecretNotFound) {
+		return err
+	}
+	s.mu.Lock()
+	b := s.buckets[p]
+	delete(b.credentialKeys, accountID)
+	if acct, ok := b.accounts[accountID]; ok {
+		acct.updatedAt = s.now()
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+// HasCredential reports whether a secret is stored in the keyring for (p, accountID).
+// Real keyring errors fail closed and are returned to the caller.
+func (s *AccountsService) HasCredential(p AccountProvider, accountID string) (bool, error) {
+	if err := validateProviderAndID(p, accountID); err != nil {
+		return false, err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	_, err := s.keyring.Get(keyringService(p), accountID)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, ErrSecretNotFound) {
+		return false, nil
+	}
+	return false, err
+}
+
+// StartRefresh acquires the single-flight refresh slot for (p, accountID).
+func (s *AccountsService) StartRefresh(p AccountProvider, accountID string) (uint64, error) {
+	if err := validateProviderAndID(p, accountID); err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refresherLocked(p, accountID).StartRefresh()
+}
+
+// RotateToken completes a single-flight refresh for (p, accountID) and persists
+// newAccessToken to the keyring only when OutcomeRefreshed is produced.
+// Stale generations after Logout/Remove/ClearProvider/ReplaceAccount return
+// OutcomeSuperseded without modifying the keyring.
+func (s *AccountsService) RotateToken(p AccountProvider, accountID string, startGen uint64, newAccessToken string, newRefreshToken *string, providerRotates bool) (RefreshOutcome, error) {
+	if err := validateProviderAndID(p, accountID); err != nil {
+		return OutcomeNone, err
+	}
+	if newAccessToken == "" {
+		return OutcomeNone, fmt.Errorf("%w: newAccessToken must be non-empty", contracts.ErrInvalidParams)
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	r := s.refresherLocked(p, accountID)
+	var rotMarker *uint64
+	if newRefreshToken != nil && *newRefreshToken != "" {
+		v := uint64(1)
+		rotMarker = &v
+	}
+	outcome, err := r.CompleteRefreshForGen(startGen, rotMarker, providerRotates)
+	s.mu.Unlock()
+	if err != nil {
+		return OutcomeNone, err
+	}
+	if outcome != OutcomeRefreshed {
+		return outcome, nil
+	}
+	if err := s.keyring.Set(keyringService(p), accountID, newAccessToken); err != nil {
+		return OutcomeOffline, err
+	}
+	s.mu.Lock()
+	b := s.buckets[p]
+	b.credentialKeys[accountID] = struct{}{}
+	if acct, ok := b.accounts[accountID]; ok {
+		acct.updatedAt = s.now()
+	}
+	s.mu.Unlock()
+	return OutcomeRefreshed, nil
+}
+
+func (s *AccountsService) statusLocked(p AccountProvider) ProviderStatus {
+	b := s.buckets[p]
+	configured := len(b.credentialKeys) > 0
+	return ProviderStatus{
+		Provider:             p,
+		AccountCount:         len(b.accounts),
+		SelectedAccountID:    b.selectedID,
+		CredentialConfigured: configured,
+		APIKeyConfigured:     configured,
+	}
+}
+
+// Status returns secret-free status metadata for p.
+func (s *AccountsService) Status(p AccountProvider) (ProviderStatus, error) {
+	if !IsValidAccountProvider(p) {
+		return ProviderStatus{}, ErrUnknownProvider
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.statusLocked(p), nil
+}
+
+// ClearProvider supersedes all in-flight refreshes for p, deletes all stored
+// secrets for p from the keyring, and clears account metadata for p.
+func (s *AccountsService) ClearProvider(p AccountProvider) error {
+	if !IsValidAccountProvider(p) {
+		return ErrUnknownProvider
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	s.mu.Lock()
+	b := s.buckets[p]
+	idSet := make(map[string]struct{}, len(b.accounts)+len(b.credentialKeys))
+	for id := range b.accounts {
+		idSet[id] = struct{}{}
+	}
+	for id := range b.credentialKeys {
+		idSet[id] = struct{}{}
+	}
+	ids := make([]string, 0, len(idSet))
+	for id := range idSet {
+		ids = append(ids, id)
+		s.refresherLocked(p, id).Logout()
+	}
+	s.mu.Unlock()
+
+	var errs []error
+	for _, id := range ids {
+		if err := s.keyring.Delete(keyringService(p), id); err != nil && !errors.Is(err, ErrSecretNotFound) {
+			errs = append(errs, err)
+		}
+	}
+
+	s.mu.Lock()
+	clear(b.accounts)
+	clear(b.credentialKeys)
+	b.selectedID = ""
+	s.mu.Unlock()
+	return errors.Join(errs...)
+}
+
+// ExportSummary returns secret-free status across all 10 consolidated providers.
+func (s *AccountsService) ExportSummary() AccountSummary {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[AccountProvider]ProviderStatus, len(allAccountProviders))
+	for _, p := range allAccountProviders {
+		out[p] = s.statusLocked(p)
+	}
+	return AccountSummary{Providers: out}
+}
