@@ -1,0 +1,6 @@
+build/
+build/*.o
+build/*.c
+build/*.a
+zz_lean.go
+zz_lean.c

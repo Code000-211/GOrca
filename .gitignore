@@ -4,6 +4,7 @@ upstream/
 # Go build & test artifacts
 bin/
 dist/
+vendor/
 *.test
 *.out
 coverage.*
