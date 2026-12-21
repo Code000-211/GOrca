@@ -42,6 +42,7 @@ type Config struct {
 	RefusePublic           bool
 	NoPairing              bool
 	WebRoot                string
+	MobileWebRoot          string
 	Managed                bool
 	DisableWS              bool
 	DisableRelay           bool

@@ -32,6 +32,13 @@ const (
 	PairingE2EEV2TokenCapsCapability = "pairing.e2ee-v2-token-capabilities.v1"
 	PairingE2EEV2AES256GCMCapability = "pairing.e2ee-v2-aes256gcm.v1"
 	PairedDesktopMobileOffersCap     = "pairing.paired-desktop-mobile-offers.v1"
+	MobileWebBundleCapability        = "mobileWeb.bundle.v1"
+	MobileTasksCapability            = "mobile.tasks.v1"
+	MobileTaskFoldersCapability      = "mobile.task-folders.v1"
+	MobileProjectAdmissionCapability = "mobile.project-admission.v1"
+	MobileCloneCancelCapability      = "mobile.clone-cancel.v1"
+	NotificationsRemotePushCap       = "notifications.remote-push.v1"
+	NotificationsPushCoverageCap     = "notifications.push-coverage.v1"
 	RuntimeClientRelayCap            = "runtime.client-relay.v1"
 
 	// Core host/runtime capabilities matching upstream host-runtime-capabilities.ts,
@@ -161,6 +168,12 @@ var DefaultServerCapabilities = []string{
 	PairingE2EEV2TokenCapsCapability,
 	PairingE2EEV2AES256GCMCapability,
 	PairedDesktopMobileOffersCap,
+	MobileTasksCapability,
+	MobileTaskFoldersCapability,
+	MobileProjectAdmissionCapability,
+	MobileCloneCancelCapability,
+	NotificationsRemotePushCap,
+	NotificationsPushCoverageCap,
 	RuntimeClientRelayCap,
 	RuntimeStatusCompatCapability,
 	RuntimeEnvironmentsCapability,
@@ -308,18 +321,22 @@ type RemoteServerUpdateSupport struct {
 
 // StatusResponse is returned by the built-in status.get handler.
 type StatusResponse struct {
-	RuntimeID              string                     `json:"runtimeId"`
-	GraphStatus            string                     `json:"graphStatus"`
-	ProtocolVersion        int                        `json:"protocolVersion,omitempty"`
-	MinProtocolVersion     int                        `json:"minProtocolVersion,omitempty"`
-	MinClientVersion       int                        `json:"minClientVersion,omitempty"`
-	MinServerVersion       int                        `json:"minServerVersion,omitempty"`
-	Capabilities           []string                   `json:"capabilities,omitempty"`
-	NegotiatedCapabilities []string                   `json:"negotiatedCapabilities,omitempty"`
-	AppVersion             string                     `json:"appVersion,omitempty"`
-	PairedDeviceID         string                     `json:"pairedDeviceId,omitempty"`
-	HostPlatform           string                     `json:"hostPlatform,omitempty"`
-	RemoteUpdateSupport    *RemoteServerUpdateSupport `json:"remoteUpdateSupport,omitempty"`
+	RuntimeID                         string                     `json:"runtimeId"`
+	GraphStatus                       string                     `json:"graphStatus"`
+	ProtocolVersion                   int                        `json:"protocolVersion,omitempty"`
+	RuntimeProtocolVersion            int                        `json:"runtimeProtocolVersion,omitempty"`
+	MinProtocolVersion                int                        `json:"minProtocolVersion,omitempty"`
+	MinClientVersion                  int                        `json:"minClientVersion,omitempty"`
+	MinCompatibleRuntimeClientVersion int                        `json:"minCompatibleRuntimeClientVersion,omitempty"`
+	MinCompatibleMobileVersion        int                        `json:"minCompatibleMobileVersion,omitempty"`
+	MinServerVersion                  int                        `json:"minServerVersion,omitempty"`
+	Capabilities                      []string                   `json:"capabilities,omitempty"`
+	NegotiatedCapabilities            []string                   `json:"negotiatedCapabilities,omitempty"`
+	AppVersion                        string                     `json:"appVersion,omitempty"`
+	PairedDeviceID                    string                     `json:"pairedDeviceId,omitempty"`
+	HostPlatform                      string                     `json:"hostPlatform,omitempty"`
+	MachineName                       string                     `json:"machineName,omitempty"`
+	RemoteUpdateSupport               *RemoteServerUpdateSupport `json:"remoteUpdateSupport,omitempty"`
 }
 
 func currentHostPlatform() string {
@@ -542,7 +559,9 @@ type RouterOptions struct {
 	RuntimeID            string
 	SourceID             string
 	AppVersion           string
+	MachineName          string
 	Capabilities         []string
+	DynamicCapabilities  func() []string
 	GraphStatus          func() string
 	CallTimeout          time.Duration
 	MaxOutboundJSONBytes int
@@ -807,17 +826,35 @@ func (r *Router) handleStatusGet(_ context.Context, call CallContext, params jso
 			"graphStatus": graphStatus,
 		}, nil
 	}
+	caps := slices.Clone(r.caps)
+	if r.opts.DynamicCapabilities != nil {
+		for _, c := range r.opts.DynamicCapabilities() {
+			if c != "" && !slices.Contains(caps, c) {
+				caps = append(caps, c)
+			}
+		}
+	}
+	machineName := strings.TrimSpace(r.opts.MachineName)
+	if machineName == "" {
+		if h, err := os.Hostname(); err == nil {
+			machineName = strings.TrimSpace(h)
+		}
+	}
 	resp := StatusResponse{
-		RuntimeID:          r.opts.RuntimeID,
-		GraphStatus:        graphStatus,
-		ProtocolVersion:    RuntimeProtocolVersion,
-		MinProtocolVersion: MinCompatibleRuntimeClientVersion,
-		MinClientVersion:   MinCompatibleRuntimeClientVersion,
-		MinServerVersion:   MinCompatibleRuntimeServerVersion,
-		Capabilities:       slices.Clone(r.caps),
-		AppVersion:         r.opts.AppVersion,
-		PairedDeviceID:     call.DeviceID,
-		HostPlatform:       currentHostPlatform(),
+		RuntimeID:                         r.opts.RuntimeID,
+		GraphStatus:                       graphStatus,
+		ProtocolVersion:                   RuntimeProtocolVersion,
+		RuntimeProtocolVersion:            RuntimeProtocolVersion,
+		MinProtocolVersion:                MinCompatibleRuntimeClientVersion,
+		MinClientVersion:                  MinCompatibleRuntimeClientVersion,
+		MinCompatibleRuntimeClientVersion: MinCompatibleRuntimeClientVersion,
+		MinCompatibleMobileVersion:        MinCompatibleRuntimeClientVersion,
+		MinServerVersion:                  MinCompatibleRuntimeServerVersion,
+		Capabilities:                      caps,
+		AppVersion:                        r.opts.AppVersion,
+		PairedDeviceID:                    call.DeviceID,
+		HostPlatform:                      currentHostPlatform(),
+		MachineName:                       machineName,
 		RemoteUpdateSupport: &RemoteServerUpdateSupport{
 			InstallMode: "unsupported-headless-serve",
 			Automatic:   false,
@@ -825,7 +862,7 @@ func (r *Router) handleStatusGet(_ context.Context, call CallContext, params jso
 		},
 	}
 	if len(p.ClientCapabilities) > 0 {
-		resp.NegotiatedCapabilities = NegotiateCapabilities(r.caps, p.ClientCapabilities)
+		resp.NegotiatedCapabilities = NegotiateCapabilities(caps, p.ClientCapabilities)
 	}
 	return resp, nil
 }

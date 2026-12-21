@@ -251,8 +251,9 @@ type Daemon struct {
 	ptyIDs   map[string]uint64
 
 	// Local runtime bookkeeping for catalog RPCs.
-	clientCapsMu sync.RWMutex
-	clientCaps   map[string][]string
+	clientCapsMu    sync.RWMutex
+	clientCaps      map[string][]string
+	mobileWebBundle *mobileWebBundleStore
 }
 
 // New validates cfg and constructs a stopped Daemon instance.
@@ -278,6 +279,7 @@ func New(cfg Config) (*Daemon, error) {
 		wsDevices:          make(map[string]int),
 		ptyIDs:             make(map[string]uint64),
 		clientCaps:         make(map[string][]string),
+		mobileWebBundle:    newMobileWebBundleStore(),
 	}, nil
 }
 
@@ -663,6 +665,12 @@ func (d *Daemon) Start(ctx context.Context) error {
 		RuntimeID:  runtimeID,
 		SourceID:   d.cfg.SourceID,
 		AppVersion: d.cfg.AppVersion,
+		DynamicCapabilities: func() []string {
+			if d.hasValidMobileWebBundle() {
+				return []string{rpc.MobileWebBundleCapability}
+			}
+			return nil
+		},
 		GraphStatus: func() string {
 			return string(d.lifecycleState())
 		},

@@ -53,6 +53,7 @@ func run(args []string) int {
 	fs.BoolVar(&cfg.RefusePublic, "refuse-public", false, "refuse non-loopback bind even if --allow-public is set")
 	fs.BoolVar(&cfg.NoPairing, "no-pairing", false, "disable remote pairing authentication on WebSocket listener")
 	fs.StringVar(&cfg.WebRoot, "web-root", "", "optional directory of static web-client assets served over HTTP")
+	fs.StringVar(&cfg.MobileWebRoot, "mobile-web-root", "", "optional directory of built mobile-web bundle assets served over RPC (defaults to sibling ../mobile-web next to --web-root)")
 	fs.BoolVar(&cfg.Managed, "managed", false, "run as a managed orcad instance (defaults WS port to 6800)")
 	fs.BoolVar(&cfg.DisableWS, "disable-ws", false, "disable the WebSocket listener (Unix socket only)")
 	fs.BoolVar(&cfg.DisableRelay, "disable-relay", false, "disable outbound cloud relay connections")

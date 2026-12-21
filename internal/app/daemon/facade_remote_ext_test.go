@@ -51,18 +51,7 @@ func newRemoteExtTestDaemon(t *testing.T) (*Daemon, *rpc.Router, context.Context
 	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
 
 	webRoot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(webRoot, "index.html"), []byte("<html>orca-mobile</html>"), 0o600); err != nil {
-		t.Fatalf("write index.html: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(webRoot, "app.js.br"), []byte("fake-br-bytes"), 0o600); err != nil {
-		t.Fatalf("write app.js.br: %v", err)
-	}
-	if err := os.MkdirAll(filepath.Join(webRoot, "locales"), 0o700); err != nil {
-		t.Fatalf("mkdir locales: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(webRoot, "locales", "en.json"), []byte(`{"hello":"world"}`), 0o600); err != nil {
-		t.Fatalf("write en.json: %v", err)
-	}
+	writeTestMobileWebBundle(t, webRoot)
 
 	cfg := DefaultConfig(t.TempDir())
 	cfg.SocketPath = filepath.Join(sockDir, "orcad.sock")
@@ -465,24 +454,34 @@ func TestFacadeRemoteExtWorkflows(t *testing.T) {
 
 	// --- mobileWeb (5) ---
 	man := callExtOK(t, ctx, r, "mobileWeb.bundle.manifest", nil)
-	if avail, _ := man["available"].(bool); !avail {
-		t.Fatalf("expected available mobileWeb manifest, got %+v", man)
+	manifestObj, ok := man["manifest"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected manifest object, got %+v", man)
 	}
-	chunk := callExtOK(t, ctx, r, "mobileWeb.bundle.chunk", map[string]any{"path": "index.html", "offset": 0, "length": 6})
-	rawChunk, _ := base64.StdEncoding.DecodeString(chunk["data"].(string))
-	if string(rawChunk) != "<html>" {
+	buildID, _ := manifestObj["buildId"].(string)
+	if buildID == "" {
+		t.Fatalf("expected non-empty buildId in manifest: %+v", manifestObj)
+	}
+	chunk := callExtOK(t, ctx, r, "mobileWeb.bundle.chunk", map[string]any{"buildId": buildID, "path": "index.html", "offset": 0})
+	rawChunk, _ := base64.StdEncoding.DecodeString(chunk["dataBase64"].(string))
+	if string(rawChunk) != "<html>orca-mobile</html>" {
 		t.Fatalf("unexpected mobileWeb chunk: %q", string(rawChunk))
 	}
-	callExtOK(t, ctx, r, "mobileWeb.bundle.range", map[string]any{"path": "index.html", "start": 6, "end": 17})
-	br := callExtOK(t, ctx, r, "mobileWeb.bundle.brotliRange", map[string]any{"path": "app.js", "start": 0, "end": 7})
-	if br["encoding"] != "br" {
-		t.Fatalf("expected br encoding, got %+v", br)
+	rng := callExtOK(t, ctx, r, "mobileWeb.bundle.range", map[string]any{"buildId": buildID, "path": "index.html", "offset": 0})
+	if rng["encoding"] != "identity" && rng["encoding"] != "gzip" {
+		t.Fatalf("expected identity or gzip encoding, got %+v", rng)
+	}
+	br := callExtOK(t, ctx, r, "mobileWeb.bundle.brotliRange", map[string]any{"buildId": buildID, "path": "app.js", "offset": 0})
+	rawBr, _ := base64.StdEncoding.DecodeString(br["dataBase64"].(string))
+	if string(rawBr) != "fake-br-bytes" {
+		t.Fatalf("unexpected brotliRange payload: %q", string(rawBr))
 	}
 	loc := callExtOK(t, ctx, r, "mobileWeb.bundle.localeCatalog", map[string]any{"locale": "en"})
-	if avail, _ := loc["available"].(bool); !avail {
-		t.Fatalf("expected available locale catalog, got %+v", loc)
+	cat, _ := loc["catalog"].(map[string]any)
+	if cat["hello"] != "world" {
+		t.Fatalf("expected en locale catalog, got %+v", loc)
 	}
-	callExtErr(t, ctx, r, "mobileWeb.bundle.chunk", map[string]any{"path": "../etc/passwd"})
+	callExtErr(t, ctx, r, "mobileWeb.bundle.chunk", map[string]any{"buildId": buildID, "path": "../etc/passwd", "offset": 0})
 
 	// --- mobileRelay (4) ---
 	callExtOK(t, ctx, r, "mobileRelay.hosts.list", nil)
