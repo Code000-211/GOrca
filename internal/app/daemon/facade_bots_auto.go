@@ -80,6 +80,10 @@ type botsAutoState struct {
 	telegramAdapters map[string]*telegram.Adapter
 	larkAdapters     map[string]*lark.Adapter
 
+	// UI DTO metadata for bots and automations (persisted in bots.auto.state).
+	botMeta  map[string]*botUIMeta
+	autoMeta map[string]*automationUIMeta
+
 	// Shared bot / phone share metadata.
 	phoneHosts   map[string]*phoneHostRecord
 	hostPrivKeys map[string]ed25519.PrivateKey
@@ -172,6 +176,8 @@ func newBotsAutoState() *botsAutoState {
 		activeRuns:       make(map[string]context.CancelFunc),
 		telegramAdapters: make(map[string]*telegram.Adapter),
 		larkAdapters:     make(map[string]*lark.Adapter),
+		botMeta:          make(map[string]*botUIMeta),
+		autoMeta:         make(map[string]*automationUIMeta),
 		phoneHosts:       make(map[string]*phoneHostRecord),
 		hostPrivKeys:     make(map[string]ed25519.PrivateKey),
 		sessions:         make(map[string]*botSessionRecord),
@@ -286,13 +292,15 @@ func botsAutoMaskSecret(s string) string {
 }
 
 type botsAutoPersistedState struct {
-	Chats        map[string]*botChatRecord        `json:"chats,omitempty"`
-	HomeAdopted  map[string]string                `json:"homeAdopted,omitempty"`
-	Offers       map[string]*botOfferRecord       `json:"offers,omitempty"`
+	BotMeta      map[string]*botUIMeta        `json:"botMeta,omitempty"`
+	AutoMeta     map[string]*automationUIMeta `json:"autoMeta,omitempty"`
+	Chats        map[string]*botChatRecord    `json:"chats,omitempty"`
+	HomeAdopted  map[string]string            `json:"homeAdopted,omitempty"`
+	Offers       map[string]*botOfferRecord   `json:"offers,omitempty"`
 	Reservations map[string]*botReservationRecord `json:"reservations,omitempty"`
-	Telegram     botTelegramState                 `json:"telegram"`
-	Lark         botLarkState                     `json:"lark"`
-	GoogleSetup  botGoogleSetupState              `json:"googleSetup"`
+	Telegram     botTelegramState             `json:"telegram"`
+	Lark         botLarkState                 `json:"lark"`
+	GoogleSetup  botGoogleSetupState          `json:"googleSetup"`
 }
 
 func (d *Daemon) registerBotsAutoCleanup(st *botsAutoState) {
@@ -310,6 +318,8 @@ func (d *Daemon) registerBotsAutoCleanup(st *botsAutoState) {
 				}
 			}
 			clear(st.activeRuns)
+			clear(st.botMeta)
+			clear(st.autoMeta)
 			clear(st.chats)
 			clear(st.homeAdopted)
 			clear(st.offers)
@@ -372,6 +382,18 @@ func (d *Daemon) hydrateBotsAutoState(ctx context.Context, st *botsAutoState) {
 		var snap botsAutoPersistedState
 		if json.Unmarshal([]byte(rec.ValueJSON), &snap) == nil {
 			st.mu.Lock()
+			for id, m := range snap.BotMeta {
+				if _, exists := st.botMeta[id]; !exists && m != nil {
+					cp := *m
+					st.botMeta[id] = &cp
+				}
+			}
+			for id, m := range snap.AutoMeta {
+				if _, exists := st.autoMeta[id]; !exists && m != nil {
+					cp := *m
+					st.autoMeta[id] = &cp
+				}
+			}
 			for id, c := range snap.Chats {
 				if _, exists := st.chats[id]; !exists && c != nil {
 					cp := *c
@@ -431,6 +453,8 @@ func (d *Daemon) persistBotsAutoState(ctx context.Context, st *botsAutoState) {
 	}
 	st.mu.Lock()
 	snap := botsAutoPersistedState{
+		BotMeta:      make(map[string]*botUIMeta, len(st.botMeta)),
+		AutoMeta:     make(map[string]*automationUIMeta, len(st.autoMeta)),
 		Chats:        make(map[string]*botChatRecord, len(st.chats)),
 		HomeAdopted:  make(map[string]string, len(st.homeAdopted)),
 		Offers:       make(map[string]*botOfferRecord, len(st.offers)),
@@ -461,6 +485,21 @@ func (d *Daemon) persistBotsAutoState(ctx context.Context, st *botsAutoState) {
 			Answers:    botsAutoCloneMapAny(st.googleSetup.Answers),
 			Config:     botsAutoCloneMapAny(st.googleSetup.Config),
 		},
+	}
+	for id, m := range st.botMeta {
+		if m != nil {
+			cp := *m
+			snap.BotMeta[id] = &cp
+		}
+	}
+	for id, m := range st.autoMeta {
+		if m != nil {
+			cp := *m
+			if m.RunContext != nil {
+				cp.RunContext = botsAutoCloneMapAny(m.RunContext)
+			}
+			snap.AutoMeta[id] = &cp
+		}
 	}
 	for id, c := range st.chats {
 		if c != nil {
@@ -558,6 +597,684 @@ func botsAutoFirstNonEmpty(vals ...string) string {
 }
 
 // --- Domain record structs ---
+
+type botNotificationsDTO struct {
+	NeedsPermission bool `json:"needsPermission"`
+	TaskComplete    bool `json:"taskComplete"`
+	CouldNotFinish  bool `json:"couldNotFinish"`
+}
+
+type botUIMeta struct {
+	Folder         string               `json:"folder,omitempty"`
+	Avatar         *string              `json:"avatar,omitempty"`
+	AvatarColor    *string              `json:"avatarColor,omitempty"`
+	AvatarOutfit   *string              `json:"avatarOutfit,omitempty"`
+	Paused         bool                 `json:"paused,omitempty"`
+	PermissionMode string               `json:"permissionMode,omitempty"`
+	SidebarOrder   *int                 `json:"sidebarOrder,omitempty"`
+	Notifications  *botNotificationsDTO `json:"notifications,omitempty"`
+	Members        []map[string]any     `json:"members,omitempty"`
+	ProjectID      string               `json:"projectId,omitempty"`
+	SkillProjects  []string             `json:"skillProjects,omitempty"`
+	ChatSessionID  *string              `json:"chatSessionId,omitempty"`
+}
+
+type automationUIMeta struct {
+	AgentID               string         `json:"agentId,omitempty"`
+	RRule                 string         `json:"rrule,omitempty"`
+	Dtstart               int64          `json:"dtstart,omitempty"`
+	WorkspaceMode         string         `json:"workspaceMode,omitempty"`
+	WorkspaceID           string         `json:"workspaceId,omitempty"`
+	BaseBranch            string         `json:"baseBranch,omitempty"`
+	ProjectID             string         `json:"projectId,omitempty"`
+	RepoID                string         `json:"repoId,omitempty"`
+	RunContext            map[string]any `json:"runContext,omitempty"`
+	ReuseSession          bool           `json:"reuseSession,omitempty"`
+	MissedRunGraceMinutes int            `json:"missedRunGraceMinutes,omitempty"`
+	CreationKey           string         `json:"creationKey,omitempty"`
+	ExtraAgentArgs        string         `json:"extraAgentArgs,omitempty"`
+	SetupDecision         string         `json:"setupDecision,omitempty"`
+	SetupChoice           string         `json:"setupChoice,omitempty"`
+	SetupTrustHash        string         `json:"setupTrustHash,omitempty"`
+}
+
+func stripAutomationSelectorIDPrefix(s string) string {
+	return strings.TrimPrefix(strings.TrimSpace(s), "id:")
+}
+
+func normalizeAutomationRunContext(rc map[string]any) map[string]any {
+	if rc == nil {
+		return nil
+	}
+	out := botsAutoCloneMapAny(rc)
+	for _, key := range []string{"projectId", "repoId", "repo", "workspaceId", "workspace"} {
+		if v, ok := out[key].(string); ok {
+			out[key] = stripAutomationSelectorIDPrefix(v)
+		}
+	}
+	return out
+}
+
+func extractRunContextString(rc map[string]any, key string) string {
+	if rc == nil {
+		return ""
+	}
+	v, ok := rc[key].(string)
+	if !ok {
+		return ""
+	}
+	return stripAutomationSelectorIDPrefix(v)
+}
+
+func hasFolderWorkspaceID(result json.RawMessage, wantID string) bool {
+	if len(result) == 0 || wantID == "" {
+		return false
+	}
+	var payload struct {
+		FolderWorkspaces []struct {
+			ID string `json:"id"`
+		} `json:"folderWorkspaces"`
+		Workspaces []struct {
+			ID string `json:"id"`
+		} `json:"workspaces"`
+	}
+	if err := json.Unmarshal(result, &payload); err != nil {
+		return false
+	}
+	for _, fw := range payload.FolderWorkspaces {
+		if fw.ID == wantID {
+			return true
+		}
+	}
+	for _, fw := range payload.Workspaces {
+		if fw.ID == wantID {
+			return true
+		}
+	}
+	return false
+}
+
+type automationOwnerPrecondition struct {
+	Selector struct {
+		Kind             string `json:"kind"`
+		TargetID         string `json:"targetId,omitempty"`
+		TargetGeneration int    `json:"targetGeneration,omitempty"`
+	} `json:"selector"`
+}
+
+func validateAutomationOwnerFence(owner *automationOwnerPrecondition) error {
+	if owner == nil || strings.TrimSpace(owner.Selector.Kind) == "" {
+		return nil
+	}
+	if owner.Selector.Kind != "self" {
+		return fmt.Errorf("%w: unsupported automation owner selector %q", contracts.ErrInvalidParams, owner.Selector.Kind)
+	}
+	return nil
+}
+
+func (d *Daemon) botHomeFolderPath(folder string) string {
+	base := strings.TrimSpace(d.cfg.DataRoot)
+	if base == "" {
+		base = filepath.Join(os.TempDir(), "orca-go")
+	}
+	dir := filepath.Join(base, "bots", folder)
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+// ensureBotFolderWorkspace ensures a matching FolderWorkspace record exists in
+// folderWorkspace / wsKVFolderWorkspaces so upstream getBotHomes displays the
+// bot in the sidebar after boot/reload. Callers must NOT hold st.mu.
+func (d *Daemon) ensureBotFolderWorkspace(
+	ctx context.Context,
+	r *rpc.Router,
+	st *botsAutoState,
+	name string,
+	folder string,
+	createdAtMs int64,
+	updatedAtMs int64,
+	sortOrder int,
+) {
+	if folder == "" {
+		return
+	}
+	fwID := folder
+	folderPath := d.botHomeFolderPath(folder)
+	if folderPath != "" {
+		soulPath := filepath.Join(folderPath, "SOUL.md")
+		if _, err := os.Stat(soulPath); os.IsNotExist(err) {
+			title := strings.TrimSpace(name)
+			if title == "" {
+				title = folder
+			}
+			_ = os.WriteFile(soulPath, []byte("# "+title+"\n"), 0o600)
+		}
+	}
+	nowMs := time.Now().UnixMilli()
+	if createdAtMs <= 0 {
+		createdAtMs = nowMs
+	}
+	if updatedAtMs <= 0 {
+		updatedAtMs = createdAtMs
+	}
+	if r != nil {
+		listResp := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeLocal}, contracts.RPCRequest{
+			ID:     "bot-fw-list-" + folder,
+			Method: "folderWorkspace.list",
+		})
+		if listResp.OK != nil && *listResp.OK {
+			if hasFolderWorkspaceID(listResp.Result, fwID) {
+				return
+			}
+			createParams, _ := json.Marshal(map[string]any{
+				"id":             fwID,
+				"projectGroupId": "",
+				"name":           name,
+				"folderPath":     folderPath,
+				"sortOrder":      sortOrder,
+			})
+			createResp := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeLocal}, contracts.RPCRequest{
+				ID:     "bot-fw-create-" + folder,
+				Method: "folderWorkspace.create",
+				Params: createParams,
+			})
+			if createResp.OK != nil && *createResp.OK {
+				return
+			}
+			if createResp.Error != nil && createResp.Error.Code != "method_not_found" {
+				return
+			}
+		} else if listResp.Error != nil && listResp.Error.Code != "method_not_found" {
+			return
+		}
+	}
+	// Fallback when folderWorkspace RPCs are not registered (isolated unit tests).
+	if d.store == nil {
+		return
+	}
+	st.storeMu.Lock()
+	defer st.storeMu.Unlock()
+	folders := make(map[string]wsFolderWorkspace)
+	if rec, ok, err := d.store.GetSetting(ctx, wsKVFolderWorkspaces); err == nil && ok && strings.TrimSpace(rec.ValueJSON) != "" {
+		_ = json.Unmarshal([]byte(rec.ValueJSON), &folders)
+	}
+	if _, exists := folders[fwID]; exists {
+		return
+	}
+	folders[fwID] = wsFolderWorkspace{
+		ID:             fwID,
+		ProjectGroupID: "",
+		Name:           name,
+		FolderPath:     folderPath,
+		SortOrder:      sortOrder,
+		LastActivityAt: updatedAtMs,
+		CreatedAt:      createdAtMs,
+		UpdatedAt:      updatedAtMs,
+	}
+	if b, err := json.Marshal(folders); err == nil {
+		_ = d.store.SetSetting(ctx, wsKVFolderWorkspaces, string(b))
+	}
+}
+
+// deleteBotFolderWorkspace removes the matching FolderWorkspace record when a
+// bot is deleted. Callers must NOT hold st.mu.
+func (d *Daemon) deleteBotFolderWorkspace(ctx context.Context, r *rpc.Router, st *botsAutoState, folder string) {
+	if folder == "" {
+		return
+	}
+	fwID := folder
+	if r != nil {
+		delParams, _ := json.Marshal(map[string]any{"id": fwID})
+		delResp := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeLocal}, contracts.RPCRequest{
+			ID:     "bot-fw-del-" + folder,
+			Method: "folderWorkspace.delete",
+			Params: delParams,
+		})
+		if delResp.OK != nil && *delResp.OK {
+			return
+		}
+		if delResp.Error != nil && delResp.Error.Code != "method_not_found" {
+			return
+		}
+	}
+	if d.store == nil {
+		return
+	}
+	st.storeMu.Lock()
+	defer st.storeMu.Unlock()
+	folders := make(map[string]wsFolderWorkspace)
+	if rec, ok, err := d.store.GetSetting(ctx, wsKVFolderWorkspaces); err == nil && ok && strings.TrimSpace(rec.ValueJSON) != "" {
+		_ = json.Unmarshal([]byte(rec.ValueJSON), &folders)
+	}
+	if _, exists := folders[fwID]; !exists {
+		return
+	}
+	delete(folders, fwID)
+	if b, err := json.Marshal(folders); err == nil {
+		_ = d.store.SetSetting(ctx, wsKVFolderWorkspaces, string(b))
+	}
+}
+
+func botFolderSlug(candidates ...string) string {
+	for _, raw := range candidates {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		if s == "" {
+			continue
+		}
+		var b strings.Builder
+		lastDash := true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				b.WriteByte(c)
+				lastDash = false
+			} else if !lastDash {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+		out := strings.Trim(b.String(), "-")
+		if out != "" {
+			return out
+		}
+	}
+	return "bot"
+}
+
+func defaultBotNotifications() botNotificationsDTO {
+	return botNotificationsDTO{
+		NeedsPermission: true,
+		TaskComplete:    true,
+		CouldNotFinish:  true,
+	}
+}
+
+func (st *botsAutoState) getBotMeta(id string) botUIMeta {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if m, ok := st.botMeta[id]; ok && m != nil {
+		cp := *m
+		if m.Notifications != nil {
+			nc := *m.Notifications
+			cp.Notifications = &nc
+		}
+		if m.Members != nil {
+			cp.Members = append([]map[string]any(nil), m.Members...)
+		}
+		if m.SkillProjects != nil {
+			cp.SkillProjects = append([]string(nil), m.SkillProjects...)
+		}
+		return cp
+	}
+	return botUIMeta{}
+}
+
+func (st *botsAutoState) getAutoMeta(id string) automationUIMeta {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if m, ok := st.autoMeta[id]; ok && m != nil {
+		cp := *m
+		if m.RunContext != nil {
+			cp.RunContext = botsAutoCloneMapAny(m.RunContext)
+		}
+		return cp
+	}
+	return automationUIMeta{}
+}
+
+func botToDTO(b botsengine.Bot, meta botUIMeta) map[string]any {
+	folder := botFolderSlug(meta.Folder, b.ID, b.Name)
+	agent := strings.TrimSpace(b.Agent)
+	if agent == "" {
+		agent = "claude"
+	}
+	notif := defaultBotNotifications()
+	if meta.Notifications != nil {
+		notif = *meta.Notifications
+	}
+	members := meta.Members
+	if members == nil {
+		members = []map[string]any{}
+	}
+	var avatar any
+	if meta.Avatar != nil && *meta.Avatar != "" {
+		avatar = *meta.Avatar
+	}
+	var chatSessionID any
+	if meta.ChatSessionID != nil && *meta.ChatSessionID != "" {
+		chatSessionID = *meta.ChatSessionID
+	}
+	createdAt := b.CreatedAt.UnixMilli()
+	updatedAt := b.UpdatedAt.UnixMilli()
+	if createdAt <= 0 {
+		createdAt = time.Now().UnixMilli()
+	}
+	if updatedAt <= 0 {
+		updatedAt = createdAt
+	}
+	dto := map[string]any{
+		"id":                b.ID,
+		"name":              b.Name,
+		"hostId":            "local",
+		"folder":            folder,
+		"folderWorkspaceId": folder,
+		"agent":             agent,
+		"avatar":            avatar,
+		"paused":            meta.Paused,
+		"notifications":     notif,
+		"members":           members,
+		"slack":             nil,
+		"linear":            nil,
+		"github":            nil,
+		"chatSessionId":     chatSessionID,
+		"itemActivityMarks": map[string]any{},
+		"createdAt":         createdAt,
+		"updatedAt":         updatedAt,
+	}
+	if meta.AvatarColor != nil {
+		dto["avatarColor"] = *meta.AvatarColor
+	}
+	if meta.AvatarOutfit != nil {
+		dto["avatarOutfit"] = *meta.AvatarOutfit
+	}
+	if meta.PermissionMode != "" {
+		dto["permissionMode"] = meta.PermissionMode
+	}
+	if meta.SidebarOrder != nil {
+		dto["sidebarOrder"] = *meta.SidebarOrder
+	}
+	if meta.ProjectID != "" {
+		dto["projectId"] = meta.ProjectID
+	}
+	if len(meta.SkillProjects) > 0 {
+		dto["skillProjects"] = meta.SkillProjects
+	}
+	return dto
+}
+
+func botResponseWithTopLevel(dto map[string]any) map[string]any {
+	out := make(map[string]any, len(dto)+1)
+	for k, v := range dto {
+		out[k] = v
+	}
+	out["bot"] = dto
+	return out
+}
+
+func rruleToCron(rrule string) string {
+	rrule = strings.TrimSpace(rrule)
+	if rrule == "" {
+		return ""
+	}
+	if fields := strings.Fields(rrule); len(fields) == 5 && !strings.Contains(rrule, "=") {
+		return rrule
+	}
+	clean := strings.TrimPrefix(strings.ToUpper(rrule), "RRULE:")
+	parts := make(map[string]string)
+	for _, seg := range strings.Split(clean, ";") {
+		k, v, ok := strings.Cut(seg, "=")
+		if ok {
+			parts[strings.TrimSpace(k)] = strings.TrimSpace(v)
+		}
+	}
+	minute := "0"
+	if v, ok := parts["BYMINUTE"]; ok && v != "" {
+		minute = v
+	}
+	hour := "0"
+	if v, ok := parts["BYHOUR"]; ok && v != "" {
+		hour = v
+	}
+	dayMap := map[string]string{
+		"SU": "0", "MO": "1", "TU": "2", "WE": "3", "TH": "4", "FR": "5", "SA": "6",
+	}
+	switch parts["FREQ"] {
+	case "HOURLY":
+		if iv := parts["INTERVAL"]; iv != "" && iv != "1" {
+			return fmt.Sprintf("%s */%s * * *", minute, iv)
+		}
+		return fmt.Sprintf("%s * * * *", minute)
+	case "DAILY":
+		if iv := parts["INTERVAL"]; iv != "" && iv != "1" {
+			return fmt.Sprintf("%s %s */%s * *", minute, hour, iv)
+		}
+		return fmt.Sprintf("%s %s * * *", minute, hour)
+	case "WEEKLY":
+		dow := "1"
+		if bd := parts["BYDAY"]; bd != "" {
+			var mapped []string
+			for _, d := range strings.Split(bd, ",") {
+				d = strings.TrimSpace(d)
+				if code, ok := dayMap[d]; ok {
+					mapped = append(mapped, code)
+				}
+			}
+			if len(mapped) > 0 {
+				dow = strings.Join(mapped, ",")
+			}
+		}
+		return fmt.Sprintf("%s %s * * %s", minute, hour, dow)
+	case "MONTHLY":
+		dom := "1"
+		if bm := parts["BYMONTHDAY"]; bm != "" {
+			dom = bm
+		}
+		return fmt.Sprintf("%s %s %s * *", minute, hour, dom)
+	default:
+		return "0 * * * *"
+	}
+}
+
+func cronToRRule(cronExpr string) string {
+	fields := strings.Fields(strings.TrimSpace(cronExpr))
+	if len(fields) != 5 {
+		return "FREQ=DAILY;BYHOUR=0;BYMINUTE=0"
+	}
+	min, hour, dom, _, dow := fields[0], fields[1], fields[2], fields[3], fields[4]
+	if hour == "*" {
+		if min == "*" {
+			return "FREQ=HOURLY;BYMINUTE=0"
+		}
+		return "FREQ=HOURLY;BYMINUTE=" + min
+	}
+	if dow != "*" {
+		rev := map[string]string{"0": "SU", "7": "SU", "1": "MO", "2": "TU", "3": "WE", "4": "TH", "5": "FR", "6": "SA"}
+		var days []string
+		for _, tok := range strings.Split(dow, ",") {
+			if d, ok := rev[strings.TrimSpace(tok)]; ok {
+				days = append(days, d)
+			}
+		}
+		if len(days) > 0 {
+			return fmt.Sprintf("FREQ=WEEKLY;BYDAY=%s;BYHOUR=%s;BYMINUTE=%s", strings.Join(days, ","), hour, min)
+		}
+	}
+	if dom != "*" {
+		return fmt.Sprintf("FREQ=MONTHLY;BYMONTHDAY=%s;BYHOUR=%s;BYMINUTE=%s", dom, hour, min)
+	}
+	return fmt.Sprintf("FREQ=DAILY;BYHOUR=%s;BYMINUTE=%s", hour, min)
+}
+
+func automationToDTO(a botsscheduler.Automation, meta automationUIMeta) map[string]any {
+	agentID := meta.AgentID
+	if agentID == "" {
+		agentID = "claude"
+	}
+	tz := a.Timezone
+	if tz == "" {
+		tz = "UTC"
+	}
+	rrule := meta.RRule
+	if rrule == "" {
+		rrule = cronToRRule(a.Cron)
+	}
+	createdAt := a.CreatedAt.UnixMilli()
+	if createdAt <= 0 {
+		createdAt = time.Now().UnixMilli()
+	}
+	updatedAt := a.UpdatedAt.UnixMilli()
+	if updatedAt <= 0 {
+		updatedAt = createdAt
+	}
+	dtstart := meta.Dtstart
+	if dtstart <= 0 {
+		dtstart = createdAt
+	}
+	nextRunAt := a.NextFireAt.UnixMilli()
+	if nextRunAt <= 0 {
+		nextRunAt = createdAt
+	}
+	wsMode := meta.WorkspaceMode
+	if wsMode == "" {
+		wsMode = "existing"
+	}
+	normRC := normalizeAutomationRunContext(meta.RunContext)
+	projectID := stripAutomationSelectorIDPrefix(botsAutoFirstNonEmpty(
+		stripAutomationSelectorIDPrefix(meta.ProjectID),
+		stripAutomationSelectorIDPrefix(meta.RepoID),
+		extractRunContextString(normRC, "projectId"),
+		extractRunContextString(normRC, "repoId"),
+	))
+	repoID := stripAutomationSelectorIDPrefix(botsAutoFirstNonEmpty(
+		stripAutomationSelectorIDPrefix(meta.RepoID),
+		extractRunContextString(normRC, "repoId"),
+		projectID,
+	))
+	workspaceID := stripAutomationSelectorIDPrefix(botsAutoFirstNonEmpty(
+		stripAutomationSelectorIDPrefix(meta.WorkspaceID),
+		extractRunContextString(normRC, "workspaceId"),
+		extractRunContextString(normRC, "workspace"),
+	))
+	var wsID any
+	if workspaceID != "" {
+		wsID = workspaceID
+	}
+	var baseBranch any
+	if meta.BaseBranch != "" {
+		baseBranch = meta.BaseBranch
+	}
+	grace := meta.MissedRunGraceMinutes
+	if grace <= 0 {
+		grace = 60
+	}
+	dto := map[string]any{
+		"id":                    a.ID,
+		"name":                  a.Name,
+		"botId":                 a.BotID,
+		"cron":                  a.Cron,
+		"trigger":               string(a.Trigger),
+		"prompt":                a.Prompt,
+		"precheck":              nil,
+		"agentId":               agentID,
+		"projectId":             projectID,
+		"executionTargetType":   "local",
+		"executionTargetId":     "local",
+		"schedulerOwner":        "remote_host_service",
+		"workspaceMode":         wsMode,
+		"workspaceId":           wsID,
+		"baseBranch":            baseBranch,
+		"reuseSession":          meta.ReuseSession,
+		"timezone":              tz,
+		"rrule":                 rrule,
+		"dtstart":               dtstart,
+		"enabled":               a.Enabled,
+		"nextRunAt":             nextRunAt,
+		"missedRunPolicy":       "run_once_within_grace",
+		"missedRunGraceMinutes": grace,
+		"createdAt":             createdAt,
+		"updatedAt":             updatedAt,
+	}
+	if repoID != "" {
+		dto["repoId"] = repoID
+	}
+	if len(normRC) > 0 {
+		dto["runContext"] = normRC
+	}
+	if !a.LastRunAt.IsZero() {
+		dto["lastRunAt"] = a.LastRunAt.UnixMilli()
+	}
+	if meta.CreationKey != "" {
+		dto["creationKey"] = meta.CreationKey
+	}
+	if meta.ExtraAgentArgs != "" {
+		dto["extraAgentArgs"] = meta.ExtraAgentArgs
+	}
+	if meta.SetupDecision != "" {
+		dto["setupDecision"] = meta.SetupDecision
+	}
+	if meta.SetupChoice != "" {
+		dto["setupChoice"] = meta.SetupChoice
+	}
+	if meta.SetupTrustHash != "" {
+		dto["setupTrustHash"] = meta.SetupTrustHash
+	}
+	return dto
+}
+
+func automationRunToDTO(r botsscheduler.RunRecord) map[string]any {
+	started := r.StartedAt.UnixMilli()
+	if started <= 0 {
+		started = time.Now().UnixMilli()
+	}
+	status := "completed"
+	if !r.Success {
+		status = "dispatch_failed"
+	}
+	var finished any
+	if !r.FinishedAt.IsZero() {
+		finished = r.FinishedAt.UnixMilli()
+	} else if status == "completed" {
+		finished = started
+	}
+	trigger := "scheduled"
+	if r.Trigger == botsscheduler.TriggerManual {
+		trigger = "manual"
+	}
+	var errVal any
+	if r.Error != "" {
+		errVal = r.Error
+	}
+	return map[string]any{
+		"id":                r.ID,
+		"automationId":      r.AutomationID,
+		"title":             r.AutomationID,
+		"scheduledFor":      started,
+		"status":            status,
+		"trigger":           trigger,
+		"workspaceId":       nil,
+		"sessionKind":       "chat",
+		"chatSessionId":     nil,
+		"terminalSessionId": nil,
+		"terminalPaneKey":   nil,
+		"terminalPtyId":     nil,
+		"outputSnapshot":    nil,
+		"precheckResult":    nil,
+		"usage":             nil,
+		"error":             errVal,
+		"startedAt":         started,
+		"dispatchedAt":      started,
+		"finishedAt":        finished,
+		"createdAt":         started,
+	}
+}
+
+func automationWithTopLevel(dto map[string]any) map[string]any {
+	out := make(map[string]any, len(dto)+1)
+	for k, v := range dto {
+		out[k] = v
+	}
+	out["automation"] = dto
+	return out
+}
+
+func automationRunWithTopLevel(dto map[string]any) map[string]any {
+	out := make(map[string]any, len(dto)+1)
+	for k, v := range dto {
+		out[k] = v
+	}
+	out["run"] = dto
+	return out
+}
 
 type phoneHostRecord struct {
 	HostID      string `json:"hostId"`
@@ -841,84 +1558,411 @@ type botComposioState struct {
 // =====================================================================
 
 func (d *Daemon) registerAutomationDomainMethods(r *rpc.Router, st *botsAutoState) {
-	r.Register("automation.list", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		return map[string]any{"automations": d.botScheduler.List()}, nil
+	r.Register("automation.list", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
+		var p struct {
+			Selector *struct {
+				Kind string `json:"kind"`
+			} `json:"selector"`
+		}
+		if len(params) > 0 && string(params) != "null" {
+			_ = json.Unmarshal(params, &p)
+		}
+		if p.Selector != nil && p.Selector.Kind != "" && p.Selector.Kind != "self" {
+			return map[string]any{
+				"automations": []map[string]any{},
+				"items":       []map[string]any{},
+				"orphanCount": 0,
+			}, nil
+		}
+		raw := d.botScheduler.List()
+		autos := make([]map[string]any, 0, len(raw))
+		items := make([]map[string]any, 0, len(raw))
+		for _, a := range raw {
+			autos = append(autos, automationToDTO(a, st.getAutoMeta(a.ID)))
+			items = append(items, map[string]any{
+				"automationId": a.ID,
+				"selector":     map[string]any{"kind": "self"},
+			})
+		}
+		return map[string]any{
+			"automations": autos,
+			"items":       items,
+			"orphanCount": 0,
+		}, nil
 	})
 	r.Register("automation.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		var a botsscheduler.Automation
-		if err := decodeParams(params, &a); err != nil {
+		d.hydrateBotsAutoState(ctx, st)
+		var p struct {
+			botsscheduler.Automation
+			AgentID               string                       `json:"agentId"`
+			RRule                 string                       `json:"rrule"`
+			Dtstart               int64                        `json:"dtstart"`
+			Repo                  string                       `json:"repo"`
+			RepoID                string                       `json:"repoId"`
+			ProjectID             string                       `json:"projectId"`
+			Workspace             string                       `json:"workspace"`
+			WorkspaceID           string                       `json:"workspaceId"`
+			RunContext            map[string]any               `json:"runContext"`
+			WorkspaceMode         string                       `json:"workspaceMode"`
+			BaseBranch            string                       `json:"baseBranch"`
+			ReuseSession          bool                         `json:"reuseSession"`
+			MissedRunGraceMinutes int                          `json:"missedRunGraceMinutes"`
+			CreationKey           string                       `json:"creationKey"`
+			IdempotencyKey        string                       `json:"idempotencyKey"`
+			ExtraAgentArgs        string                       `json:"extraAgentArgs"`
+			SetupDecision         string                       `json:"setupDecision"`
+			SetupChoice           string                       `json:"setupChoice"`
+			SetupTrustHash        string                       `json:"setupTrustHash"`
+			ExpectedOwner         *automationOwnerPrecondition `json:"expectedOwner"`
+			Destination           *automationOwnerPrecondition `json:"destination"`
+			Enabled               *bool                        `json:"enabled"`
+		}
+		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		if err := validateAutomationOwnerFence(p.ExpectedOwner); err != nil {
+			return nil, err
+		}
+		if err := validateAutomationOwnerFence(p.Destination); err != nil {
+			return nil, err
+		}
+		creationKey := botsAutoFirstNonEmpty(p.CreationKey, p.IdempotencyKey)
+		if creationKey != "" {
+			var existingID string
+			st.mu.Lock()
+			for id, m := range st.autoMeta {
+				if m != nil && m.CreationKey == creationKey {
+					existingID = id
+					break
+				}
+			}
+			st.mu.Unlock()
+			if existingID != "" {
+				if existing, err := d.botScheduler.Get(existingID); err == nil {
+					return automationWithTopLevel(automationToDTO(existing, st.getAutoMeta(existingID))), nil
+				}
+			}
+		}
+		a := p.Automation
 		if strings.TrimSpace(a.ID) == "" {
 			a.ID = st.nextID("auto")
 		}
+		if p.Enabled != nil {
+			a.Enabled = *p.Enabled
+		} else if p.RRule != "" {
+			a.Enabled = true
+		}
+		if strings.TrimSpace(a.Cron) == "" && strings.TrimSpace(p.RRule) != "" {
+			a.Cron = rruleToCron(p.RRule)
+		}
 		if a.Trigger == "" {
-			a.Trigger = botsscheduler.TriggerCron
+			if strings.TrimSpace(a.Cron) != "" {
+				a.Trigger = botsscheduler.TriggerCron
+			} else {
+				a.Trigger = botsscheduler.TriggerManual
+			}
 		}
 		created, err := d.botScheduler.Create(ctx, a)
 		if err != nil {
 			return nil, err
 		}
+		var rc map[string]any
+		if p.RunContext != nil {
+			rc = normalizeAutomationRunContext(p.RunContext)
+		}
+		projectID := stripAutomationSelectorIDPrefix(botsAutoFirstNonEmpty(
+			stripAutomationSelectorIDPrefix(p.ProjectID),
+			stripAutomationSelectorIDPrefix(p.Repo),
+			stripAutomationSelectorIDPrefix(p.RepoID),
+			extractRunContextString(rc, "projectId"),
+			extractRunContextString(rc, "repoId"),
+		))
+		repoID := stripAutomationSelectorIDPrefix(botsAutoFirstNonEmpty(
+			stripAutomationSelectorIDPrefix(p.RepoID),
+			stripAutomationSelectorIDPrefix(p.Repo),
+			extractRunContextString(rc, "repoId"),
+			projectID,
+		))
+		workspaceID := stripAutomationSelectorIDPrefix(botsAutoFirstNonEmpty(
+			stripAutomationSelectorIDPrefix(p.WorkspaceID),
+			stripAutomationSelectorIDPrefix(p.Workspace),
+			extractRunContextString(rc, "workspaceId"),
+			extractRunContextString(rc, "workspace"),
+		))
+		meta := &automationUIMeta{
+			AgentID:               p.AgentID,
+			RRule:                 p.RRule,
+			Dtstart:               p.Dtstart,
+			WorkspaceMode:         p.WorkspaceMode,
+			WorkspaceID:           workspaceID,
+			BaseBranch:            p.BaseBranch,
+			ProjectID:             projectID,
+			RepoID:                repoID,
+			RunContext:            rc,
+			ReuseSession:          p.ReuseSession,
+			MissedRunGraceMinutes: p.MissedRunGraceMinutes,
+			CreationKey:           creationKey,
+			ExtraAgentArgs:        p.ExtraAgentArgs,
+			SetupDecision:         p.SetupDecision,
+			SetupChoice:           p.SetupChoice,
+			SetupTrustHash:        p.SetupTrustHash,
+		}
+		st.mu.Lock()
+		st.autoMeta[created.ID] = meta
+		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		d.recordBotNotice(created.BotID, botschanges.NoticeDispatch, "automation.create", []string{"automation:" + created.ID}, nil)
-		return created, nil
+		return automationWithTopLevel(automationToDTO(created, *meta)), nil
 	})
-	r.Register("automation.show", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("automation.show", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
-			ID string `json:"id"`
+			ID            string                       `json:"id"`
+			ExpectedOwner *automationOwnerPrecondition `json:"expectedOwner"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return d.botScheduler.Get(p.ID)
+		if err := validateAutomationOwnerFence(p.ExpectedOwner); err != nil {
+			return nil, err
+		}
+		a, err := d.botScheduler.Get(p.ID)
+		if err != nil {
+			return nil, err
+		}
+		out := automationWithTopLevel(automationToDTO(a, st.getAutoMeta(a.ID)))
+		out["owner"] = map[string]any{"selector": map[string]any{"kind": "self"}}
+		return out, nil
 	})
 	r.Register("automation.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		var a botsscheduler.Automation
-		if err := decodeParams(params, &a); err != nil {
+		d.hydrateBotsAutoState(ctx, st)
+		var env struct {
+			botsscheduler.Automation
+			ExpectedOwner *automationOwnerPrecondition `json:"expectedOwner"`
+			Destination   *automationOwnerPrecondition `json:"destination"`
+			Updates       *struct {
+				Name                  *string `json:"name"`
+				Prompt                *string `json:"prompt"`
+				AgentID               *string `json:"agentId"`
+				ExtraAgentArgs        *string `json:"extraAgentArgs"`
+				SetupDecision         *string `json:"setupDecision"`
+				SetupChoice           *string `json:"setupChoice"`
+				SetupTrustHash        *string `json:"setupTrustHash"`
+				RRule                 *string `json:"rrule"`
+				Cron                  *string `json:"cron"`
+				Timezone              *string `json:"timezone"`
+				Dtstart               *int64  `json:"dtstart"`
+				Enabled               *bool   `json:"enabled"`
+				Workspace             *string         `json:"workspace"`
+				WorkspaceID           *string         `json:"workspaceId"`
+				WorkspaceMode         *string         `json:"workspaceMode"`
+				BaseBranch            *string         `json:"baseBranch"`
+				Repo                  *string         `json:"repo"`
+				RepoID                *string         `json:"repoId"`
+				ProjectID             *string         `json:"projectId"`
+				RunContext            json.RawMessage `json:"runContext"`
+				ReuseSession          *bool   `json:"reuseSession"`
+				MissedRunGraceMinutes *int    `json:"missedRunGraceMinutes"`
+			} `json:"updates"`
+		}
+		if err := decodeParams(params, &env); err != nil {
 			return nil, err
+		}
+		if err := validateAutomationOwnerFence(env.ExpectedOwner); err != nil {
+			return nil, err
+		}
+		if err := validateAutomationOwnerFence(env.Destination); err != nil {
+			return nil, err
+		}
+		a := env.Automation
+		meta := st.getAutoMeta(a.ID)
+		if env.Updates != nil {
+			existing, err := d.botScheduler.Get(a.ID)
+			if err != nil {
+				return nil, err
+			}
+			a = existing
+			u := env.Updates
+			if u.Name != nil {
+				a.Name = *u.Name
+			}
+			if u.Prompt != nil {
+				a.Prompt = *u.Prompt
+			}
+			if u.Timezone != nil {
+				a.Timezone = *u.Timezone
+			}
+			if u.Enabled != nil {
+				a.Enabled = *u.Enabled
+			}
+			if u.Cron != nil {
+				a.Cron = *u.Cron
+			}
+			if u.RRule != nil {
+				meta.RRule = *u.RRule
+				if u.Cron == nil {
+					a.Cron = rruleToCron(*u.RRule)
+				}
+			}
+			if u.AgentID != nil {
+				meta.AgentID = *u.AgentID
+			}
+			if u.ExtraAgentArgs != nil {
+				meta.ExtraAgentArgs = *u.ExtraAgentArgs
+			}
+			if u.SetupDecision != nil {
+				meta.SetupDecision = *u.SetupDecision
+			}
+			if u.SetupChoice != nil {
+				meta.SetupChoice = *u.SetupChoice
+			}
+			if u.SetupTrustHash != nil {
+				meta.SetupTrustHash = *u.SetupTrustHash
+			}
+			if u.Dtstart != nil {
+				meta.Dtstart = *u.Dtstart
+			}
+			if len(u.RunContext) > 0 {
+				trimmedRC := strings.TrimSpace(string(u.RunContext))
+				if trimmedRC == "null" {
+					meta.RunContext = nil
+				} else {
+					var rc map[string]any
+					if err := json.Unmarshal(u.RunContext, &rc); err != nil || rc == nil {
+						return nil, fmt.Errorf("%w: invalid runContext", contracts.ErrInvalidParams)
+					}
+					rc = normalizeAutomationRunContext(rc)
+					meta.RunContext = rc
+					if u.ProjectID == nil && u.Repo == nil && u.RepoID == nil {
+						if v := botsAutoFirstNonEmpty(extractRunContextString(rc, "projectId"), extractRunContextString(rc, "repoId")); v != "" {
+							meta.ProjectID = v
+						}
+					}
+					if u.RepoID == nil && u.Repo == nil {
+						if v := extractRunContextString(rc, "repoId"); v != "" {
+							meta.RepoID = v
+						}
+					}
+					if u.WorkspaceID == nil && u.Workspace == nil {
+						if v := botsAutoFirstNonEmpty(extractRunContextString(rc, "workspaceId"), extractRunContextString(rc, "workspace")); v != "" {
+							meta.WorkspaceID = v
+						}
+					}
+				}
+			}
+			if u.Workspace != nil {
+				meta.WorkspaceID = stripAutomationSelectorIDPrefix(*u.Workspace)
+			}
+			if u.WorkspaceID != nil {
+				meta.WorkspaceID = stripAutomationSelectorIDPrefix(*u.WorkspaceID)
+			}
+			if u.WorkspaceMode != nil {
+				meta.WorkspaceMode = *u.WorkspaceMode
+			}
+			if u.BaseBranch != nil {
+				meta.BaseBranch = *u.BaseBranch
+			}
+			if u.Repo != nil {
+				strippedRepo := stripAutomationSelectorIDPrefix(*u.Repo)
+				meta.ProjectID = strippedRepo
+				if u.RepoID == nil {
+					meta.RepoID = strippedRepo
+				}
+			}
+			if u.RepoID != nil {
+				strippedRepoID := stripAutomationSelectorIDPrefix(*u.RepoID)
+				meta.RepoID = strippedRepoID
+				if u.ProjectID == nil && u.Repo == nil {
+					meta.ProjectID = strippedRepoID
+				}
+			}
+			if u.ProjectID != nil {
+				meta.ProjectID = stripAutomationSelectorIDPrefix(*u.ProjectID)
+			}
+			if u.ReuseSession != nil {
+				meta.ReuseSession = *u.ReuseSession
+			}
+			if u.MissedRunGraceMinutes != nil {
+				meta.MissedRunGraceMinutes = *u.MissedRunGraceMinutes
+			}
 		}
 		updated, err := d.botScheduler.Update(ctx, a)
 		if err != nil {
 			return nil, err
 		}
+		st.mu.Lock()
+		cp := meta
+		if meta.RunContext != nil {
+			cp.RunContext = botsAutoCloneMapAny(meta.RunContext)
+		}
+		st.autoMeta[updated.ID] = &cp
+		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		d.recordBotNotice(updated.BotID, botschanges.NoticeDispatch, "automation.update", []string{"automation:" + updated.ID}, nil)
-		return updated, nil
+		return automationWithTopLevel(automationToDTO(updated, meta)), nil
 	})
 	r.Register("automation.delete", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID string `json:"id"`
+			ID            string                       `json:"id"`
+			ExpectedOwner *automationOwnerPrecondition `json:"expectedOwner"`
 		}
 		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if err := validateAutomationOwnerFence(p.ExpectedOwner); err != nil {
 			return nil, err
 		}
 		if err := d.botScheduler.Delete(ctx, p.ID); err != nil {
 			return nil, err
 		}
+		st.mu.Lock()
+		delete(st.autoMeta, p.ID)
+		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return map[string]any{"ok": true, "id": p.ID}, nil
 	})
 	r.Register("automation.runs", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID string `json:"id"`
+			ID           string `json:"id"`
+			AutomationID string `json:"automationId"`
+			RunID        string `json:"runId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.ID) != "" {
-			return map[string]any{"runs": d.botScheduler.History(p.ID)}, nil
+		autoID := botsAutoFirstNonEmpty(p.ID, p.AutomationID)
+		var records []botsscheduler.RunRecord
+		if autoID != "" {
+			records = d.botScheduler.History(autoID)
+		} else {
+			for _, auto := range d.botScheduler.List() {
+				records = append(records, d.botScheduler.History(auto.ID)...)
+			}
 		}
-		var all []botsscheduler.RunRecord
-		for _, auto := range d.botScheduler.List() {
-			all = append(all, d.botScheduler.History(auto.ID)...)
+		if p.RunID != "" {
+			for _, rec := range records {
+				if rec.ID == p.RunID {
+					return map[string]any{"run": automationRunToDTO(rec)}, nil
+				}
+			}
+			return map[string]any{}, nil
 		}
-		if all == nil {
-			all = []botsscheduler.RunRecord{}
+		runs := make([]map[string]any, 0, len(records))
+		for _, rec := range records {
+			runs = append(runs, automationRunToDTO(rec))
 		}
-		return map[string]any{"runs": all}, nil
+		return map[string]any{"runs": runs, "nextCursor": nil}, nil
 	})
 	r.Register("automation.runNow", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID string `json:"id"`
+			ID            string                       `json:"id"`
+			ExpectedOwner *automationOwnerPrecondition `json:"expectedOwner"`
 		}
 		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if err := validateAutomationOwnerFence(p.ExpectedOwner); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(p.ID) == "" {
@@ -938,19 +1982,24 @@ func (d *Daemon) registerAutomationDomainMethods(r *rpc.Router, st *botsAutoStat
 		if err != nil {
 			return nil, err
 		}
-		return rec, nil
+		return automationRunWithTopLevel(automationRunToDTO(rec)), nil
 	})
 	r.Register("automation.cancelRun", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID    string `json:"id"`
-			RunID string `json:"runId"`
+			ID            string                       `json:"id"`
+			AutomationID  string                       `json:"automationId"`
+			RunID         string                       `json:"runId"`
+			ExpectedOwner *automationOwnerPrecondition `json:"expectedOwner"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		key := botsAutoFirstNonEmpty(p.ID, p.RunID)
+		if err := validateAutomationOwnerFence(p.ExpectedOwner); err != nil {
+			return nil, err
+		}
+		key := botsAutoFirstNonEmpty(p.ID, p.AutomationID, p.RunID)
 		if key == "" {
-			return nil, fmt.Errorf("%w: id or runId is required", contracts.ErrInvalidParams)
+			return nil, fmt.Errorf("%w: id, automationId, or runId is required", contracts.ErrInvalidParams)
 		}
 		st.mu.Lock()
 		cancel, ok := st.activeRuns[key]
@@ -1155,42 +2204,220 @@ func (d *Daemon) registerBotShareDomainMethods(r *rpc.Router, st *botsAutoState)
 // =====================================================================
 
 func (d *Daemon) registerBotsCoreMethods(r *rpc.Router, st *botsAutoState) {
-	r.Register("bots.list", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		return map[string]any{"bots": d.botEngine.List()}, nil
-	})
-	r.Register("bots.roster", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		list := d.botEngine.List()
-		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-		return map[string]any{"bots": list, "count": len(list)}, nil
-	})
-	r.Register("bots.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		var b botsengine.Bot
-		if err := decodeParams(params, &b); err != nil {
-			return nil, err
+	r.Register("bots.list", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
+		raw := d.botEngine.List()
+		dtos := make([]map[string]any, 0, len(raw))
+		for _, b := range raw {
+			meta := st.getBotMeta(b.ID)
+			folder := botFolderSlug(meta.Folder, b.ID, b.Name)
+			sortOrder := 0
+			if meta.SidebarOrder != nil {
+				sortOrder = *meta.SidebarOrder
+			}
+			d.ensureBotFolderWorkspace(ctx, r, st, b.Name, folder, b.CreatedAt.UnixMilli(), b.UpdatedAt.UnixMilli(), sortOrder)
+			dtos = append(dtos, botToDTO(b, meta))
 		}
-		if strings.TrimSpace(b.ID) == "" {
-			b.ID = st.nextID("bot")
-		}
-		return d.botEngine.Create(ctx, b)
+		return map[string]any{
+			"bots":        dtos,
+			"botsEnabled": true,
+			"botSidebarView": map[string]any{
+				"sortBy":              "manual",
+				"hidePausedBots":      false,
+				"hideSleepingBots":    false,
+				"hideSharedBots":      false,
+				"hidePoppedOutBots":   false,
+				"hideSleepingWorkers": false,
+			},
+			"botSidebarFolders": map[string]any{"folders": []any{}},
+			"threadReplies":     false,
+			"githubEvents2":     false,
+			"githubWorkflows":   false,
+			"githubCiFinished":  false,
+			"signInServer":      nil,
+		}, nil
 	})
-	r.Register("bots.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		var b botsengine.Bot
-		if err := decodeParams(params, &b); err != nil {
-			return nil, err
-		}
-		return d.botEngine.Update(ctx, b)
-	})
-	r.Register("bots.delete", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.get", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
-			ID string `json:"id"`
+			ID    string `json:"id"`
+			BotID string `json:"botId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if err := d.botEngine.Delete(ctx, p.ID); err != nil {
+		id := botsAutoFirstNonEmpty(p.ID, p.BotID)
+		if id == "" {
+			return nil, fmt.Errorf("%w: id or botId is required", contracts.ErrInvalidParams)
+		}
+		b, err := d.botEngine.Get(id)
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "id": p.ID}, nil
+		return botResponseWithTopLevel(botToDTO(b, st.getBotMeta(b.ID))), nil
+	})
+	r.Register("bots.roster", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
+		raw := d.botEngine.List()
+		sort.Slice(raw, func(i, j int) bool { return raw[i].Name < raw[j].Name })
+		dtos := make([]map[string]any, 0, len(raw))
+		for _, b := range raw {
+			dtos = append(dtos, botToDTO(b, st.getBotMeta(b.ID)))
+		}
+		return map[string]any{"bots": dtos, "count": len(dtos)}, nil
+	})
+	r.Register("bots.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
+		var p struct {
+			botsengine.Bot
+			Avatar         *string `json:"avatar"`
+			AvatarColor    *string `json:"avatarColor"`
+			AvatarOutfit   *string `json:"avatarOutfit"`
+			PermissionMode string  `json:"permissionMode"`
+			ProjectID      string  `json:"projectId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		b := p.Bot
+		if strings.TrimSpace(b.ID) == "" {
+			b.ID = st.nextID("bot")
+		}
+		if strings.TrimSpace(b.Name) == "" {
+			b.Name = "Bot"
+		}
+		if strings.TrimSpace(b.Agent) == "" {
+			b.Agent = "claude"
+		}
+		created, err := d.botEngine.Create(ctx, b)
+		if err != nil {
+			return nil, err
+		}
+		meta := &botUIMeta{
+			Folder:         botFolderSlug(created.ID, created.Name),
+			Avatar:         p.Avatar,
+			AvatarColor:    p.AvatarColor,
+			AvatarOutfit:   p.AvatarOutfit,
+			PermissionMode: p.PermissionMode,
+			ProjectID:      p.ProjectID,
+		}
+		st.mu.Lock()
+		st.botMeta[created.ID] = meta
+		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
+		d.ensureBotFolderWorkspace(ctx, r, st, created.Name, meta.Folder, created.CreatedAt.UnixMilli(), created.UpdatedAt.UnixMilli(), 0)
+		return botResponseWithTopLevel(botToDTO(created, *meta)), nil
+	})
+	r.Register("bots.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
+		var env struct {
+			botsengine.Bot
+			BotID   string `json:"botId"`
+			Updates *struct {
+				Name           *string              `json:"name"`
+				Agent          *string              `json:"agent"`
+				Avatar         *string              `json:"avatar"`
+				AvatarColor    *string              `json:"avatarColor"`
+				AvatarOutfit   *string              `json:"avatarOutfit"`
+				Paused         *bool                `json:"paused"`
+				PermissionMode *string              `json:"permissionMode"`
+				SidebarOrder   *int                 `json:"sidebarOrder"`
+				Notifications  *botNotificationsDTO `json:"notifications"`
+				Members        []map[string]any     `json:"members"`
+				ProjectID      *string              `json:"projectId"`
+				SkillProjects  []string             `json:"skillProjects"`
+			} `json:"updates"`
+		}
+		if err := decodeParams(params, &env); err != nil {
+			return nil, err
+		}
+		id := botsAutoFirstNonEmpty(env.ID, env.BotID)
+		b := env.Bot
+		b.ID = id
+		meta := st.getBotMeta(id)
+		if env.Updates != nil {
+			existing, err := d.botEngine.Get(id)
+			if err != nil {
+				return nil, err
+			}
+			b = existing
+			u := env.Updates
+			if u.Name != nil {
+				b.Name = *u.Name
+			}
+			if u.Agent != nil {
+				b.Agent = *u.Agent
+			}
+			if u.Avatar != nil {
+				v := *u.Avatar
+				meta.Avatar = &v
+			}
+			if u.AvatarColor != nil {
+				v := *u.AvatarColor
+				meta.AvatarColor = &v
+			}
+			if u.AvatarOutfit != nil {
+				v := *u.AvatarOutfit
+				meta.AvatarOutfit = &v
+			}
+			if u.Paused != nil {
+				meta.Paused = *u.Paused
+			}
+			if u.PermissionMode != nil {
+				meta.PermissionMode = *u.PermissionMode
+			}
+			if u.SidebarOrder != nil {
+				v := *u.SidebarOrder
+				meta.SidebarOrder = &v
+			}
+			if u.Notifications != nil {
+				nc := *u.Notifications
+				meta.Notifications = &nc
+			}
+			if u.Members != nil {
+				meta.Members = append([]map[string]any(nil), u.Members...)
+			}
+			if u.ProjectID != nil {
+				meta.ProjectID = *u.ProjectID
+			}
+			if u.SkillProjects != nil {
+				meta.SkillProjects = append([]string(nil), u.SkillProjects...)
+			}
+		}
+		updated, err := d.botEngine.Update(ctx, b)
+		if err != nil {
+			return nil, err
+		}
+		if meta.Folder == "" {
+			meta.Folder = botFolderSlug(updated.ID, updated.Name)
+		}
+		st.mu.Lock()
+		cp := meta
+		st.botMeta[updated.ID] = &cp
+		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
+		return botResponseWithTopLevel(botToDTO(updated, meta)), nil
+	})
+	r.Register("bots.delete", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID    string `json:"id"`
+			BotID string `json:"botId"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := botsAutoFirstNonEmpty(p.ID, p.BotID)
+		meta := st.getBotMeta(id)
+		folder := botFolderSlug(meta.Folder, id)
+		if err := d.botEngine.Delete(ctx, id); err != nil {
+			return nil, err
+		}
+		st.mu.Lock()
+		delete(st.botMeta, id)
+		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
+		d.deleteBotFolderWorkspace(ctx, r, st, folder)
+		return map[string]any{"ok": true, "id": id, "botId": id}, nil
 	})
 	r.Register("bots.agentChoices", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
 		var choices []any
@@ -1223,7 +2450,16 @@ func (d *Daemon) registerBotsCoreMethods(r *rpc.Router, st *botsAutoState) {
 		if notices == nil {
 			notices = []botschanges.ChangeNotice{}
 		}
-		return map[string]any{"activity": notices}, nil
+		return map[string]any{
+			"activity": map[string]any{
+				"workers":     []any{},
+				"inProgress":  []any{},
+				"completed":   []any{},
+				"automations": []any{},
+				"waits":       []any{},
+			},
+			"notices": notices,
+		}, nil
 	})
 	r.Register("bots.asks", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
 		st.mu.Lock()
@@ -2262,7 +3498,28 @@ func (d *Daemon) registerBotsItemMethods(r *rpc.Router, st *botsAutoState) {
 		}
 		st.mu.Unlock()
 		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-		return map[string]any{"items": out}, nil
+		counts := map[string]int{
+			"open":       0,
+			"inProgress": 0,
+			"needsYou":   0,
+			"done":       0,
+			"canceled":   0,
+		}
+		for _, it := range out {
+			switch it.Status {
+			case "done":
+				counts["done"]++
+			case "canceled", "cancelled":
+				counts["canceled"]++
+			case "in_progress", "inProgress":
+				counts["inProgress"]++
+			case "needs_you", "needsYou":
+				counts["needsYou"]++
+			default:
+				counts["open"]++
+			}
+		}
+		return map[string]any{"items": out, "counts": counts}, nil
 	})
 	r.Register("bots.items.show", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -2398,7 +3655,28 @@ func (d *Daemon) registerBotsItemMethods(r *rpc.Router, st *botsAutoState) {
 		}
 		st.mu.Unlock()
 		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-		return map[string]any{"items": out}, nil
+		counts := map[string]int{
+			"open":       0,
+			"inProgress": 0,
+			"needsYou":   0,
+			"done":       0,
+			"canceled":   0,
+		}
+		for _, it := range out {
+			switch it.Status {
+			case "done":
+				counts["done"]++
+			case "canceled", "cancelled":
+				counts["canceled"]++
+			case "in_progress", "inProgress":
+				counts["inProgress"]++
+			case "needs_you", "needsYou":
+				counts["needsYou"]++
+			default:
+				counts["open"]++
+			}
+		}
+		return map[string]any{"items": out, "counts": counts}, nil
 	})
 	r.Register("bots.items.owner.show", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {

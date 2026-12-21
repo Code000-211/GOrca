@@ -263,6 +263,63 @@ func TestFacadeRemoteExtWorkflows(t *testing.T) {
 	callExtOK(t, ctx, r, "mcpServers.remove", map[string]any{"name": "srv3"})
 	callExtOK(t, ctx, r, "mcpServers.remove", map[string]any{"name": "srv1"})
 
+	// Verify upstream DTO contract for mcpServers.{add,list,discover,details,remove}.
+	addedConfig := callExtOK(t, ctx, r, "mcpServers.add", map[string]any{
+		"config": map[string]any{
+			"name":      "upstream-srv",
+			"command":   "",
+			"args":      []string{},
+			"env":       []map[string]any{{"key": "API_TOKEN", "value": "secret-123"}},
+		},
+		"workspaces": map[string]any{
+			"later": false,
+			"on":    []string{"repo-1"},
+			"off":   []string{},
+		},
+	})
+	srvView, ok := addedConfig["server"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected server view object, got %+v", addedConfig)
+	}
+	srvID, _ := srvView["id"].(string)
+	if len(srvID) < 8 || srvView["name"] != "upstream-srv" || srvView["transport"] != "command" || srvView["remote"] != false {
+		t.Fatalf("unexpected McpServerView from mcpServers.add: %+v", srvView)
+	}
+	if _, ok := srvView["agentsOff"].([]any); !ok {
+		t.Fatalf("expected agentsOff array, got %+v", srvView["agentsOff"])
+	}
+	wsObj, ok := srvView["workspaces"].(map[string]any)
+	if !ok || wsObj["later"] != false {
+		t.Fatalf("expected workspaces object, got %+v", srvView["workspaces"])
+	}
+	listRes := callExtOK(t, ctx, r, "mcpServers.list", nil)
+	if listServers, ok := listRes["servers"].([]any); !ok || len(listServers) == 0 {
+		t.Fatalf("expected non-empty McpServerView[] in mcpServers.list, got %+v", listRes["servers"])
+	}
+	agentFiles, ok := listRes["agentFiles"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected agentFiles map in mcpServers.list, got %+v", listRes["agentFiles"])
+	}
+	for _, k := range []string{"grok", "cursor", "droid", "antigravity"} {
+		if _, has := agentFiles[k].(bool); !has {
+			t.Fatalf("expected boolean agentFiles[%q], got %+v", k, agentFiles)
+		}
+	}
+	discRes := callExtOK(t, ctx, r, "mcpServers.discover", nil)
+	if discServers, ok := discRes["servers"].([]any); !ok || discServers == nil {
+		t.Fatalf("expected non-nil servers array in mcpServers.discover, got %+v", discRes)
+	}
+	detByID := callExtOK(t, ctx, r, "mcpServers.details", map[string]any{"id": srvID})
+	if detByID["id"] != srvID {
+		t.Fatalf("expected details id=%s, got %+v", srvID, detByID)
+	}
+	if ver, _ := detByID["version"].(string); len(ver) != 64 {
+		t.Fatalf("expected 64-char sha256 version in details, got %q", ver)
+	}
+	callExtOK(t, ctx, r, "mcpServers.agentFiles.allow", map[string]any{"agent": "grok", "allowed": true})
+	callExtOK(t, ctx, r, "mcpServers.setSharedProcess", map[string]any{"id": srvID, "enabled": true})
+	callExtOK(t, ctx, r, "mcpServers.remove", map[string]any{"id": srvID})
+
 	// --- skills (18) ---
 	skillSrc := filepath.Join(t.TempDir(), "hello-skill")
 	if err := os.MkdirAll(skillSrc, 0o700); err != nil {
@@ -340,10 +397,32 @@ func TestFacadeRemoteExtWorkflows(t *testing.T) {
 
 	// --- host (8) ---
 	callExtOK(t, ctx, r, "host.platform", nil)
-	callExtOK(t, ctx, r, "host.pwsh.isAvailable", nil)
-	callExtOK(t, ctx, r, "host.gitBash.isAvailable", nil)
-	callExtOK(t, ctx, r, "host.wsl.isAvailable", nil)
-	callExtOK(t, ctx, r, "host.wsl.listDistros", nil)
+	for _, m := range []string{"host.pwsh.isAvailable", "host.gitBash.isAvailable", "host.wsl.isAvailable"} {
+		resp := r.HandleRPC(ctx, contracts.RPCRequest{ID: "rext-" + m, Method: m})
+		if resp.OK == nil || !*resp.OK {
+			t.Fatalf("rpc %s failed: %+v", m, resp.Error)
+		}
+		var avail bool
+		if err := json.Unmarshal(resp.Result, &avail); err != nil {
+			t.Fatalf("rpc %s must return bare bool, got %s (%v)", m, string(resp.Result), err)
+		}
+		if m == "host.wsl.isAvailable" && avail {
+			t.Fatalf("expected host.wsl.isAvailable == false, got true")
+		}
+	}
+	{
+		resp := r.HandleRPC(ctx, contracts.RPCRequest{ID: "rext-host.wsl.listDistros", Method: "host.wsl.listDistros"})
+		if resp.OK == nil || !*resp.OK {
+			t.Fatalf("rpc host.wsl.listDistros failed: %+v", resp.Error)
+		}
+		if strings.TrimSpace(string(resp.Result)) != "[]" {
+			t.Fatalf("expected bare [] from host.wsl.listDistros, got %s", string(resp.Result))
+		}
+		var distros []string
+		if err := json.Unmarshal(resp.Result, &distros); err != nil || distros == nil {
+			t.Fatalf("expected non-nil []string from host.wsl.listDistros, got %s (%v)", string(resp.Result), err)
+		}
+	}
 	callExtOK(t, ctx, r, "host.peerDesktops", nil)
 	callExtOK(t, ctx, r, "host.declareAccount", map[string]any{"accountId": "acc-1", "provider": "claude"})
 	callExtOK(t, ctx, r, "host.declareClient", map[string]any{"clientId": "cli-1", "capabilities": []string{"v3"}})
@@ -686,5 +765,515 @@ func TestFacadeRemoteExtRelayConnectedTruthful(t *testing.T) {
 	peers := callExtOK(t, ctx, r, "host.peerDesktops", nil)
 	if conn, ok := peers["relayConnected"].(bool); !ok || conn {
 		t.Fatalf("expected host.peerDesktops relayConnected=false, got %+v", peers)
+	}
+}
+
+func TestFacadeRemoteExtBundledSkillsNonNullPlanAndInstallResult(t *testing.T) {
+	_, r, ctx := newRemoteExtTestDaemon(t)
+
+	// Empty plan must still return non-nil skills[], targets[], scope, homeDirectory, and 64-hex planDigest.
+	plan := callExtOK(t, ctx, r, "skills.planBundledOrca", map[string]any{})
+	if plan["scope"] != "global" {
+		t.Fatalf("expected scope=global, got %+v", plan["scope"])
+	}
+	if _, ok := plan["homeDirectory"].(string); !ok {
+		t.Fatalf("expected homeDirectory string, got %+v", plan["homeDirectory"])
+	}
+	digest, ok := plan["planDigest"].(string)
+	if !ok || len(digest) != 64 {
+		t.Fatalf("expected 64-char sha256 planDigest, got %+v", plan["planDigest"])
+	}
+	skillsList, ok := plan["skills"].([]any)
+	if !ok || skillsList == nil {
+		t.Fatalf("expected non-nil skills array in planBundledOrca, got %#v", plan["skills"])
+	}
+	targets, ok := plan["targets"].([]any)
+	if !ok || targets == nil {
+		t.Fatalf("expected non-nil targets array in planBundledOrca, got %#v", plan["targets"])
+	}
+
+	// Execute with no names returns non-nil empty skills[].
+	execEmpty := callExtOK(t, ctx, r, "skills.executeBundledOrca", map[string]any{
+		"planDigest": digest,
+	})
+	if execEmpty["scope"] != "global" {
+		t.Fatalf("expected scope=global, got %+v", execEmpty["scope"])
+	}
+	if execSkills, ok := execEmpty["skills"].([]any); !ok || execSkills == nil {
+		t.Fatalf("expected non-nil skills array in executeBundledOrca, got %#v", execEmpty["skills"])
+	}
+
+	// Execute with request.names returns ran outcomes with non-nil ops[].
+	execNamed := callExtOK(t, ctx, r, "skills.executeBundledOrca", map[string]any{
+		"planDigest": digest,
+		"request": map[string]any{
+			"names": []string{"orca-cli"},
+		},
+	})
+	namedSkills, ok := execNamed["skills"].([]any)
+	if !ok || len(namedSkills) != 1 {
+		t.Fatalf("expected 1 skill outcome, got %+v", execNamed["skills"])
+	}
+	outcome := namedSkills[0].(map[string]any)
+	if outcome["name"] != "orca-cli" || outcome["status"] != "ran" {
+		t.Fatalf("unexpected skill outcome: %+v", outcome)
+	}
+	if ops, ok := outcome["ops"].([]any); !ok || ops == nil {
+		t.Fatalf("expected non-nil ops array on skill outcome, got %#v", outcome["ops"])
+	}
+}
+
+func TestFacadeRemoteExtMcpAddDeferredSpawnAndDetailsNonNullSlices(t *testing.T) {
+	_, r, ctx := newRemoteExtTestDaemon(t)
+
+	// Adding a stdio command that is not an MCP server (like `echo`) must persist
+	// immediately and return ok=true without hanging or failing with EOF.
+	added := callExtOK(t, ctx, r, "mcpServers.add", map[string]any{
+		"name":      "echo-eof",
+		"transport": "stdio",
+		"command":   "echo",
+		"args":      []string{"not-mcp"},
+	})
+	if okVal, _ := added["ok"].(bool); !okVal {
+		t.Fatalf("expected ok=true when adding stdio command, got %+v", added)
+	}
+	if started, _ := added["started"].(bool); started {
+		t.Fatalf("expected started=false for deferred stdio spawn, got %+v", added)
+	}
+	srvView, ok := added["server"].(map[string]any)
+	if !ok || srvView["name"] != "echo-eof" {
+		t.Fatalf("expected server view in response, got %+v", added)
+	}
+	if servers, ok := added["servers"].([]any); !ok || len(servers) != 1 {
+		t.Fatalf("expected servers array of len 1, got %+v", added["servers"])
+	}
+
+	// Details must ALWAYS return non-nil arrays for tools, resources, prompts, problems.
+	det := callExtOK(t, ctx, r, "mcpServers.details", map[string]any{"name": "echo-eof"})
+	for _, field := range []string{"tools", "resources", "prompts", "problems"} {
+		arr, ok := det[field].([]any)
+		if !ok || arr == nil {
+			t.Fatalf("expected non-nil %s array in mcpServers.details, got %#v", field, det[field])
+		}
+	}
+}
+
+func TestFacadeRemoteExtUpdaterStatusNotManual(t *testing.T) {
+	_, r, ctx := newRemoteExtTestDaemon(t)
+
+	st := callExtOK(t, ctx, r, "updater.getStatus", nil)
+	if st["phase"] == "manual" || st["phase"] != "current" {
+		t.Fatalf("expected updater.getStatus phase=current (not manual), got %+v", st["phase"])
+	}
+	statusObj, ok := st["status"].(map[string]any)
+	if !ok || statusObj["state"] != "idle" {
+		t.Fatalf("expected updater.getStatus status.state=idle, got %+v", st["status"])
+	}
+	chk := callExtOK(t, ctx, r, "updater.check", map[string]any{"channel": "stable"})
+	if chk["phase"] == "manual" {
+		t.Fatalf("expected updater.check phase != manual, got %+v", chk)
+	}
+	upd := callExtOK(t, ctx, r, "managedServer.update", map[string]any{"channel": "stable"})
+	if upd["phase"] == "manual" || upd["phase"] != "current" {
+		t.Fatalf("expected managedServer.update phase=current, got %+v", upd["phase"])
+	}
+}
+
+func TestFacadeRemoteExtClientEventsSubscribeStreamsAndUnsubscribes(t *testing.T) {
+	d, r, ctx := newRemoteExtTestDaemon(t)
+
+	var (
+		mu    sync.Mutex
+		allow = true
+	)
+	emittedCh := make(chan map[string]any, 32)
+	callCtx := rpc.CallContext{
+		Scope:    rpc.CallerScopeLocal,
+		DeviceID: "dev-ce-1",
+		Emit: func(result any) bool {
+			mu.Lock()
+			ok := allow
+			mu.Unlock()
+			if !ok {
+				return false
+			}
+			if m, isMap := result.(map[string]any); isMap {
+				emittedCh <- m
+			}
+			return true
+		},
+	}
+
+	subRaw, _ := json.Marshal(map[string]any{"clientId": "c1"})
+	subResp := r.Dispatch(ctx, callCtx, contracts.RPCRequest{
+		ID:     "ce-sub-1",
+		Method: "runtime.clientEvents.subscribe",
+		Params: subRaw,
+	})
+	if subResp.OK == nil || !*subResp.OK {
+		t.Fatalf("subscribe failed: %+v", subResp.Error)
+	}
+	var ready map[string]any
+	if err := json.Unmarshal(subResp.Result, &ready); err != nil {
+		t.Fatalf("unmarshal ready result: %v (%s)", err, string(subResp.Result))
+	}
+	if ready["type"] != "ready" || ready["active"] != true || ready["ok"] != true {
+		t.Fatalf("unexpected ready payload: %+v", ready)
+	}
+	subID, _ := ready["subscriptionId"].(string)
+	if subID == "" {
+		t.Fatalf("expected non-empty subscriptionId, got %+v", ready)
+	}
+	if topics, ok := ready["topics"].([]any); !ok || topics == nil {
+		t.Fatalf("expected non-nil topics slice, got %#v", ready["topics"])
+	}
+
+	evBus := d.getEvents()
+	if evBus == nil {
+		t.Fatalf("expected non-nil EventBus")
+	}
+	evBus.Publish("pty.event", map[string]any{"ignored": true})
+	evBus.Publish("worktreesChanged", map[string]any{"repoId": "repo-1", "worktreeId": "wt-1"})
+	evBus.Publish("workspaceMetadataSet", map[string]any{"kind": "set", "domain": "workspaceMetadata", "hostId": "local", "repoId": "repo-1", "worktreeId": "wt-1"})
+	evBus.Publish("reposChanged", map[string]any{})
+	evBus.Publish("bots.change", map[string]any{"botId": "bot-1", "source": "bots.create"})
+	evBus.Publish("automationsChanged", map[string]any{"reason": "definition"})
+
+	wantTypes := []string{"worktreesChanged", "workspaceMetadataSet", "reposChanged", "botsChanged", "automationsChanged"}
+	seen := make(map[string]map[string]any, len(wantTypes))
+	deadline := time.After(3 * time.Second)
+	for len(seen) < len(wantTypes) {
+		select {
+		case ev := <-emittedCh:
+			evType, _ := ev["type"].(string)
+			seen[evType] = ev
+		case <-deadline:
+			t.Fatalf("timed out waiting for client events; got=%v want=%v", seen, wantTypes)
+		}
+	}
+	if seen["worktreesChanged"]["repoId"] != "repo-1" || seen["worktreesChanged"]["worktreeId"] != "wt-1" {
+		t.Fatalf("unexpected worktreesChanged payload: %+v", seen["worktreesChanged"])
+	}
+	if seen["workspaceMetadataSet"]["domain"] != "workspaceMetadata" {
+		t.Fatalf("unexpected workspaceMetadataSet payload: %+v", seen["workspaceMetadataSet"])
+	}
+	if botIDs, ok := seen["botsChanged"]["botIds"].([]string); !ok || len(botIDs) != 1 || botIDs[0] != "bot-1" {
+		t.Fatalf("expected botsChanged.botIds=[bot-1], got %#v", seen["botsChanged"])
+	}
+	if kinds, ok := seen["botsChanged"]["kinds"].([]string); !ok || len(kinds) != 1 || kinds[0] != "bot" {
+		t.Fatalf("expected botsChanged.kinds=[bot], got %#v", seen["botsChanged"])
+	}
+	if _, leaked := seen["pty.event"]; leaked {
+		t.Fatalf("internal pty.event must not be forwarded")
+	}
+
+	// Unsubscribe stops delivery.
+	unsubRes := callExtOK(t, ctx, r, "runtime.clientEvents.unsubscribe", map[string]any{"subscriptionId": subID})
+	if unsubRes["removed"] != float64(1) {
+		t.Fatalf("expected removed=1, got %+v", unsubRes)
+	}
+	evBus.Publish("reposChanged", map[string]any{"after": "unsub"})
+	select {
+	case ev := <-emittedCh:
+		t.Fatalf("received event after unsubscribe: %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Topic-filtered subscription forwards only requested topics, and Emit returning false unsubscribes.
+	filtCh := make(chan map[string]any, 8)
+	filtRaw, _ := json.Marshal(map[string]any{"clientId": "c2", "topics": []string{"worktreesChanged"}})
+	filtCtx := rpc.CallContext{
+		Scope:    rpc.CallerScopeLocal,
+		DeviceID: "dev-ce-2",
+		Emit: func(result any) bool {
+			mu.Lock()
+			ok := allow
+			mu.Unlock()
+			if !ok {
+				return false
+			}
+			filtCh <- result.(map[string]any)
+			return true
+		},
+	}
+	filtResp := r.Dispatch(ctx, filtCtx, contracts.RPCRequest{
+		ID:     "ce-sub-2",
+		Method: "runtime.clientEvents.subscribe",
+		Params: filtRaw,
+	})
+	if filtResp.OK == nil || !*filtResp.OK {
+		t.Fatalf("filtered subscribe failed: %+v", filtResp.Error)
+	}
+	var filtReady map[string]any
+	if err := json.Unmarshal(filtResp.Result, &filtReady); err != nil {
+		t.Fatalf("unmarshal filtered ready result: %v", err)
+	}
+	filtSubID := filtReady["subscriptionId"].(string)
+	evBus.Publish("reposChanged", map[string]any{})
+	evBus.Publish("worktreesChanged", map[string]any{"repoId": "repo-2"})
+	select {
+	case ev := <-filtCh:
+		if ev["type"] != "worktreesChanged" || ev["repoId"] != "repo-2" {
+			t.Fatalf("unexpected filtered event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for filtered worktreesChanged event")
+	}
+
+	mu.Lock()
+	allow = false
+	mu.Unlock()
+	evBus.Publish("worktreesChanged", map[string]any{"repoId": "repo-3"})
+	st := d.extState()
+	waitDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		st.mu.Lock()
+		_, stillPresent := st.clientEventSubs[filtSubID]
+		st.mu.Unlock()
+		if !stillPresent {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected subscription %q to be cleaned up when Emit returned false", filtSubID)
+}
+
+func TestFacadeRemoteExtBundledSkillsPlanAndExecuteLifecycle(t *testing.T) {
+	d, r, ctx := newRemoteExtTestDaemon(t)
+
+	// Default plan before install returns orca-cli, orca-computer-use, orchestration with op.kind="write".
+	planBefore := callExtOK(t, ctx, r, "skills.planBundledOrca", map[string]any{})
+	var rawEntries []map[string]any
+	pb, _ := json.Marshal(planBefore["skills"])
+	if err := json.Unmarshal(pb, &rawEntries); err != nil {
+		t.Fatalf("marshal plan skills: %v", err)
+	}
+	if len(rawEntries) != 3 {
+		t.Fatalf("expected 3 default bundled skills, got %d (%+v)", len(rawEntries), planBefore["skills"])
+	}
+	byName := make(map[string]map[string]any, len(rawEntries))
+	for _, entry := range rawEntries {
+		name := entry["name"].(string)
+		byName[name] = entry
+		ops := entry["ops"].([]any)
+		if len(ops) != 1 {
+			t.Fatalf("expected 1 op for %s, got %+v", name, ops)
+		}
+		op := ops[0].(map[string]any)
+		if op["kind"] != "write" || op["role"] != "shared" || op["content"] != "files" {
+			t.Fatalf("unexpected uninstalled op for %s: %+v", name, op)
+		}
+		obs := op["observed"].(map[string]any)
+		if obs["kind"] != "absent" {
+			t.Fatalf("expected observed.kind=absent for %s, got %+v", name, obs)
+		}
+		if _, ok := op["cleanup"].([]any); !ok {
+			t.Fatalf("expected non-nil cleanup slice for %s, got %#v", name, op["cleanup"])
+		}
+		if _, ok := op["agents"].([]any); !ok {
+			t.Fatalf("expected non-nil agents slice for %s, got %#v", name, op["agents"])
+		}
+	}
+	for _, want := range []string{"orca-cli", "orca-computer-use", "orchestration"} {
+		if _, exists := byName[want]; !exists {
+			t.Fatalf("missing default bundled skill %q in plan", want)
+		}
+	}
+
+	// Execute install for orca-cli and orchestration.
+	execRes := callExtOK(t, ctx, r, "skills.executeBundledOrca", map[string]any{
+		"planDigest": planBefore["planDigest"],
+		"request": map[string]any{
+			"names": []string{"orca-cli", "orchestration"},
+		},
+	})
+	execSkills := execRes["skills"].([]any)
+	if len(execSkills) != 2 {
+		t.Fatalf("expected 2 executed skill outcomes, got %+v", execSkills)
+	}
+	for _, item := range execSkills {
+		out := item.(map[string]any)
+		if out["status"] != "ran" {
+			t.Fatalf("expected outcome status=ran, got %+v", out)
+		}
+		ops := out["ops"].([]any)
+		if len(ops) != 1 {
+			t.Fatalf("expected 1 op outcome, got %+v", out)
+		}
+		op := ops[0].(map[string]any)
+		if op["kind"] != "write" || op["status"] != "done" || op["contentApplied"] != true {
+			t.Fatalf("unexpected execute op outcome: %+v", op)
+		}
+		skillMD := filepath.Join(d.cfg.DataRoot, "skills", out["name"].(string), "SKILL.md")
+		if data, err := os.ReadFile(skillMD); err != nil || len(data) == 0 {
+			t.Fatalf("expected installed SKILL.md at %s, err=%v len=%d", skillMD, err, len(data))
+		}
+	}
+
+	// Re-plan: installed skills must now emit kind="keep" with matching skillDigest; remaining emits kind="write".
+	planAfter := callExtOK(t, ctx, r, "skills.planBundledOrca", map[string]any{})
+	var afterEntries []map[string]any
+	b, _ := json.Marshal(planAfter["skills"])
+	if err := json.Unmarshal(b, &afterEntries); err != nil {
+		t.Fatalf("marshal planAfter skills: %v", err)
+	}
+	for _, entry := range afterEntries {
+		name := entry["name"].(string)
+		op := entry["ops"].([]any)[0].(map[string]any)
+		obs := op["observed"].(map[string]any)
+		if name == "orca-cli" || name == "orchestration" {
+			if op["kind"] != "keep" || obs["kind"] != "folder" || obs["skillDigest"] != entry["digest"] {
+				t.Fatalf("expected installed skill %s to be keep with matching skillDigest, got entry=%+v", name, entry)
+			}
+		} else if op["kind"] != "write" {
+			t.Fatalf("expected uninstalled skill %s to remain write, got %+v", name, op)
+		}
+	}
+
+	// Re-execute for already-installed skill reports keep/done/currentConfirmed.
+	execAgain := callExtOK(t, ctx, r, "skills.executeBundledOrca", map[string]any{
+		"planDigest": planAfter["planDigest"],
+		"request":    map[string]any{"names": []string{"orca-cli"}},
+	})
+	againOp := execAgain["skills"].([]any)[0].(map[string]any)["ops"].([]any)[0].(map[string]any)
+	if againOp["kind"] != "keep" || againOp["status"] != "done" || againOp["currentConfirmed"] != true {
+		t.Fatalf("expected keep/done/currentConfirmed on re-execute, got %+v", againOp)
+	}
+
+	// Invalid skill names fail closed.
+	for _, bad := range []string{"../escape", "BadName"} {
+		badRaw, _ := json.Marshal(map[string]any{"names": []string{bad}})
+		resp := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeLocal}, contracts.RPCRequest{
+			ID:     "bad-skill-" + bad,
+			Method: "skills.planBundledOrca",
+			Params: badRaw,
+		})
+		if resp.OK != nil && *resp.OK {
+			t.Fatalf("expected invalid skill name %q to fail closed", bad)
+		}
+	}
+}
+
+func TestFacadeRemoteExtMCPStaleSessionsRestartableAndBusy(t *testing.T) {
+	d, r, ctx := newRemoteExtTestDaemon(t)
+	st := d.extState()
+	st.mu.Lock()
+	st.mcpStaleSessions["srv-a"] = 1
+	st.mcpStaleSessions["srv-b"] = 2
+	st.mu.Unlock()
+
+	all := callExtOK(t, ctx, r, "mcpServers.sessions.stale", nil)
+	if all["count"] != float64(2) || all["restartable"] != float64(2) || all["busy"] != float64(0) {
+		t.Fatalf("expected count=2 restartable=2 busy=0, got %+v", all)
+	}
+
+	one := callExtOK(t, ctx, r, "mcpServers.sessions.stale", map[string]any{"name": "srv-a"})
+	if one["count"] != float64(1) || one["restartable"] != float64(1) || one["busy"] != float64(0) {
+		t.Fatalf("expected filtered count=1 restartable=1 busy=0, got %+v", one)
+	}
+}
+
+func TestFacadeRemoteExtSkillsDiscoverFlatShapeAndFilters(t *testing.T) {
+	_, r, ctx := newRemoteExtTestDaemon(t)
+	root := t.TempDir()
+	writeSkill := func(dirName, name, desc string) {
+		t.Helper()
+		dir := filepath.Join(root, dirName)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		content := "---\nname: " + name + "\ndescription: " + desc + "\n---\n# Skill\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSkill("orca-cli-dir", "orca-cli", "Drive Orca from CLI")
+	writeSkill("other-dir", "other-skill", "Another skill")
+
+	res := callExtOK(t, ctx, r, "skills.discover", map[string]any{
+		"roots": []string{root},
+	})
+	rawSkills, ok := res["skills"].([]any)
+	if !ok || len(rawSkills) != 2 {
+		t.Fatalf("expected 2 discovered skills, got %#v", res["skills"])
+	}
+	rawSources, ok := res["sources"].([]any)
+	if !ok || len(rawSources) != 1 {
+		t.Fatalf("expected 1 discovery source, got %#v", res["sources"])
+	}
+	src := rawSources[0].(map[string]any)
+	if src["path"] != root || src["sourceKind"] != "home" || src["label"] != "Home" || src["owner"] != nil || src["exists"] != true {
+		t.Fatalf("unexpected discovery source: %+v", src)
+	}
+
+	var found map[string]any
+	for _, item := range rawSkills {
+		m := item.(map[string]any)
+		if m["name"] == "orca-cli" {
+			found = m
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected orca-cli in discovered skills, got %#v", rawSkills)
+	}
+	wantDir := filepath.Join(root, "orca-cli-dir")
+	wantFile := filepath.Join(wantDir, "SKILL.md")
+	if found["id"] == "" ||
+		found["name"] != "orca-cli" ||
+		found["description"] != "Drive Orca from CLI" ||
+		found["sourceKind"] != "home" ||
+		found["sourceLabel"] != "Home" ||
+		found["rootPath"] != root ||
+		found["directoryPath"] != wantDir ||
+		found["skillFilePath"] != wantFile ||
+		found["installed"] != true {
+		t.Fatalf("unexpected flat DiscoveredSkill shape: %+v", found)
+	}
+	if _, hasUpdatedAt := found["updatedAt"].(float64); !hasUpdatedAt {
+		t.Fatalf("expected numeric updatedAt, got %#v", found["updatedAt"])
+	}
+	provs, ok := found["providers"].([]any)
+	if !ok || len(provs) == 0 {
+		t.Fatalf("expected non-empty providers slice, got %#v", found["providers"])
+	}
+	// Back-compat SkillRecord fields preserved.
+	if found["source"] != "local" || found["path"] != wantDir {
+		t.Fatalf("expected back-compat SkillRecord fields preserved, got %+v", found)
+	}
+	if meta, ok := found["metadata"].(map[string]any); !ok || meta["name"] != "orca-cli" {
+		t.Fatalf("expected metadata.name=orca-cli, got %#v", found["metadata"])
+	}
+
+	// Filter by names (case-insensitive, matches name or directory basename).
+	byName := callExtOK(t, ctx, r, "skills.discover", map[string]any{
+		"roots": []string{root},
+		"names": []string{"ORCA-CLI"},
+	})
+	if byName["count"] != float64(1) {
+		t.Fatalf("expected count=1 for names filter, got %+v", byName)
+	}
+	byBase := callExtOK(t, ctx, r, "skills.discover", map[string]any{
+		"roots": []string{root},
+		"names": []string{"other-dir"},
+	})
+	if byBase["count"] != float64(1) {
+		t.Fatalf("expected count=1 for dir basename filter, got %+v", byBase)
+	}
+
+	// Filter by sourceKinds.
+	byKindHome := callExtOK(t, ctx, r, "skills.discover", map[string]any{
+		"roots":       []string{root},
+		"sourceKinds": []string{"home"},
+	})
+	if byKindHome["count"] != float64(2) {
+		t.Fatalf("expected count=2 for sourceKinds=[home], got %+v", byKindHome)
+	}
+	byKindRepo := callExtOK(t, ctx, r, "skills.discover", map[string]any{
+		"roots":       []string{root},
+		"sourceKinds": []string{"repo"},
+	})
+	if byKindRepo["count"] != float64(0) || len(byKindRepo["sources"].([]any)) != 0 {
+		t.Fatalf("expected empty skills and sources for sourceKinds=[repo], got %+v", byKindRepo)
 	}
 }

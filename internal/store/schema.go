@@ -140,28 +140,28 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
 // RepoRecord stores repository catalog metadata.
 type RepoRecord struct {
-	ID            string
-	Name          string
-	Path          string
-	DefaultBranch string
-	MetaJSON      string
-	CreatedAt     string
-	UpdatedAt     string
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Path          string `json:"path"`
+	DefaultBranch string `json:"defaultBranch"`
+	MetaJSON      string `json:"metaJson,omitempty"`
+	CreatedAt     string `json:"createdAt"`
+	UpdatedAt     string `json:"updatedAt"`
 }
 
 // WorktreeRow stores managed worktree metadata.
 type WorktreeRow struct {
-	ID             string
-	RepoID         string
-	Path           string
-	Branch         string
-	ArchivedBranch string
-	Status         string
-	IsPinned       bool
-	IsMain         bool
-	MetaJSON       string
-	CreatedAt      string
-	UpdatedAt      string
+	ID             string `json:"id"`
+	RepoID         string `json:"repoId"`
+	Path           string `json:"path"`
+	Branch         string `json:"branch"`
+	ArchivedBranch string `json:"archivedBranch,omitempty"`
+	Status         string `json:"status"`
+	IsPinned       bool   `json:"isPinned"`
+	IsMain         bool   `json:"isMain"`
+	MetaJSON       string `json:"metaJson,omitempty"`
+	CreatedAt      string `json:"createdAt"`
+	UpdatedAt      string `json:"updatedAt"`
 }
 
 // ProfileRecord stores user/runtime profile configuration.

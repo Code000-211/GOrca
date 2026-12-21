@@ -99,18 +99,18 @@ type cacheEntry struct {
 
 // CreationEligibility describes whether a branch is eligible for PR creation.
 type CreationEligibility struct {
-	Eligible    bool
-	Reason      string
-	ExistingPR  *integrations.PullRequest
-	DefaultBase string
+	Eligible    bool                      `json:"eligible"`
+	Reason      string                    `json:"reason,omitempty"`
+	ExistingPR  *integrations.PullRequest `json:"existingPR,omitempty"`
+	DefaultBase string                    `json:"defaultBase,omitempty"`
 }
 
 // StackSpec defines one PR in a stacked review creation request (bottom to top).
 type StackSpec struct {
-	HeadBranch string
-	Title      string
-	Body       string
-	Draft      bool
+	HeadBranch string `json:"headBranch"`
+	Title      string `json:"title"`
+	Body       string `json:"body,omitempty"`
+	Draft      bool   `json:"draft,omitempty"`
 }
 
 // Service aggregates ForgeProviders behind scope-generation-fenced caching.

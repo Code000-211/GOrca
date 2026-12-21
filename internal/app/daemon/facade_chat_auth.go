@@ -548,6 +548,40 @@ func (d *Daemon) registerNativeChatFacades(r *rpc.Router) {
 // aiVault (9)
 // ---------------------------------------------------------------------------
 
+var validAiVaultAgents = map[string]struct{}{
+	"claude":      {},
+	"codebuddy":   {},
+	"qoder":       {},
+	"codex":       {},
+	"hermes":      {},
+	"pi":          {},
+	"omp":         {},
+	"prime-agent": {},
+	"cursor":      {},
+	"gemini":      {},
+	"antigravity": {},
+	"rovo":        {},
+	"copilot":     {},
+	"opencode":    {},
+	"opencode2":   {},
+	"zcode":       {},
+	"grok":        {},
+	"openclaw":    {},
+	"devin":       {},
+	"droid":       {},
+	"cline":       {},
+	"kimi":        {},
+	"muse":        {},
+	"jcode":       {},
+	"kiro":        {},
+	"dsh":         {},
+}
+
+func isValidAiVaultAgent(agent string) bool {
+	_, ok := validAiVaultAgents[agent]
+	return ok
+}
+
 type chatAuthVaultSessionSummary struct {
 	SessionID  string `json:"sessionId"`
 	Title      string `json:"title"`
@@ -807,55 +841,171 @@ func (d *Daemon) registerAIVaultFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"sessions": sessions, "count": len(sessions)}, nil
+		if sessions == nil {
+			sessions = make([]chatAuthVaultSessionSummary, 0)
+		}
+		return map[string]any{
+			"sessions":  sessions,
+			"issues":    make([]map[string]any, 0),
+			"scannedAt": time.Now().UTC().Format(time.RFC3339Nano),
+			"count":     len(sessions),
+		}, nil
 	})
 
 	r.Register("aiVault.deleteSession", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Agent     string `json:"agent"`
 			SessionID string `json:"sessionId"`
+			FilePath  string `json:"filePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.SessionID) == "" {
-			return nil, fmt.Errorf("%w: sessionId is required", contracts.ErrInvalidParams)
+		agent := strings.TrimSpace(p.Agent)
+		if agent != "" && !isValidAiVaultAgent(agent) {
+			return map[string]any{
+				"outcome": "rejected",
+				"agent":   agent,
+				"reason":  "unsupported-agent",
+			}, nil
 		}
-		if err := d.vault.DeleteSession(ctx, p.SessionID); err != nil {
-			return nil, err
+		if agent == "" {
+			agent = "claude"
 		}
-		if d.journal != nil {
-			if err := d.journal.DeleteSession(ctx, p.SessionID); err != nil && !errors.Is(err, chat.ErrSessionNotFound) {
-				return nil, err
+		sessionID := strings.TrimSpace(p.SessionID)
+		if sessionID == "" {
+			return map[string]any{
+				"outcome": "rejected",
+				"agent":   agent,
+				"reason":  "invalid-path",
+			}, nil
+		}
+		if d.vault == nil {
+			return map[string]any{
+				"outcome": "failed",
+				"agent":   agent,
+				"error":   "vault search unavailable",
+			}, nil
+		}
+		foundInVault := false
+		if d.store != nil && d.store.DB() != nil {
+			var storedAgent string
+			if err := d.store.DB().QueryRowContext(ctx,
+				"SELECT agent FROM chat_vault_sessions WHERE session_id = ?", sessionID,
+			).Scan(&storedAgent); err == nil {
+				foundInVault = true
+				if strings.TrimSpace(p.Agent) == "" && isValidAiVaultAgent(storedAgent) {
+					agent = storedAgent
+				}
 			}
 		}
-		return map[string]any{"ok": true, "sessionId": p.SessionID}, nil
+		foundInJournal := false
+		if d.journal != nil {
+			if js, err := d.journal.GetSession(sessionID); err == nil {
+				foundInJournal = true
+				if strings.TrimSpace(p.Agent) == "" && !foundInVault && isValidAiVaultAgent(js.Agent) {
+					agent = js.Agent
+				}
+			}
+		}
+		if !foundInVault && !foundInJournal {
+			return map[string]any{
+				"outcome": "rejected",
+				"agent":   agent,
+				"reason":  "undiscoverable-path",
+			}, nil
+		}
+		if err := d.vault.DeleteSession(ctx, sessionID); err != nil {
+			return map[string]any{
+				"outcome": "failed",
+				"agent":   agent,
+				"error":   err.Error(),
+			}, nil
+		}
+		if d.journal != nil {
+			if err := d.journal.DeleteSession(ctx, sessionID); err != nil && !errors.Is(err, chat.ErrSessionNotFound) {
+				return map[string]any{
+					"outcome": "failed",
+					"agent":   agent,
+					"error":   err.Error(),
+				}, nil
+			}
+		}
+		return map[string]any{"outcome": "deleted"}, nil
 	})
 
 	r.Register("aiVault.resolveSessionTitles", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		type titleRequest struct {
+			Agent          string `json:"agent"`
+			SessionID      string `json:"sessionId"`
+			TranscriptPath string `json:"transcriptPath"`
+		}
+		type titleEntry struct {
+			Agent     string `json:"agent"`
+			SessionID string `json:"sessionId"`
+			Title     string `json:"title"`
+			Kind      string `json:"kind"`
+		}
 		var p struct {
-			SessionIDs []string `json:"sessionIds"`
+			Requests   []titleRequest `json:"requests"`
+			SessionIDs []string       `json:"sessionIds"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		titles := make(map[string]string, len(p.SessionIDs))
-		for _, id := range p.SessionIDs {
+		reqs := p.Requests
+		if len(reqs) == 0 && len(p.SessionIDs) > 0 {
+			reqs = make([]titleRequest, 0, len(p.SessionIDs))
+			for _, id := range p.SessionIDs {
+				reqs = append(reqs, titleRequest{SessionID: id})
+			}
+		}
+		const maxTitleRequests = 64
+		if len(reqs) > maxTitleRequests {
+			reqs = reqs[:maxTitleRequests]
+		}
+		titles := make([]titleEntry, 0, len(reqs))
+		for _, req := range reqs {
+			id := strings.TrimSpace(req.SessionID)
 			if id == "" {
 				continue
 			}
-			var title string
+			agent := strings.TrimSpace(req.Agent)
+			var title, storedAgent string
 			if d.store != nil && d.store.DB() != nil {
 				err := d.store.DB().QueryRowContext(ctx,
-					"SELECT title FROM chat_vault_sessions WHERE session_id = ?", id,
-				).Scan(&title)
+					"SELECT title, agent FROM chat_vault_sessions WHERE session_id = ?", id,
+				).Scan(&title, &storedAgent)
 				if err == nil && title != "" {
-					titles[id] = title
+					if agent == "" {
+						agent = storedAgent
+					}
+					if agent == "" {
+						agent = "claude"
+					}
+					titles = append(titles, titleEntry{
+						Agent:     agent,
+						SessionID: id,
+						Title:     title,
+						Kind:      "named",
+					})
 					continue
 				}
 			}
 			if d.journal != nil {
-				if js, err := d.journal.GetSession(id); err == nil {
-					titles[id] = js.Title
+				if js, err := d.journal.GetSession(id); err == nil && js.Title != "" {
+					if agent == "" {
+						agent = js.Agent
+					}
+					if agent == "" {
+						agent = "claude"
+					}
+					titles = append(titles, titleEntry{
+						Agent:     agent,
+						SessionID: id,
+						Title:     js.Title,
+						Kind:      "named",
+					})
 				}
 			}
 		}
@@ -1938,17 +2088,49 @@ func (d *Daemon) registerCredentialHandlers(r *rpc.Router, saveMethod, clearMeth
 	})
 }
 
+func (d *Daemon) buildAccountsSnapshot() auth.AccountsListSnapshot {
+	snap := d.accounts.AccountsSnapshot()
+	st := d.chatAuthState()
+	st.mu.Lock()
+	applyNames := func(provider auth.AccountProvider, ps *auth.ProviderAccountsSnapshot, isData bool) {
+		for i := range ps.Accounts {
+			if name, ok := st.accountNames[chatAuthAcctMetaKey(provider, ps.Accounts[i].ID)]; ok && name != "" {
+				ps.Accounts[i].DisplayName = name
+				if isData {
+					ps.Accounts[i].Label = name
+				}
+			}
+		}
+	}
+	applyNames(auth.ProviderClaudeAccounts, &snap.Claude, false)
+	applyNames(auth.ProviderCodexAccounts, &snap.Codex, false)
+	applyNames(auth.ProviderOpenCodeGo, &snap.OpenCode, true)
+	applyNames(auth.ProviderAntigravityAccounts, &snap.Antigravity, false)
+	applyNames(auth.ProviderGrokAccounts, &snap.Grok, false)
+	applyNames(auth.ProviderCursorAccounts, &snap.Cursor, false)
+	applyNames(auth.ProviderCopilotAccounts, &snap.Copilot, false)
+	applyNames(auth.ProviderMinimax, &snap.Minimax, false)
+	applyNames(auth.ProviderZcodePlan, &snap.Zcode, false)
+	applyNames(auth.ProviderDeepSeek, &snap.DeepSeek, false)
+	st.mu.Unlock()
+	return snap
+}
+
 func (d *Daemon) registerAccountsFacades(r *rpc.Router) {
 	// Generic listing & summary (5)
 	r.Register("accounts.list", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Provider string `json:"provider"`
+			Provider          string   `json:"provider"`
+			RefreshUsage      bool     `json:"refreshUsage"`
+			RefreshStaleUsage bool     `json:"refreshStaleUsage"`
+			RefreshProvider   string   `json:"refreshProvider"`
+			DisplayedAccounts []string `json:"displayedAccounts"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		if p.Provider == "" {
-			return d.accounts.ExportSummary(), nil
+			return d.buildAccountsSnapshot(), nil
 		}
 		prov := auth.AccountProvider(p.Provider)
 		recs, err := d.accounts.List(prov)
@@ -1995,7 +2177,18 @@ func (d *Daemon) registerAccountsFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"subscriptionId": rec.ID, "subscribed": true}, nil
+		snapshot := d.buildAccountsSnapshot()
+		d.chatAuthPublishEvent("accounts.changed", map[string]any{
+			"type":           "snapshot",
+			"subscriptionId": rec.ID,
+			"snapshot":       snapshot,
+		})
+		return map[string]any{
+			"type":           "ready",
+			"subscriptionId": rec.ID,
+			"subscribed":     true,
+			"snapshot":       snapshot,
+		}, nil
 	})
 
 	r.Register("accounts.unsubscribe", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {

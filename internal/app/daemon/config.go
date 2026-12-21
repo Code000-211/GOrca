@@ -13,7 +13,7 @@ import (
 )
 
 // Version is the production version string reported by orcad.
-const Version = "0.1.0-go"
+const Version = "1.4.214"
 
 // Default subsystem capacity constants.
 const (

@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -238,5 +239,34 @@ func TestLaunchPTYDelegatesToMultiplexer(t *testing.T) {
 	}
 	if spec.Env["ORCA_AGENT_TYPE"] != ProviderOpenClaude || spec.Env["ORCA_HOOK_TOKEN"] != "tok-abc" {
 		t.Fatalf("missing hook env coords in launch spec: %+v", spec.Env)
+	}
+}
+
+func TestCLIDetectionJSONUsesCamelCase(t *testing.T) {
+	raw, err := json.Marshal(CLIDetection{
+		ProviderID: ProviderOpenClaude,
+		Binary:     "openclaude",
+		Path:       "/usr/local/bin/openclaude",
+		Found:      true,
+	})
+	if err != nil {
+		t.Fatalf("marshal CLIDetection: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("unmarshal CLIDetection: %v", err)
+	}
+	for _, wantKey := range []string{"providerId", "binary", "path", "found"} {
+		if _, ok := got[wantKey]; !ok {
+			t.Fatalf("expected camelCase key %q in %s", wantKey, string(raw))
+		}
+	}
+	for _, badKey := range []string{"ProviderID", "Binary", "Path", "Found"} {
+		if _, ok := got[badKey]; ok {
+			t.Fatalf("unexpected PascalCase key %q in %s", badKey, string(raw))
+		}
+	}
+	if got["providerId"] != ProviderOpenClaude || got["binary"] != "openclaude" || got["path"] != "/usr/local/bin/openclaude" || got["found"] != true {
+		t.Fatalf("unexpected CLIDetection JSON values: %s", string(raw))
 	}
 }

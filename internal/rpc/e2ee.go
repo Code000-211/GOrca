@@ -178,13 +178,25 @@ type E2EEV2Hello struct {
 
 // E2EEV2Ready is the responder's plaintext v2 handshake reply.
 type E2EEV2Ready struct {
-	Type                string           `json:"type"`
-	V                   int              `json:"v"`
-	DesktopPublicKeyB64 string           `json:"desktopPublicKeyB64"`
-	ClientNonceB64      string           `json:"clientNonceB64"`
-	DesktopNonceB64     string           `json:"desktopNonceB64"`
-	Selection           E2EEV2Selection  `json:"selection"`
-	Context             E2EEV2Context    `json:"context"`
+	Type                string          `json:"type"`
+	V                   int             `json:"v"`
+	DesktopPublicKeyB64 string          `json:"desktopPublicKeyB64"`
+	ClientNonceB64      string          `json:"clientNonceB64"`
+	DesktopNonceB64     string          `json:"desktopNonceB64"`
+	Selection           E2EEV2Selection `json:"selection"`
+	Context             E2EEV2Context   `json:"context"`
+}
+
+// MarshalJSON emits {"type":"e2ee_ready"} for legacy v1 handshakes (V == 0)
+// matching upstream E2EEChannel.handleHello, and the full v2 payload otherwise.
+func (r E2EEV2Ready) MarshalJSON() ([]byte, error) {
+	if r.V == 0 && r.Type == "e2ee_ready" {
+		return json.Marshal(struct {
+			Type string `json:"type"`
+		}{Type: r.Type})
+	}
+	type alias E2EEV2Ready
+	return json.Marshal(alias(r))
 }
 
 // E2EEV2Handshake holds validated handshake messages and decoded 32-byte material.
@@ -496,11 +508,17 @@ type V2Session struct {
 	recvDir    string
 	cipherName string
 	transcript [32]byte
+	legacy     bool
 
 	txCounters *auth.CipherSession
 	rxCounters *auth.CipherSession
 	latch      contracts.E2EEHostLatch
 	rxLatchKey string
+}
+
+// IsLegacy reports whether this session uses legacy v1 NaCl box framing.
+func (s *V2Session) IsLegacy() bool {
+	return s.legacy
 }
 
 // TranscriptHashB64 returns the base64-encoded SHA-256 of the v2 handshake transcript.
@@ -525,9 +543,9 @@ func (s *V2Session) RxLatchKey() string {
 }
 
 // MarkAuthenticated permanently latches peerID to E2EE v2 via the delegated
-// internal/auth HostLatch.
+// internal/auth HostLatch. Legacy v1 sessions intentionally do not latch v2.
 func (s *V2Session) MarkAuthenticated(peerID string) error {
-	if s.latch == nil {
+	if s.legacy || s.latch == nil {
 		return nil
 	}
 	return s.latch.MarkV2Authenticated(peerID)
@@ -538,6 +556,13 @@ func (s *V2Session) SealText(plaintext string) (string, error) {
 	if len(plaintext) > MaxE2EEV2OutboundJSONBytes {
 		return "", fmt.Errorf("%w: e2ee text frame exceeds %d bytes", contracts.ErrMessageTooLarge, MaxE2EEV2OutboundJSONBytes)
 	}
+	if s.legacy {
+		sealed, err := sealLegacyBytes([]byte(plaintext), s.sendKey)
+		if err != nil {
+			return "", err
+		}
+		return base64.StdEncoding.EncodeToString(sealed), nil
+	}
 	sealed, err := s.seal([]byte(plaintext), E2EEV2PayloadText)
 	if err != nil {
 		return "", err
@@ -547,14 +572,32 @@ func (s *V2Session) SealText(plaintext string) (string, error) {
 
 // SealBinary encrypts a binary payload and returns raw sealed wire bytes.
 func (s *V2Session) SealBinary(payload []byte) ([]byte, error) {
+	if s.legacy {
+		if len(payload)+e2eeNonceLength+secretbox.Overhead > MaxE2EEV2OutboundBinaryFrameBytes {
+			return nil, fmt.Errorf("%w: e2ee binary frame exceeds %d bytes", contracts.ErrMessageTooLarge, MaxE2EEV2OutboundBinaryFrameBytes)
+		}
+		return sealLegacyBytes(payload, s.sendKey)
+	}
 	if len(payload)+MaxE2EEV2FrameOverheadBytes > MaxE2EEV2OutboundBinaryFrameBytes {
 		return nil, fmt.Errorf("%w: e2ee binary frame exceeds %d bytes", contracts.ErrMessageTooLarge, MaxE2EEV2OutboundBinaryFrameBytes)
 	}
 	return s.seal(payload, E2EEV2PayloadBinary)
 }
 
-// OpenText decodes canonical base64 and decrypts a text frame, enforcing strict replay protection.
+// OpenText decodes canonical base64 and decrypts a text frame, enforcing strict replay protection for v2.
 func (s *V2Session) OpenText(frameB64 string) (string, error) {
+	if s.legacy {
+		maxChars := ((MaxE2EEV2OutboundJSONBytes + e2eeNonceLength + secretbox.Overhead + 2) / 3) * 4
+		frame, err := decodeCanonicalBase64Bounded(frameB64, maxChars)
+		if err != nil {
+			return "", ErrE2EEDecryptFailed
+		}
+		plaintext, err := openLegacyBytes(frame, s.recvKey)
+		if err != nil {
+			return "", err
+		}
+		return string(plaintext), nil
+	}
 	maxChars := ((MaxE2EEV2OutboundJSONBytes + MaxE2EEV2FrameOverheadBytes + 2) / 3) * 4
 	frame, err := decodeCanonicalBase64Bounded(frameB64, maxChars)
 	if err != nil {
@@ -567,9 +610,35 @@ func (s *V2Session) OpenText(frameB64 string) (string, error) {
 	return string(plaintext), nil
 }
 
-// OpenBinary decrypts a binary frame, enforcing strict replay protection.
+// OpenBinary decrypts a binary frame, enforcing strict replay protection for v2.
 func (s *V2Session) OpenBinary(frame []byte) ([]byte, error) {
+	if s.legacy {
+		return openLegacyBytes(frame, s.recvKey)
+	}
 	return s.open(frame, E2EEV2PayloadBinary)
+}
+
+func sealLegacyBytes(payload []byte, sharedKey [32]byte) ([]byte, error) {
+	var nonce [e2eeNonceLength]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return nil, err
+	}
+	out := make([]byte, e2eeNonceLength, e2eeNonceLength+len(payload)+secretbox.Overhead)
+	copy(out[:e2eeNonceLength], nonce[:])
+	return secretbox.Seal(out, payload, &nonce, &sharedKey), nil
+}
+
+func openLegacyBytes(frame []byte, sharedKey [32]byte) ([]byte, error) {
+	if len(frame) < e2eeNonceLength+secretbox.Overhead {
+		return nil, ErrE2EEDecryptFailed
+	}
+	var nonce [e2eeNonceLength]byte
+	copy(nonce[:], frame[:e2eeNonceLength])
+	plaintext, ok := secretbox.Open(nil, frame[e2eeNonceLength:], &nonce, &sharedKey)
+	if !ok {
+		return nil, ErrE2EEDecryptFailed
+	}
+	return plaintext, nil
 }
 
 func (s *V2Session) seal(payload []byte, payloadKind string) ([]byte, error) {
@@ -713,22 +782,50 @@ func AcceptV2Hello(
 	var version int
 	if rawV, ok := probe["v"]; ok {
 		if err := json.Unmarshal(rawV, &version); err != nil {
-			version = 0
+			return nil, nil, E2EEV2DowngradeCloseCode, ErrE2EEInvalidHandshake
 		}
 	}
 	if version != 2 {
 		// Delegate v1 downgrade check to internal/auth.HostLatch.
-		if latch != nil {
-			if err := latch.AllowV1Handshake(peerID); err != nil {
+		// Fail closed if no latch is configured or if peer/default is already latched to v2.
+		if latch == nil {
+			return nil, nil, E2EEV2DowngradeCloseCode, auth.ErrDowngradeRejected4001
+		}
+		if err := latch.AllowV1Handshake(peerID); err != nil {
+			return nil, nil, E2EEV2DowngradeCloseCode, err
+		}
+		if peerID != "default" {
+			if err := latch.AllowV1Handshake("default"); err != nil {
 				return nil, nil, E2EEV2DowngradeCloseCode, err
 			}
-			if peerID != "default" {
-				if err := latch.AllowV1Handshake("default"); err != nil {
-					return nil, nil, E2EEV2DowngradeCloseCode, err
-				}
-			}
 		}
-		return nil, nil, E2EEV2DowngradeCloseCode, auth.ErrDowngradeRejected4001
+		if version != 0 && version != 1 {
+			return nil, nil, E2EEV2DowngradeCloseCode, ErrE2EEInvalidHandshake
+		}
+		rawPub, ok := probe["publicKeyB64"]
+		if !ok {
+			return nil, nil, E2EEV2DowngradeCloseCode, ErrE2EEInvalidHandshake
+		}
+		var pubB64 string
+		if err := json.Unmarshal(rawPub, &pubB64); err != nil {
+			return nil, nil, E2EEV2DowngradeCloseCode, ErrE2EEInvalidHandshake
+		}
+		clientPub, err := decodeCanonicalBase64Fixed32(pubB64)
+		if err != nil {
+			return nil, nil, E2EEV2DowngradeCloseCode, ErrE2EEInvalidHandshake
+		}
+		shared, err := DeriveSharedKey(serverSecret, clientPub)
+		if err != nil {
+			return nil, nil, E2EEV2DowngradeCloseCode, err
+		}
+		return &V2Session{
+			sendKey:    shared,
+			recvKey:    shared,
+			legacy:     true,
+			txCounters: auth.NewCipherSession(),
+			rxCounters: auth.NewCipherSession(),
+			latch:      latch,
+		}, &E2EEV2Ready{Type: "e2ee_ready"}, 0, nil
 	}
 
 	hello, err := decodeStrictHello(rawHello)

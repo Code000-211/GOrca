@@ -174,19 +174,22 @@ func TestFacadeIntegrationsBitbucketAndHostedReview(t *testing.T) {
 		"branch":  "feat/x",
 		"isDirty": true,
 	})
-	if elig["Eligible"] != false || elig["Reason"] != "dirty_worktree" {
-		t.Fatalf("expected dirty_worktree ineligibility, got %+v", elig)
+	if elig["eligible"] != false || elig["reason"] != "dirty_worktree" {
+		t.Fatalf("expected dirty_worktree ineligibility with camelCase keys, got %+v", elig)
+	}
+	if _, hasPascal := elig["Eligible"]; hasPascal {
+		t.Fatalf("expected no PascalCase Eligible key, got %+v", elig)
 	}
 	elig = mustIntegrationOK(t, ctx, d, "hostedReview.getCreationEligibility", map[string]any{
 		"branch":             "feat/x",
 		"hasUnpushedCommits": true,
 	})
-	if elig["Eligible"] != false || elig["Reason"] != "unpushed_commits" {
-		t.Fatalf("expected unpushed_commits ineligibility, got %+v", elig)
+	if elig["eligible"] != false || elig["reason"] != "unpushed_commits" {
+		t.Fatalf("expected unpushed_commits ineligibility with camelCase keys, got %+v", elig)
 	}
 	elig = mustIntegrationOK(t, ctx, d, "hostedReview.getCreationEligibility", map[string]any{"branch": ""})
-	if elig["Eligible"] != false || elig["Reason"] != "detached_head" {
-		t.Fatalf("expected detached_head ineligibility, got %+v", elig)
+	if elig["eligible"] != false || elig["reason"] != "detached_head" {
+		t.Fatalf("expected detached_head ineligibility with camelCase keys, got %+v", elig)
 	}
 }
 
@@ -601,4 +604,205 @@ func TestFacadeIntegrationsGitHubCLIFallbackAndHostedReviewBaseURLs(t *testing.T
 		t.Fatal("expected f.close() to clear cached jiraSummaries")
 	}
 	f.mu.Unlock()
+}
+
+func TestFacadeIntegrationsLocalRepoNoRemoteGracefulResponses(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+
+	// hostedReview.forBranch with no remote / empty host returns null when reportReadOutcome is false/omitted,
+	// and {review: null, readOutcome: "cached"} when reportReadOutcome is true (never {provider, pullRequest}).
+	for _, params := range []map[string]any{
+		{"repoPath": "/tmp/local-no-remote", "branch": "main"},
+		{"repoPath": "/tmp/local-no-remote", "branch": "main", "reportReadOutcome": false},
+		{"repo": "local-repo-id", "branch": "main"},
+	} {
+		fbResp := callIntegrationRPC(ctx, d, "hostedReview.forBranch", params)
+		if fbResp.OK == nil || !*fbResp.OK {
+			t.Fatalf("hostedReview.forBranch(%+v) failed unexpectedly: %+v", params, fbResp.Error)
+		}
+		if strings.TrimSpace(string(fbResp.Result)) != "null" {
+			t.Fatalf("hostedReview.forBranch(%+v): expected null, got %s", params, string(fbResp.Result))
+		}
+	}
+	forBranchOutcome := mustIntegrationOK(t, ctx, d, "hostedReview.forBranch", map[string]any{
+		"repoPath":          "/tmp/local-no-remote",
+		"branch":            "main",
+		"reportReadOutcome": true,
+	})
+	if forBranchOutcome["review"] != nil || forBranchOutcome["readOutcome"] != "cached" || len(forBranchOutcome) != 2 {
+		t.Fatalf("unexpected hostedReview.forBranch outcome for local repo: %+v", forBranchOutcome)
+	}
+	// Explicit unsupported host still returns unsupported_provider error.
+	resp := callIntegrationRPC(ctx, d, "hostedReview.forBranch", map[string]any{
+		"host":   "unknown.example.com",
+		"branch": "main",
+	})
+	if resp.OK != nil && *resp.OK {
+		t.Fatal("expected hostedReview.forBranch with explicit unsupported host to fail")
+	}
+	if resp.Error == nil || resp.Error.Code != "unsupported_provider" {
+		t.Fatalf("expected unsupported_provider error, got %+v", resp.Error)
+	}
+	// Explicit host with empty branch still returns invalid_params.
+	resp = callIntegrationRPC(ctx, d, "hostedReview.forBranch", map[string]any{
+		"host":   "github.com",
+		"branch": "",
+	})
+	if resp.OK != nil && *resp.OK {
+		t.Fatal("expected hostedReview.forBranch with explicit host and empty branch to fail")
+	}
+	if resp.Error == nil || resp.Error.Code != "invalid_params" {
+		t.Fatalf("expected invalid_params error, got %+v", resp.Error)
+	}
+
+	// hostedReview.getCreationEligibility with no remote / empty host returns ineligible instead of RPC error.
+	elig := mustIntegrationOK(t, ctx, d, "hostedReview.getCreationEligibility", map[string]any{
+		"repoPath": "/tmp/local-no-remote",
+		"branch":   "main",
+	})
+	if elig["eligible"] != false || elig["reason"] != "unsupported_provider" {
+		t.Fatalf("unexpected hostedReview.getCreationEligibility for local repo: %+v", elig)
+	}
+	if _, hasPascal := elig["Eligible"]; hasPascal {
+		t.Fatalf("expected no PascalCase Eligible key, got %+v", elig)
+	}
+	// Explicit unsupported host still returns unsupported_provider error.
+	resp = callIntegrationRPC(ctx, d, "hostedReview.getCreationEligibility", map[string]any{
+		"host":   "unknown.example.com",
+		"branch": "main",
+	})
+	if resp.OK != nil && *resp.OK {
+		t.Fatal("expected hostedReview.getCreationEligibility with explicit unsupported host to fail")
+	}
+	if resp.Error == nil || resp.Error.Code != "unsupported_provider" {
+		t.Fatalf("expected unsupported_provider error, got %+v", resp.Error)
+	}
+
+	// github.repoSlug with no remote returns JSON null.
+	for _, params := range []map[string]any{
+		{},
+		{"repoPath": "/tmp/local-no-remote"},
+		{"repo": "local-repo-id"},
+	} {
+		slugResp := callIntegrationRPC(ctx, d, "github.repoSlug", params)
+		if slugResp.OK == nil || !*slugResp.OK {
+			t.Fatalf("github.repoSlug(%+v) failed unexpectedly: %+v", params, slugResp.Error)
+		}
+		if strings.TrimSpace(string(slugResp.Result)) != "null" {
+			t.Fatalf("github.repoSlug(%+v): expected null, got %s", params, string(slugResp.Result))
+		}
+	}
+	// Incomplete explicit owner/repo still returns invalid_params.
+	for _, params := range []map[string]any{
+		{"owner": "acme"},
+		{"host": "github.com", "repo": "onlyrepo"},
+	} {
+		badResp := callIntegrationRPC(ctx, d, "github.repoSlug", params)
+		if badResp.OK != nil && *badResp.OK {
+			t.Fatalf("expected github.repoSlug(%+v) to fail", params)
+		}
+		if badResp.Error == nil || badResp.Error.Code != "invalid_params" {
+			t.Fatalf("expected invalid_params for github.repoSlug(%+v), got %+v", params, badResp.Error)
+		}
+	}
+	// Invalid explicit remoteUrl still returns an error.
+	badResp := callIntegrationRPC(ctx, d, "github.repoSlug", map[string]any{"remoteUrl": "not-a-remote"})
+	if badResp.OK != nil && *badResp.OK {
+		t.Fatal("expected github.repoSlug with invalid remoteUrl to fail")
+	}
+
+	// github.prForBranch with no remote returns JSON null (not {pullRequest: null},
+	// which upstream pull-request-for-branch-outcome.ts and web-github-api.ts mistake for a found PRInfo).
+	for _, params := range []map[string]any{
+		{"branch": "main"},
+		{"repoPath": "/tmp/local-no-remote", "branch": "main"},
+		{"repo": "local-repo-id", "branch": "main"},
+	} {
+		prResp := callIntegrationRPC(ctx, d, "github.prForBranch", params)
+		if prResp.OK == nil || !*prResp.OK {
+			t.Fatalf("github.prForBranch(%+v) failed unexpectedly: %+v", params, prResp.Error)
+		}
+		if strings.TrimSpace(string(prResp.Result)) != "null" {
+			t.Fatalf("github.prForBranch(%+v): expected null, got %s", params, string(prResp.Result))
+		}
+	}
+	badResp = callIntegrationRPC(ctx, d, "github.prForBranch", map[string]any{"owner": "acme", "branch": "main"})
+	if badResp.OK != nil && *badResp.OK {
+		t.Fatal("expected github.prForBranch with partial owner to fail")
+	}
+	if badResp.Error == nil || badResp.Error.Code != "invalid_params" {
+		t.Fatalf("expected invalid_params, got %+v", badResp.Error)
+	}
+
+	// github.listWorkItems with no remote returns empty items + ineligible source (including when query is set on a local repo).
+	for _, params := range []map[string]any{
+		{},
+		{"repoPath": "/tmp/local-no-remote"},
+		{"repoPath": "/tmp/local-no-remote", "query": "bug"},
+		{"repoId": "local-repo-id", "query": "bug"},
+		{"repo": "local-repo-id"},
+		{"repo": "local-repo-id", "query": "bug"},
+	} {
+		wi := mustIntegrationOK(t, ctx, d, "github.listWorkItems", params)
+		items, ok := wi["items"].([]any)
+		if !ok || len(items) != 0 {
+			t.Fatalf("github.listWorkItems(%+v): expected empty items slice, got %+v", params, wi)
+		}
+		sources, ok := wi["sources"].(map[string]any)
+		if !ok || sources["ineligible"] != true || sources["issues"] != nil || sources["prs"] != nil {
+			t.Fatalf("github.listWorkItems(%+v): unexpected sources %+v", params, wi["sources"])
+		}
+	}
+	// Standalone search without local repo and explicit remote owner/repo still require auth.
+	for _, params := range []map[string]any{
+		{"query": "is:open"},
+		{"owner": "acme", "repo": "widgets"},
+		{"owner": "acme", "repo": "widgets", "query": "bug"},
+	} {
+		authResp := callIntegrationRPC(ctx, d, "github.listWorkItems", params)
+		if authResp.OK != nil && *authResp.OK {
+			t.Fatalf("expected github.listWorkItems(%+v) to require auth", params)
+		}
+		if authResp.Error == nil || authResp.Error.Code != "auth_required" {
+			t.Fatalf("expected auth_required for github.listWorkItems(%+v), got %+v", params, authResp.Error)
+		}
+	}
+	badResp = callIntegrationRPC(ctx, d, "github.listWorkItems", map[string]any{"owner": "acme"})
+	if badResp.OK != nil && *badResp.OK {
+		t.Fatal("expected github.listWorkItems with partial owner to fail")
+	}
+	if badResp.Error == nil || badResp.Error.Code != "invalid_params" {
+		t.Fatalf("expected invalid_params, got %+v", badResp.Error)
+	}
+
+	// gitlab.listWorkItems with no remote returns empty items + ineligible source instead of auth_required.
+	for _, params := range []map[string]any{
+		{},
+		{"repoPath": "/tmp/local-no-remote"},
+		{"repoId": "local-repo-id"},
+		{"repo": "local-repo-id"},
+	} {
+		wi := mustIntegrationOK(t, ctx, d, "gitlab.listWorkItems", params)
+		items, ok := wi["items"].([]any)
+		if !ok || len(items) != 0 {
+			t.Fatalf("gitlab.listWorkItems(%+v): expected empty items slice, got %+v", params, wi)
+		}
+		sources, ok := wi["sources"].(map[string]any)
+		if !ok || sources["ineligible"] != true || sources["issues"] != nil || sources["prs"] != nil {
+			t.Fatalf("gitlab.listWorkItems(%+v): unexpected sources %+v", params, wi["sources"])
+		}
+	}
+	// Explicit GitLab remote/project still requires auth.
+	for _, params := range []map[string]any{
+		{"owner": "acme", "repo": "widgets"},
+		{"project": "acme/widgets"},
+	} {
+		authResp := callIntegrationRPC(ctx, d, "gitlab.listWorkItems", params)
+		if authResp.OK != nil && *authResp.OK {
+			t.Fatalf("expected gitlab.listWorkItems(%+v) to require auth", params)
+		}
+		if authResp.Error == nil || authResp.Error.Code != "auth_required" {
+			t.Fatalf("expected auth_required for gitlab.listWorkItems(%+v), got %+v", params, authResp.Error)
+		}
+	}
 }

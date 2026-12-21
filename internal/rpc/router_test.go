@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,8 +42,118 @@ func TestRouterStatusGetCapabilityNegotiation(t *testing.T) {
 	if status.ProtocolVersion != 3 || status.MinProtocolVersion != 2 || status.MinClientVersion != 2 || status.MinServerVersion != 2 {
 		t.Fatalf("unexpected protocol versions: %+v", status)
 	}
-	if status.RuntimeID != "rt-status-1" || status.GraphStatus != "ready" || status.PairedDeviceID != "dev-9" {
+	if status.RuntimeID != "rt-status-1" || status.GraphStatus != "ready" || status.PairedDeviceID != "dev-9" || status.AppVersion != "2.0.0-go" {
 		t.Fatalf("unexpected status fields: %+v", status)
+	}
+	if status.RemoteUpdateSupport == nil ||
+		status.RemoteUpdateSupport.InstallMode != "unsupported-headless-serve" ||
+		status.RemoteUpdateSupport.Automatic ||
+		status.RemoteUpdateSupport.Reason != "updater-unavailable" ||
+		status.RemoteUpdateSupport.ManualOnly {
+		t.Fatalf("unexpected remoteUpdateSupport: %+v", status.RemoteUpdateSupport)
+	}
+	wantPlatform := runtime.GOOS
+	if wantPlatform == "windows" {
+		wantPlatform = "win32"
+	}
+	if status.HostPlatform != wantPlatform {
+		t.Fatalf("expected hostPlatform %q, got %q", wantPlatform, status.HostPlatform)
+	}
+	var rawStatus map[string]any
+	if err := json.Unmarshal(resp.Result, &rawStatus); err != nil {
+		t.Fatalf("unmarshal raw status: %v", err)
+	}
+	if rawStatus["hostPlatform"] != wantPlatform {
+		t.Fatalf("expected JSON hostPlatform %q, got %v", wantPlatform, rawStatus["hostPlatform"])
+	}
+	if rawStatus["appVersion"] != "2.0.0-go" {
+		t.Fatalf("expected JSON appVersion %q, got %v", "2.0.0-go", rawStatus["appVersion"])
+	}
+	rawSupport, ok := rawStatus["remoteUpdateSupport"].(map[string]any)
+	if !ok ||
+		rawSupport["installMode"] != "unsupported-headless-serve" ||
+		rawSupport["automatic"] != false ||
+		rawSupport["reason"] != "updater-unavailable" {
+		t.Fatalf("unexpected JSON remoteUpdateSupport: %v", rawStatus["remoteUpdateSupport"])
+	}
+	if _, hasManualOnly := rawSupport["manualOnly"]; hasManualOnly {
+		t.Fatalf("expected manualOnly omitted from JSON remoteUpdateSupport, got %v", rawSupport)
+	}
+	requiredCaps := []string{
+		rpc.RuntimeStatusCompatCapability,
+		rpc.RuntimeEnvironmentsCapability,
+		rpc.RuntimeAutomaticWorkCapability,
+		rpc.RuntimeSourceFenceCapability,
+		rpc.ProjectHostSetupCapability,
+		rpc.TaskSourceContextCapability,
+		rpc.WorkspaceRunContextCapability,
+		rpc.ManagedServerCapability,
+		rpc.RemoteServerUpdateCapability,
+		rpc.SkillInstallCapability,
+		rpc.SkillBundleInstallCapability,
+		rpc.SkillInstallCancelCapability,
+		rpc.SkillInstallProgressCapability,
+		rpc.SkillInstallResultV2Capability,
+		rpc.SkillUploadCapability,
+		rpc.SkillManagementCapability,
+		rpc.SkillInstallProvidersCapability,
+		rpc.SkillDeleteCapability,
+		rpc.BundledOrcaSkillCapability,
+		rpc.BundledOrcaSkillRenamesCapability,
+		rpc.BundledOrcaSkillAutoUpdateCapability,
+		rpc.MCPServersRuntimeCapability,
+		rpc.BotsMobileCapability,
+		rpc.BotsCreateCapability,
+		rpc.BotsGroupsCapability,
+		rpc.BotsToolsOwnedSignInCapability,
+		rpc.BotsConnectorsCapability,
+		rpc.BotsItemsCapability,
+		rpc.BotsItemReassignCapability,
+		rpc.BotsAvatarColorCapability,
+		rpc.BotsAvatarOutfitCapability,
+		rpc.BotsProjectBindingCapability,
+		rpc.AutomationListHostScopeCapability,
+		rpc.AutomationOwnerFencingCapability,
+		rpc.AutomationCreateIdempotencyCapability,
+		rpc.AutomationExtraAgentArgsCapability,
+		rpc.AutomationSetupChoiceCapability,
+		rpc.AutomationSurfaceCapability,
+		rpc.AutomationLaunchSetupCapability,
+		rpc.FilePathsExistCapability,
+		rpc.FileHostPathsExistCapability,
+		rpc.FileDocPreviewCapability,
+		rpc.FileReadDirPagedCapability,
+		rpc.FileWriteDiskPreconditionCapability,
+		rpc.FileWriteIdenticalCapability,
+		rpc.FileMutationOwnershipCapability,
+		rpc.StagedFileSaveCapability,
+		rpc.TerminalArtifactChunkCapability,
+		rpc.MobileFileWriteCapability,
+		rpc.MobileFileContentSearchCapability,
+		rpc.FileMobileExplorerMutationsCapability,
+		rpc.BrowserTabHistoryStateCapability,
+		rpc.BrowserGoogleCookieClearCapability,
+		rpc.BrowserProfileCookieClearCapability,
+		rpc.BrowserStopHardReloadCapability,
+		rpc.BrowserMobileStopCapability,
+		rpc.BrowserPageZoomCapability,
+		rpc.BrowserSiteDisplayCapability,
+		rpc.BrowserSiteFitWidthCapability,
+		rpc.BrowserFindInPageCapability,
+		rpc.BrowserAudioMuteCapability,
+		rpc.BrowserPagePromptsCapability,
+	}
+	for _, capName := range requiredCaps {
+		if !slices.Contains(status.Capabilities, capName) {
+			t.Fatalf("missing required capability %q in status.Capabilities: %v", capName, status.Capabilities)
+		}
+	}
+	seenCaps := make(map[string]bool, len(status.Capabilities))
+	for _, capName := range status.Capabilities {
+		if seenCaps[capName] {
+			t.Fatalf("duplicate capability %q in DefaultServerCapabilities", capName)
+		}
+		seenCaps[capName] = true
 	}
 	if len(status.NegotiatedCapabilities) != 1 || status.NegotiatedCapabilities[0] != rpc.StagedReplyCapability {
 		t.Fatalf("unexpected negotiatedCapabilities: %v", status.NegotiatedCapabilities)

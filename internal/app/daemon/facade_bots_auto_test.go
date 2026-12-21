@@ -165,8 +165,15 @@ func TestFacadeBotsAutoBotsAndAutomationLifecycle(t *testing.T) {
 	mustCallBotsAutoOK(t, ctx, r, "bots.sendRunAgain", map[string]any{"botId": "bot-alpha", "taskId": "task-2", "input": "ping"})
 
 	act := mustCallBotsAutoOK(t, ctx, r, "bots.activity", map[string]any{"botId": "bot-alpha"})
-	if len(act["activity"].([]any)) == 0 {
-		t.Fatalf("expected non-empty activity log")
+	actObj, ok := act["activity"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected activity object with workers/inProgress/completed/automations/waits, got %+v", act["activity"])
+	}
+	if _, hasWorkers := actObj["workers"].([]any); !hasWorkers {
+		t.Fatalf("expected non-nil workers array in bots.activity, got %+v", actObj)
+	}
+	if len(act["notices"].([]any)) == 0 {
+		t.Fatalf("expected non-empty activity notices")
 	}
 
 	// Share prepare must strip sensitive settings.
@@ -442,4 +449,523 @@ func TestFacadeBotsAutoGoogleSetupImportHostKeyAndPersistence(t *testing.T) {
 		t.Fatalf("expected googleSetup.hasHostKey hydrated on fresh state, got %+v", gsRes)
 	}
 	_ = auth.ErrSecretNotFound
+}
+
+func TestFacadeBotsAutoUpstreamDTOSchemas(t *testing.T) {
+	_, r := newFacadeBotsAutoTestDaemon(t)
+	ctx := context.Background()
+
+	assertValidBotDTO := func(t *testing.T, dto map[string]any) {
+		t.Helper()
+		for _, k := range []string{"id", "name", "folder", "folderWorkspaceId", "agent"} {
+			if s, ok := dto[k].(string); !ok || s == "" {
+				t.Fatalf("expected non-empty string %q in bot DTO, got %+v", k, dto)
+			}
+		}
+		if dto["hostId"] != "local" {
+			t.Fatalf("expected hostId=local, got %+v", dto["hostId"])
+		}
+		folder := dto["folder"].(string)
+		for i := 0; i < len(folder); i++ {
+			c := folder[i]
+			valid := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || (c == '-' && i > 0 && i < len(folder)-1 && folder[i-1] != '-')
+			if !valid {
+				t.Fatalf("folder %q does not match /^[a-z0-9]+(?:-[a-z0-9]+)*$/", folder)
+			}
+		}
+		if dto["avatar"] != nil {
+			if _, ok := dto["avatar"].(string); !ok {
+				t.Fatalf("expected avatar string or null, got %+v", dto["avatar"])
+			}
+		}
+		if _, ok := dto["paused"].(bool); !ok {
+			t.Fatalf("expected boolean paused, got %+v", dto["paused"])
+		}
+		notif, ok := dto["notifications"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected notifications object, got %+v", dto["notifications"])
+		}
+		for _, nk := range []string{"needsPermission", "taskComplete", "couldNotFinish"} {
+			if _, ok := notif[nk].(bool); !ok {
+				t.Fatalf("expected boolean notifications.%s, got %+v", nk, notif)
+			}
+		}
+		if _, ok := dto["members"].([]any); !ok {
+			t.Fatalf("expected members array, got %+v", dto["members"])
+		}
+		if _, has := dto["slack"]; !has {
+			t.Fatalf("expected slack key (null or object), got %+v", dto)
+		}
+		for _, tk := range []string{"createdAt", "updatedAt"} {
+			ts, ok := dto[tk].(float64)
+			if !ok || ts < 1_000_000_000_000 || ts != float64(int64(ts)) {
+				t.Fatalf("expected Unix-ms integer %s, got %#v", tk, dto[tk])
+			}
+		}
+	}
+
+	// Create using upstream shape (no id, optional agent omitted -> defaults to claude).
+	created := mustCallBotsAutoOK(t, ctx, r, "bots.create", map[string]any{
+		"name": "My Review Bot!",
+	})
+	botObj, ok := created["bot"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected { bot: ... } wrapper from bots.create, got %+v", created)
+	}
+	assertValidBotDTO(t, botObj)
+	botID := botObj["id"].(string)
+
+	// bots.get returns valid DTO.
+	got := mustCallBotsAutoOK(t, ctx, r, "bots.get", map[string]any{"botId": botID})
+	assertValidBotDTO(t, got["bot"].(map[string]any))
+
+	// bots.list returns valid DTOs + upstream sidebar metadata.
+	listed := mustCallBotsAutoOK(t, ctx, r, "bots.list", nil)
+	if listed["botsEnabled"] != true {
+		t.Fatalf("expected botsEnabled=true, got %+v", listed)
+	}
+	botsSlice, ok := listed["bots"].([]any)
+	if !ok || len(botsSlice) != 1 {
+		t.Fatalf("expected 1 bot in bots.list, got %+v", listed["bots"])
+	}
+	assertValidBotDTO(t, botsSlice[0].(map[string]any))
+	if _, ok := listed["botSidebarView"].(map[string]any); !ok {
+		t.Fatalf("expected botSidebarView map, got %+v", listed["botSidebarView"])
+	}
+	if _, ok := listed["botSidebarFolders"].(map[string]any); !ok {
+		t.Fatalf("expected botSidebarFolders map, got %+v", listed["botSidebarFolders"])
+	}
+
+	// bots.update with upstream { botId, updates: { ... } } shape.
+	updated := mustCallBotsAutoOK(t, ctx, r, "bots.update", map[string]any{
+		"botId": botID,
+		"updates": map[string]any{
+			"name":   "Renamed Bot",
+			"paused": true,
+			"notifications": map[string]any{
+				"needsPermission": false,
+				"taskComplete":    true,
+				"couldNotFinish":  true,
+			},
+		},
+	})
+	upBot := updated["bot"].(map[string]any)
+	assertValidBotDTO(t, upBot)
+	if upBot["name"] != "Renamed Bot" || upBot["paused"] != true {
+		t.Fatalf("unexpected updated bot: %+v", upBot)
+	}
+
+	// automation.create with upstream rrule shape.
+	createdAuto := mustCallBotsAutoOK(t, ctx, r, "automation.create", map[string]any{
+		"name":    "Morning Check",
+		"prompt":  "Summarize PRs",
+		"agentId": "codex",
+		"rrule":   "FREQ=DAILY;BYHOUR=9;BYMINUTE=30",
+		"dtstart": 1700000000000,
+	})
+	autoObj, ok := createdAuto["automation"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected { automation: ... } wrapper, got %+v", createdAuto)
+	}
+	autoID := autoObj["id"].(string)
+	if autoObj["executionTargetType"] != "local" || autoObj["executionTargetId"] != "local" || autoObj["agentId"] != "codex" {
+		t.Fatalf("unexpected automation DTO: %+v", autoObj)
+	}
+
+	// automation.list with self selector returns scoped items matching validateAutomationListResponse.
+	autoList := mustCallBotsAutoOK(t, ctx, r, "automation.list", map[string]any{
+		"selector": map[string]any{"kind": "self"},
+	})
+	items, ok := autoList["items"].([]any)
+	if !ok || len(items) != 1 {
+		t.Fatalf("expected 1 scoped automation item, got %+v", autoList)
+	}
+	item0 := items[0].(map[string]any)
+	if item0["automationId"] != autoID || item0["selector"].(map[string]any)["kind"] != "self" {
+		t.Fatalf("unexpected scoped item: %+v", item0)
+	}
+
+	// automation.list with ssh selector returns empty list.
+	sshList := mustCallBotsAutoOK(t, ctx, r, "automation.list", map[string]any{
+		"selector": map[string]any{"kind": "ssh", "targetId": "t1", "expectedTargetGeneration": 1},
+	})
+	if len(sshList["automations"].([]any)) != 0 || len(sshList["items"].([]any)) != 0 {
+		t.Fatalf("expected empty ssh-scoped automation list, got %+v", sshList)
+	}
+
+	// automation.runNow + automation.runs with upstream automationId param.
+	runNow := mustCallBotsAutoOK(t, ctx, r, "automation.runNow", map[string]any{"id": autoID})
+	runObj, ok := runNow["run"].(map[string]any)
+	if !ok || runObj["automationId"] != autoID || runObj["status"] != "completed" {
+		t.Fatalf("unexpected runNow DTO: %+v", runNow)
+	}
+	runsRes := mustCallBotsAutoOK(t, ctx, r, "automation.runs", map[string]any{"automationId": autoID})
+	if runs, ok := runsRes["runs"].([]any); !ok || len(runs) != 1 {
+		t.Fatalf("expected 1 run via automationId, got %+v", runsRes)
+	}
+	if _, hasCursor := runsRes["nextCursor"]; !hasCursor {
+		t.Fatalf("expected nextCursor key in automation.runs, got %+v", runsRes)
+	}
+
+	mustCallBotsAutoOK(t, ctx, r, "bots.delete", map[string]any{"botId": botID})
+}
+
+func TestFacadeBotsAutoFolderWorkspaceLifecycleAndAutomationFields(t *testing.T) {
+	d, r := newFacadeBotsAutoTestDaemon(t)
+	d.registerWorkspaceDomainFacades(r)
+	ctx := context.Background()
+
+	// Create a bot -> matching FolderWorkspace must appear in folderWorkspace.list and dir must exist on disk.
+	created := mustCallBotsAutoOK(t, ctx, r, "bots.create", map[string]any{
+		"name": "Sidebar Bot",
+	})
+	botObj := created["bot"].(map[string]any)
+	botID := botObj["id"].(string)
+	fwID := botObj["folderWorkspaceId"].(string)
+
+	fwList := mustCallBotsAutoOK(t, ctx, r, "folderWorkspace.list", nil)
+	fws, ok := fwList["folderWorkspaces"].([]any)
+	if !ok || len(fws) != 1 {
+		t.Fatalf("expected 1 folderWorkspace for created bot, got %+v", fwList)
+	}
+	fw := fws[0].(map[string]any)
+	if fw["id"] != fwID || fw["name"] != "Sidebar Bot" {
+		t.Fatalf("unexpected folderWorkspace: %+v (want id=%s)", fw, fwID)
+	}
+	folderPath, _ := fw["folderPath"].(string)
+	if folderPath == "" {
+		t.Fatalf("expected non-empty folderPath, got %+v", fw)
+	}
+	if st, err := os.Stat(folderPath); err != nil || !st.IsDir() {
+		t.Fatalf("expected bot folder path %q to exist as dir, err=%v", folderPath, err)
+	}
+
+	// Delete the folderWorkspace out-of-band, then call bots.list -> must re-hydrate it!
+	mustCallBotsAutoOK(t, ctx, r, "folderWorkspace.delete", map[string]any{"id": fwID})
+	fwEmpty := mustCallBotsAutoOK(t, ctx, r, "folderWorkspace.list", nil)
+	if len(fwEmpty["folderWorkspaces"].([]any)) != 0 {
+		t.Fatalf("expected folderWorkspace deleted before hydration test")
+	}
+	mustCallBotsAutoOK(t, ctx, r, "bots.list", nil)
+	fwHydrated := mustCallBotsAutoOK(t, ctx, r, "folderWorkspace.list", nil)
+	if len(fwHydrated["folderWorkspaces"].([]any)) != 1 {
+		t.Fatalf("expected bots.list to hydrate missing folderWorkspace, got %+v", fwHydrated)
+	}
+
+	// Delete bot -> matching folderWorkspace should be cleaned up.
+	mustCallBotsAutoOK(t, ctx, r, "bots.delete", map[string]any{"id": botID})
+	fwAfterDel := mustCallBotsAutoOK(t, ctx, r, "folderWorkspace.list", nil)
+	if len(fwAfterDel["folderWorkspaces"].([]any)) != 0 {
+		t.Fatalf("expected folderWorkspace cleaned up on bots.delete, got %+v", fwAfterDel)
+	}
+
+	// Automation create with ownerFencing, idempotencyKey, extraAgentArgs, setupChoice.
+	auto1 := mustCallBotsAutoOK(t, ctx, r, "automation.create", map[string]any{
+		"name":           "Fenced Check",
+		"prompt":         "Check CI",
+		"agentId":        "claude",
+		"rrule":          "FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
+		"dtstart":        1700000000000,
+		"idempotencyKey": "idem-key-1",
+		"extraAgentArgs": "--verbose",
+		"setupChoice":    "skip",
+		"expectedOwner":  map[string]any{"selector": map[string]any{"kind": "self"}},
+	})
+	autoObj1 := auto1["automation"].(map[string]any)
+	if autoObj1["extraAgentArgs"] != "--verbose" || autoObj1["setupChoice"] != "skip" || autoObj1["creationKey"] != "idem-key-1" {
+		t.Fatalf("unexpected automation metadata: %+v", autoObj1)
+	}
+	// Idempotent replay with same idempotencyKey returns same automation ID.
+	auto2 := mustCallBotsAutoOK(t, ctx, r, "automation.create", map[string]any{
+		"name":           "Fenced Check",
+		"prompt":         "Check CI",
+		"idempotencyKey": "idem-key-1",
+	})
+	if auto2["automation"].(map[string]any)["id"] != autoObj1["id"] {
+		t.Fatalf("expected idempotent replay to return same id, got %v vs %v", auto2["id"], autoObj1["id"])
+	}
+	// Non-self expectedOwner fails closed.
+	resp := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeLocal}, contracts.RPCRequest{
+		ID:     "auto-bad-owner",
+		Method: "automation.show",
+		Params: json.RawMessage(`{"id":"` + autoObj1["id"].(string) + `","expectedOwner":{"selector":{"kind":"ssh","targetId":"t1","targetGeneration":1}}}`),
+	})
+	if resp.OK != nil && *resp.OK {
+		t.Fatalf("expected non-self expectedOwner to fail closed")
+	}
+	// Run now -> status=completed, scheduledFor and finishedAt populated.
+	runResp := mustCallBotsAutoOK(t, ctx, r, "automation.runNow", map[string]any{
+		"id":            autoObj1["id"],
+		"expectedOwner": map[string]any{"selector": map[string]any{"kind": "self"}},
+	})
+	runObj := runResp["run"].(map[string]any)
+	if runObj["status"] != "completed" || runObj["scheduledFor"] == nil || runObj["finishedAt"] == nil {
+		t.Fatalf("unexpected automation run DTO: %+v", runObj)
+	}
+	// CancelRun accepts upstream automationId param.
+	mustCallBotsAutoOK(t, ctx, r, "automation.cancelRun", map[string]any{
+		"automationId":  autoObj1["id"],
+		"runId":         runObj["id"],
+		"expectedOwner": map[string]any{"selector": map[string]any{"kind": "self"}},
+	})
+}
+
+func TestFacadeBotsAutoFolderWorkspaceBareSlugNoShowCall(t *testing.T) {
+	d, r := newFacadeBotsAutoTestDaemon(t)
+	ctx := context.Background()
+
+	// Register a minimal folderWorkspace facade that traps folderWorkspace.show to prove
+	// ensureBotFolderWorkspace never triggers folderWorkspace.show RPC error traces.
+	var (
+		mu      sync.Mutex
+		folders = make(map[string]map[string]any)
+	)
+	r.Register("folderWorkspace.show", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		t.Fatalf("ensureBotFolderWorkspace must not call folderWorkspace.show")
+		return nil, nil
+	})
+	r.Register("folderWorkspace.list", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		list := make([]any, 0, len(folders))
+		for _, fw := range folders {
+			list = append(list, fw)
+		}
+		return map[string]any{"folderWorkspaces": list, "workspaces": list}, nil
+	})
+	r.Register("folderWorkspace.create", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p map[string]any
+		if err := json.Unmarshal(params, &p); err != nil {
+			return nil, err
+		}
+		id, _ := p["id"].(string)
+		mu.Lock()
+		folders[id] = p
+		mu.Unlock()
+		return map[string]any{"folderWorkspace": p}, nil
+	})
+	r.Register("folderWorkspace.delete", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(params, &p)
+		mu.Lock()
+		delete(folders, p.ID)
+		mu.Unlock()
+		return map[string]any{"ok": true}, nil
+	})
+
+	created := mustCallBotsAutoOK(t, ctx, r, "bots.create", map[string]any{"name": "Bare Slug Bot"})
+	botObj := created["bot"].(map[string]any)
+	folder, _ := botObj["folder"].(string)
+	fwID, _ := botObj["folderWorkspaceId"].(string)
+	if folder == "" || fwID != folder || strings.HasPrefix(fwID, "folder:") {
+		t.Fatalf("expected bare slug folderWorkspaceId matching folder (no folder: prefix), got folder=%q fwID=%q", folder, fwID)
+	}
+	if botObj["hostId"] != "local" {
+		t.Fatalf("expected hostId=local, got %+v", botObj["hostId"])
+	}
+
+	fwList := mustCallBotsAutoOK(t, ctx, r, "folderWorkspace.list", nil)
+	fws := fwList["folderWorkspaces"].([]any)
+	if len(fws) != 1 {
+		t.Fatalf("expected 1 folderWorkspace, got %+v", fwList)
+	}
+	fw := fws[0].(map[string]any)
+	if fw["id"] != fwID || strings.HasPrefix(fw["id"].(string), "folder:") {
+		t.Fatalf("expected folderWorkspace id=%q without folder: prefix, got %+v", fwID, fw)
+	}
+
+	// Re-hydrating via bots.list also avoids folderWorkspace.show.
+	mustCallBotsAutoOK(t, ctx, r, "bots.list", nil)
+	// Deleting the bot removes the bare-slug folder workspace.
+	mustCallBotsAutoOK(t, ctx, r, "bots.delete", map[string]any{"id": botObj["id"]})
+	mu.Lock()
+	remaining := len(folders)
+	mu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected bare-slug folderWorkspace deleted, remaining=%d", remaining)
+	}
+	_ = d
+}
+
+func TestFacadeBotsAutoAutomationRunContextPersistenceAndDTO(t *testing.T) {
+	d, r := newFacadeBotsAutoTestDaemon(t)
+	ctx := context.Background()
+
+	runCtx := map[string]any{
+		"kind":               "workspace-run",
+		"projectId":          "proj-alpha",
+		"hostId":             "local",
+		"projectHostSetupId": "setup-alpha-local",
+		"repoId":             "repo-alpha",
+		"workspaceId":        "wt-alpha",
+		"path":               "/tmp/alpha",
+	}
+	created := mustCallBotsAutoOK(t, ctx, r, "automation.create", map[string]any{
+		"name":       "Daily Alpha",
+		"prompt":     "Run checks",
+		"agentId":    "claude",
+		"rrule":      "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+		"dtstart":    1700000000000,
+		"runContext": runCtx,
+	})
+	auto := created["automation"].(map[string]any)
+	autoID := auto["id"].(string)
+	assertAutoRunCtx := func(label string, obj map[string]any) {
+		t.Helper()
+		if obj["projectId"] != "proj-alpha" || obj["repoId"] != "repo-alpha" || obj["workspaceId"] != "wt-alpha" {
+			t.Fatalf("%s: expected projectId=proj-alpha repoId=repo-alpha workspaceId=wt-alpha, got %+v", label, obj)
+		}
+		gotRC, ok := obj["runContext"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s: expected runContext map, got %#v", label, obj["runContext"])
+		}
+		for k, want := range runCtx {
+			if gotRC[k] != want {
+				t.Fatalf("%s: runContext[%s]=%v, want %v", label, k, gotRC[k], want)
+			}
+		}
+	}
+	assertAutoRunCtx("create", auto)
+
+	shown := mustCallBotsAutoOK(t, ctx, r, "automation.show", map[string]any{"id": autoID})
+	assertAutoRunCtx("show", shown["automation"].(map[string]any))
+
+	// Re-register on a fresh router to simulate daemon restart and verify store re-hydration.
+	r2 := rpc.NewRouter(rpc.RouterOptions{
+		RuntimeID:  "test-rt-2",
+		SourceID:   "test-src-2",
+		AppVersion: "test",
+	})
+	d.registerBotsAutoDomainFacades(r2)
+
+	listed := mustCallBotsAutoOK(t, ctx, r2, "automation.list", nil)
+	autos := listed["automations"].([]any)
+	if len(autos) != 1 {
+		t.Fatalf("expected 1 listed automation, got %+v", listed)
+	}
+	assertAutoRunCtx("list-after-rehydrate", autos[0].(map[string]any))
+
+	// Update runContext -> updates derived projectId/repoId/workspaceId too.
+	nextRC := map[string]any{
+		"kind":               "workspace-run",
+		"projectId":          "proj-beta",
+		"hostId":             "local",
+		"projectHostSetupId": "setup-beta-local",
+		"repoId":             "repo-beta",
+		"workspaceId":        "wt-beta",
+		"path":               "/tmp/beta",
+	}
+	updated := mustCallBotsAutoOK(t, ctx, r2, "automation.update", map[string]any{
+		"id": autoID,
+		"updates": map[string]any{
+			"runContext": nextRC,
+		},
+	})
+	updObj := updated["automation"].(map[string]any)
+	if updObj["projectId"] != "proj-beta" || updObj["repoId"] != "repo-beta" || updObj["workspaceId"] != "wt-beta" {
+		t.Fatalf("expected updated projectId/repoId/workspaceId from runContext, got %+v", updObj)
+	}
+	if updObj["runContext"].(map[string]any)["path"] != "/tmp/beta" {
+		t.Fatalf("expected updated runContext.path=/tmp/beta, got %+v", updObj["runContext"])
+	}
+
+	// Invalid non-object runContext fails closed.
+	badResp := r2.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeLocal}, contracts.RPCRequest{
+		ID:     "auto-bad-rc",
+		Method: "automation.update",
+		Params: json.RawMessage(`{"id":"` + autoID + `","updates":{"runContext":"bad"}}`),
+	})
+	if badResp.OK != nil && *badResp.OK {
+		t.Fatalf("expected invalid runContext update to fail closed")
+	}
+}
+
+func TestFacadeBotsAutoAutomationStripsIDSelectorPrefix(t *testing.T) {
+	d, r := newFacadeBotsAutoTestDaemon(t)
+	ctx := context.Background()
+
+	created := mustCallBotsAutoOK(t, ctx, r, "automation.create", map[string]any{
+		"name":      "Run Now Check",
+		"prompt":    "Ping",
+		"agentId":   "claude",
+		"rrule":     "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+		"dtstart":   1700000000000,
+		"repo":      "id:repo-1",
+		"workspace": "id:repo-1::/tmp/demo",
+		"runContext": map[string]any{
+			"kind":        "workspace-run",
+			"projectId":   "id:repo:proj-1",
+			"repoId":      "id:repo-1",
+			"workspaceId": "id:repo-1::/tmp/demo",
+		},
+	})
+	auto := created["automation"].(map[string]any)
+	autoID := auto["id"].(string)
+	if auto["projectId"] != "repo-1" || auto["repoId"] != "repo-1" || auto["workspaceId"] != "repo-1::/tmp/demo" {
+		t.Fatalf("create: expected stripped selector ids, got projectId=%v repoId=%v workspaceId=%v",
+			auto["projectId"], auto["repoId"], auto["workspaceId"])
+	}
+	rc := auto["runContext"].(map[string]any)
+	if rc["projectId"] != "repo:proj-1" || rc["repoId"] != "repo-1" || rc["workspaceId"] != "repo-1::/tmp/demo" {
+		t.Fatalf("create: expected runContext ids stripped with repo: preserved, got %+v", rc)
+	}
+
+	// Verify persisted state via show and list.
+	shown := mustCallBotsAutoOK(t, ctx, r, "automation.show", map[string]any{"id": autoID})["automation"].(map[string]any)
+	if shown["projectId"] != "repo-1" || shown["repoId"] != "repo-1" || shown["workspaceId"] != "repo-1::/tmp/demo" {
+		t.Fatalf("show: expected stripped selector ids, got %+v", shown)
+	}
+
+	// Update with prefixed repo/workspace/runContext.
+	updated := mustCallBotsAutoOK(t, ctx, r, "automation.update", map[string]any{
+		"id": autoID,
+		"updates": map[string]any{
+			"repo":      "id:repo:proj-2",
+			"workspace": "id:repo-2::/tmp/demo-2",
+		},
+	})["automation"].(map[string]any)
+	if updated["projectId"] != "repo:proj-2" || updated["repoId"] != "repo:proj-2" || updated["workspaceId"] != "repo-2::/tmp/demo-2" {
+		t.Fatalf("update: expected stripped selector ids with repo: preserved, got projectId=%v repoId=%v workspaceId=%v",
+			updated["projectId"], updated["repoId"], updated["workspaceId"])
+	}
+
+	updatedRC := mustCallBotsAutoOK(t, ctx, r, "automation.update", map[string]any{
+		"id": autoID,
+		"updates": map[string]any{
+			"runContext": map[string]any{
+				"projectId":   "id:repo-3",
+				"repoId":      "id:repo-3",
+				"workspaceId": "id:repo-3::/tmp/demo-3",
+			},
+		},
+	})["automation"].(map[string]any)
+	urc := updatedRC["runContext"].(map[string]any)
+	if urc["projectId"] != "repo-3" || urc["repoId"] != "repo-3" || urc["workspaceId"] != "repo-3::/tmp/demo-3" {
+		t.Fatalf("update runContext: expected stripped ids, got %+v", urc)
+	}
+
+	// Defensive stripping in automationToDTO for pre-existing prefixed metadata.
+	rawAuto, err := d.botScheduler.Get(autoID)
+	if err != nil {
+		t.Fatalf("get automation: %v", err)
+	}
+	dto := automationToDTO(rawAuto, automationUIMeta{
+		ProjectID:   "id:repo-legacy",
+		RepoID:      "id:repo-legacy",
+		WorkspaceID: "id:repo-legacy::/tmp/legacy",
+		RunContext: map[string]any{
+			"projectId":   "id:repo:legacy",
+			"repoId":      "id:repo-legacy",
+			"workspaceId": "id:repo-legacy::/tmp/legacy",
+		},
+	})
+	if dto["projectId"] != "repo-legacy" || dto["repoId"] != "repo-legacy" || dto["workspaceId"] != "repo-legacy::/tmp/legacy" {
+		t.Fatalf("dto: expected defensive id: stripping, got %+v", dto)
+	}
+	drc := dto["runContext"].(map[string]any)
+	if drc["projectId"] != "repo:legacy" || drc["repoId"] != "repo-legacy" || drc["workspaceId"] != "repo-legacy::/tmp/legacy" {
+		t.Fatalf("dto runContext: expected defensive id: stripping with repo: preserved, got %+v", drc)
+	}
 }

@@ -785,6 +785,23 @@ func glProjectPath(ref integrations.RepoRef, suffix string) string {
 	return fmt.Sprintf("/projects/%s%s", url.PathEscape(id), suffix)
 }
 
+func hasNoRemoteRef(ref integrations.RepoRef) bool {
+	return strings.TrimSpace(ref.Host) == "" && strings.TrimSpace(ref.Owner) == ""
+}
+
+func emptyWorkItemsResponse() map[string]any {
+	return map[string]any{
+		"items": []any{},
+		"sources": map[string]any{
+			"issues":            nil,
+			"prs":               nil,
+			"originCandidate":   nil,
+			"upstreamCandidate": nil,
+			"ineligible":        true,
+		},
+	}
+}
+
 func requireOwnerRepo(ref integrations.RepoRef) error {
 	if strings.TrimSpace(ref.Owner) == "" || strings.TrimSpace(ref.Repo) == "" {
 		return fmt.Errorf("%w: owner and repo (or slug/remoteUrl) are required", contracts.ErrInvalidParams)
@@ -856,6 +873,9 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		ref, err := parseRepoRefParams(params)
 		if err != nil {
 			return nil, err
+		}
+		if hasNoRemoteRef(ref) {
+			return nil, nil
 		}
 		if err := requireOwnerRepo(ref); err != nil {
 			return nil, err
@@ -1154,9 +1174,12 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 
 	r.Register("github.listWorkItems", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Query string `json:"query"`
-			State string `json:"state"`
-			Page  int    `json:"page"`
+			Query    string `json:"query"`
+			State    string `json:"state"`
+			Page     int    `json:"page"`
+			RepoID   string `json:"repoId"`
+			RepoPath string `json:"repoPath"`
+			Repo     string `json:"repo"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -1164,6 +1187,10 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		ref, err := parseRepoRefParams(params)
 		if err != nil {
 			return nil, err
+		}
+		hasLocalRepo := strings.TrimSpace(p.RepoID) != "" || strings.TrimSpace(p.RepoPath) != "" || strings.TrimSpace(p.Repo) != ""
+		if hasNoRemoteRef(ref) && (hasLocalRepo || p.Query == "") {
+			return emptyWorkItemsResponse(), nil
 		}
 		if p.Query != "" {
 			q := url.Values{}
@@ -1241,6 +1268,9 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
+		if hasNoRemoteRef(ref) {
+			return nil, nil
+		}
 		if err := requireOwnerRepo(ref); err != nil {
 			return nil, err
 		}
@@ -1251,6 +1281,9 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		pr, err := gc.FindPullRequestByBranch(ctx, ref, p.Branch)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
+		}
+		if pr == nil {
+			return nil, nil
 		}
 		return map[string]any{"pullRequest": pr}, nil
 	})
@@ -1955,6 +1988,9 @@ func (f *integrationsFacade) registerGitLab(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
+		if hasNoRemoteRef(ref) && strings.TrimSpace(ref.Project) == "" {
+			return emptyWorkItemsResponse(), nil
+		}
 		return glREST(ctx, http.MethodGet, glProjectPath(ref, "/issues"), nil)
 	})
 
@@ -2334,9 +2370,10 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 
 	r.Register("hostedReview.forBranch", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Branch       string `json:"branch"`
-			RepoPath     string `json:"repoPath"`
-			ForceRefresh bool   `json:"forceRefresh"`
+			Branch            string `json:"branch"`
+			RepoPath          string `json:"repoPath"`
+			ForceRefresh      bool   `json:"forceRefresh"`
+			ReportReadOutcome bool   `json:"reportReadOutcome"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -2344,6 +2381,15 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		ref, err := parseRepoRefParams(params)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
+		}
+		emptyReply := func() any {
+			if p.ReportReadOutcome {
+				return map[string]any{"review": nil, "readOutcome": "cached"}
+			}
+			return nil
+		}
+		if hasNoRemoteRef(ref) || strings.TrimSpace(ref.Host) == "" {
+			return emptyReply(), nil
 		}
 		if err := requireParam("branch", p.Branch); err != nil {
 			return nil, err
@@ -2361,6 +2407,9 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		pr, err := svc.LookupBranchPR(ctx, scope, ref, p.Branch, p.ForceRefresh)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
+		}
+		if pr == nil {
+			return emptyReply(), nil
 		}
 		return map[string]any{"provider": string(prov.Kind()), "pullRequest": pr}, nil
 	})
@@ -2386,6 +2435,9 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		ref, err := parseRepoRefParams(params)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
+		}
+		if strings.TrimSpace(ref.Host) == "" {
+			return hostedreview.CreationEligibility{Eligible: false, Reason: "unsupported_provider"}, nil
 		}
 		svc := f.newHostedReviewService(ctx)
 		prov, err := svc.ProviderForHost(ref.Host)

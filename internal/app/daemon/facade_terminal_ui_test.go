@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +13,9 @@ import (
 	"time"
 
 	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/pty"
 	"github.com/Code000-211/GORCA/internal/rpc"
+	"github.com/Code000-211/GORCA/internal/store"
 )
 
 var terminalUIAssignedNamespaces = map[string]bool{
@@ -781,5 +784,1280 @@ func TestFacadeTerminalUIRestartHydrationAndMoveRollback(t *testing.T) {
 	}
 	if !foundTerm {
 		t.Fatalf("expected hydrated terminal term-persist-1 in terminal.list, got %+v", termsRes.Terminals)
+	}
+}
+
+func TestFacadeTerminalUIBugFixesMultiplexAndContracts(t *testing.T) {
+	d, ctx := startTestDaemonWithTerminalUI(t)
+	r := d.Router()
+
+	// --- BUG-1a: terminal.create return shape aligns with RuntimeTerminalCreate ---
+	var created struct {
+		SessionID     string  `json:"sessionId"`
+		Handle        string  `json:"handle"`
+		PtyID         string  `json:"ptyId"`
+		IncarnationID uint64  `json:"incarnationId"`
+		WorktreeID    string  `json:"worktreeId"`
+		Title         *string `json:"title"`
+		PaneID        string  `json:"paneId"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.create", map[string]any{
+		"sessionId":  "bug1-a",
+		"worktreeId": "wt-bug1",
+		"cols":       80,
+		"rows":       24,
+		"inMemory":   true,
+	}), &created)
+	if created.Handle != "bug1-a" || created.PtyID != "bug1-a" || created.SessionID != "bug1-a" ||
+		created.WorktreeID != "wt-bug1" || created.IncarnationID == 0 || created.Title != nil {
+		t.Fatalf("unexpected terminal.create shape: %+v", created)
+	}
+
+	var createdTitled struct {
+		Title *string `json:"title"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.create", map[string]any{
+		"sessionId": "bug1-titled",
+		"title":     "Dev Shell",
+		"inMemory":  true,
+	}), &createdTitled)
+	if createdTitled.Title == nil || *createdTitled.Title != "Dev Shell" {
+		t.Fatalf("expected non-null title 'Dev Shell', got %+v", createdTitled.Title)
+	}
+
+	// --- BUG-1b: terminal.resizeForClient claims interactive owner cleanly, still rejects observers ---
+	callFacadeOK(t, ctx, r, "terminal.focus", map[string]any{"sessionId": "bug1-a", "clientId": "owner-1", "role": "interactive"})
+	callFacadeOK(t, ctx, r, "terminal.resizeForClient", map[string]any{"terminal": "bug1-a", "clientId": "owner-2", "cols": 100, "rows": 30})
+	callFacadeOK(t, ctx, r, "terminal.resizeForClient", map[string]any{"terminal": "bug1-a", "clientId": "owner-2", "mode": "restore"})
+	if bad := callFacadeRaw(ctx, r, "terminal.focus", map[string]any{"sessionId": "bug1-a", "clientId": "obs-1", "role": "observer"}); bad.OK != nil && *bad.OK {
+		t.Fatal("expected observer focus rejection")
+	}
+	if bad := callFacadeRaw(ctx, r, "terminal.resizeForClient", map[string]any{"terminal": "bug1-a", "clientId": "obs-1", "cols": 90, "rows": 25}); bad.OK != nil && *bad.OK {
+		t.Fatal("expected observer resizeForClient rejection")
+	}
+
+	// --- BUG-2: terminal.setViewerColors with optional sessionId and attributes ---
+	var vcHost struct {
+		Applied    bool            `json:"applied"`
+		Attributes json.RawMessage `json:"attributes"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.setViewerColors", map[string]any{
+		"colors":     map[string]string{"foreground": "#111111", "background": "#ffffff"},
+		"attributes": map[string]any{"cursorStyle": "bar", "theme": "light"},
+	}), &vcHost)
+	if !vcHost.Applied || !strings.Contains(string(vcHost.Attributes), "bar") {
+		t.Fatalf("expected host-wide viewer colors applied with attributes, got applied=%v attrs=%s", vcHost.Applied, vcHost.Attributes)
+	}
+	var vcEmpty struct {
+		Applied bool `json:"applied"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.setViewerColors", map[string]any{
+		"colors": map[string]string{},
+	}), &vcEmpty)
+	if vcEmpty.Applied {
+		t.Fatal("expected applied=false for empty colors")
+	}
+	var vcSession struct {
+		Applied   bool   `json:"applied"`
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.setViewerColors", map[string]any{
+		"sessionId": "bug1-a",
+		"colors":    map[string]string{"foreground": "#eeeeee", "background": "#000000"},
+	}), &vcSession)
+	if !vcSession.Applied || vcSession.SessionID != "bug1-a" {
+		t.Fatalf("expected session viewer colors applied, got %+v", vcSession)
+	}
+
+	// --- BUG-3: ui.recordFeatureInteraction accepts bare string AND {"feature": ...}, returns {ui} ---
+	var fi1 struct {
+		UI map[string]any `json:"ui"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "ui.recordFeatureInteraction", "workspace-creation"), &fi1)
+	fiMap1, _ := fi1.UI["featureInteractions"].(map[string]any)
+	wsRec, _ := fiMap1["workspace-creation"].(map[string]any)
+	if wsRec == nil || wsRec["interactionCount"] != float64(1) {
+		t.Fatalf("expected bare string interaction recorded in ui.featureInteractions, got %+v", fi1.UI)
+	}
+	callFacadeOK(t, ctx, r, "ui.recordFeatureInteraction", "cmd-j")
+	var fi2 struct {
+		UI      map[string]any `json:"ui"`
+		Count   int64          `json:"count"`
+		Feature string         `json:"feature"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "ui.recordFeatureInteraction", map[string]any{"feature": "workspace-creation"}), &fi2)
+	if fi2.Feature != "workspace-creation" || fi2.Count != 2 {
+		t.Fatalf("expected object interaction count=2, got %+v", fi2)
+	}
+	fiMap2, _ := fi2.UI["featureInteractions"].(map[string]any)
+	if fiMap2["cmd-j"] == nil {
+		t.Fatalf("expected cmd-j retained in returned ui state, got %+v", fi2.UI)
+	}
+
+	// --- BUG-4: settings.get & settings.update filter auth.*/internal keys & default theme is system ---
+	if err := d.Store().SetSetting(ctx, "auth.paired_devices.v1", `{"version":1,"devices":[{"deviceId":"dev-secret","tokenSha256":"deadbeef"}]}`); err != nil {
+		t.Fatalf("seed auth.paired_devices.v1: %v", err)
+	}
+	if err := d.Store().SetSetting(ctx, "auth.extra", `"secret"`); err != nil {
+		t.Fatalf("seed auth.extra: %v", err)
+	}
+	if err := d.Store().SetSetting(ctx, settingKeyFlat, `{"auth.paired_devices.v1":"leak","editor.tabSize":2}`); err != nil {
+		t.Fatalf("seed settings.flat: %v", err)
+	}
+	var sgRes struct {
+		Settings map[string]any `json:"settings"`
+		Records  []struct {
+			Key string `json:"key"`
+		} `json:"records"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "settings.get", nil), &sgRes)
+	if sgRes.Settings["theme"] != "system" {
+		t.Fatalf("expected default theme 'system', got %#v", sgRes.Settings["theme"])
+	}
+	for k := range sgRes.Settings {
+		if isInternalSettingKey(k) {
+			t.Fatalf("SECURITY: internal key %q leaked in settings.get settings", k)
+		}
+	}
+	for _, rec := range sgRes.Records {
+		if isInternalSettingKey(rec.Key) {
+			t.Fatalf("SECURITY: internal key %q leaked in settings.get records", rec.Key)
+		}
+	}
+	if bad := callFacadeRaw(ctx, r, "settings.get", map[string]any{"key": "auth.paired_devices.v1"}); bad.OK != nil && *bad.OK {
+		t.Fatal("SECURITY: expected settings.get for auth.paired_devices.v1 to be forbidden")
+	}
+	if bad := callFacadeRaw(ctx, r, "settings.update", map[string]any{"key": "auth.paired_devices.v1", "value": "{}"}); bad.OK != nil && *bad.OK {
+		t.Fatal("SECURITY: expected settings.update for auth.paired_devices.v1 to be forbidden")
+	}
+	if bad := callFacadeRaw(ctx, r, "settings.update", map[string]any{"auth.paired_devices.v1": map[string]any{}}); bad.OK != nil && *bad.OK {
+		t.Fatal("SECURITY: expected flat settings.update for auth.paired_devices.v1 to be forbidden")
+	}
+	var suRes struct {
+		Settings map[string]any `json:"settings"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "settings.update", map[string]any{"nativeChatPermissionMode": "ask"}), &suRes)
+	if suRes.Settings["theme"] != "system" || suRes.Settings["nativeChatPermissionMode"] != "ask" {
+		t.Fatalf("expected theme='system' and nativeChatPermissionMode='ask', got %+v", suRes.Settings)
+	}
+	for k := range suRes.Settings {
+		if isInternalSettingKey(k) {
+			t.Fatalf("SECURITY: internal key %q leaked in settings.update", k)
+		}
+	}
+}
+
+func TestDaemonTerminalMultiplexLiveProtocol0x74(t *testing.T) {
+	d, ctx := startTestDaemonWithTerminalUI(t)
+	r := d.Router()
+
+	type capturedFrames struct {
+		mu     sync.Mutex
+		frames []rpc.TerminalStreamFrame
+	}
+	makeCollector := func() (*capturedFrames, func([]byte) bool) {
+		cf := &capturedFrames{}
+		return cf, func(raw []byte) bool {
+			f, ok := rpc.DecodeTerminalFrame(raw)
+			if !ok {
+				return false
+			}
+			cp := make([]byte, len(f.Payload))
+			copy(cp, f.Payload)
+			f.Payload = cp
+			cf.mu.Lock()
+			cf.frames = append(cf.frames, f)
+			cf.mu.Unlock()
+			return true
+		}
+	}
+	waitFor := func(cf *capturedFrames, pred func([]rpc.TerminalStreamFrame) bool, desc string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			cf.mu.Lock()
+			hit := pred(cf.frames)
+			cf.mu.Unlock()
+			if hit {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cf.mu.Lock()
+		defer cf.mu.Unlock()
+		t.Fatalf("timed out waiting for %s (got %d frames: %+v)", desc, len(cf.frames), cf.frames)
+	}
+
+	// Simulate two WS connections ready BEFORE any PTY is spawned.
+	d.onWSConnectionReady("ws-a", rpc.DeviceIdentity{DeviceID: "dev-a", Scope: rpc.CallerScopePaired})
+	d.onWSConnectionReady("ws-b", rpc.DeviceIdentity{DeviceID: "dev-b", Scope: rpc.CallerScopePaired})
+
+	cfA, sendA := makeCollector()
+	cfB, sendB := makeCollector()
+
+	respA := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopePaired, DeviceID: "dev-a", SocketID: "ws-a", SendBinary: sendA}, contracts.RPCRequest{
+		ID:     "mux-a",
+		Method: "terminal.multiplex",
+		Params: json.RawMessage(`{}`),
+	})
+	if respA.OK == nil || !*respA.OK || !strings.Contains(string(respA.Result), `"type":"ready"`) {
+		t.Fatalf("expected terminal.multiplex ready response for ws-a, got %+v", respA)
+	}
+	respB := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopePaired, DeviceID: "dev-b", SocketID: "ws-b", SendBinary: sendB}, contracts.RPCRequest{
+		ID:     "mux-b",
+		Method: "terminal.multiplex",
+		Params: json.RawMessage(`{}`),
+	})
+	if respB.OK == nil || !*respB.OK || !strings.Contains(string(respB.Result), `"type":"ready"`) {
+		t.Fatalf("expected terminal.multiplex ready response for ws-b, got %+v", respB)
+	}
+
+	// Spawn two PTYs AFTER connection ready: one real OS PTY and one in-memory PTY.
+	callFacadeOK(t, ctx, r, "terminal.create", map[string]any{
+		"sessionId": "mux-pty-real",
+		"command":   "/bin/sh",
+		"args":      []string{"-c", "cat"},
+		"cols":      80,
+		"rows":      24,
+	})
+	callFacadeOK(t, ctx, r, "terminal.create", map[string]any{
+		"sessionId": "mux-pty-b",
+		"cols":      80,
+		"rows":      24,
+		"inMemory":  true,
+	})
+	// Pre-populate scrollback before subscribe (including multi-byte UTF-8).
+	callFacadeOK(t, ctx, r, "terminal.send", map[string]any{"sessionId": "mux-pty-b", "data": "boot❯✓\r\n"})
+	// Wait briefly for async output callback to record scrollback.
+	time.Sleep(30 * time.Millisecond)
+
+	// Missing PTY yields Error frame on stream 99.
+	subMissing, _ := json.Marshal(map[string]any{"streamId": 99, "terminal": "does-not-exist"})
+	if err := d.BinaryRouter().Dispatch("ws-a", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSubscribe, StreamID: 0, Payload: subMissing,
+	})); err != nil {
+		t.Fatalf("dispatch missing subscribe: %v", err)
+	}
+	waitFor(cfA, func(fs []rpc.TerminalStreamFrame) bool {
+		for _, f := range fs {
+			if f.Opcode == rpc.TerminalOpcodeError && f.StreamID == 99 && string(f.Payload) == "no_connected_pty" {
+				return true
+			}
+		}
+		return false
+	}, "no_connected_pty error frame")
+
+	// BOTH connections allocate client streamId = 1 for DIFFERENT PTYs!
+	subA, _ := json.Marshal(map[string]any{
+		"streamId":       1,
+		"terminal":       "mux-pty-real",
+		"client":         map[string]any{"id": "browser-a", "type": "desktop"},
+		"viewport":       map[string]any{"cols": 110, "rows": 33},
+		"inputSessionId": "in-sess-a",
+		"capabilities": map[string]any{
+			"ackOutput":             1,
+			"ackOutputSourceRanges": 1,
+			"outputPause":           1,
+			"outputPauseDropNotice": 1,
+			"inputAck":              1,
+			"outputCadence":         1,
+		},
+	})
+	subB, _ := json.Marshal(map[string]any{
+		"streamId": 1,
+		"terminal": map[string]any{"ptyId": "mux-pty-b"},
+		"client":   map[string]any{"id": "browser-b", "type": "desktop"},
+		"capabilities": map[string]any{
+			"outputPause":           1,
+			"outputPauseDropNotice": 1,
+		},
+	})
+	if err := d.BinaryRouter().Dispatch("ws-a", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSubscribe, StreamID: 0, Payload: subA,
+	})); err != nil {
+		t.Fatalf("dispatch subA: %v", err)
+	}
+	if err := d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSubscribe, StreamID: 0, Payload: subB,
+	})); err != nil {
+		t.Fatalf("dispatch subB: %v", err)
+	}
+
+	// Verify ws-b received initial SnapshotStart -> SnapshotChunk("boot❯✓\r\n") -> SnapshotEnd with UTF-16 seq = 8.
+	waitFor(cfB, func(fs []rpc.TerminalStreamFrame) bool {
+		var sawStart, sawChunk, sawEnd bool
+		for _, f := range fs {
+			if f.StreamID != 1 {
+				continue
+			}
+			switch f.Opcode {
+			case rpc.TerminalOpcodeSnapshotStart:
+				if f.Seq == 8 && strings.Contains(string(f.Payload), `"seq":8`) {
+					sawStart = true
+				}
+			case rpc.TerminalOpcodeSnapshotChunk:
+				if string(f.Payload) == "boot❯✓\r\n" {
+					sawChunk = true
+				}
+			case rpc.TerminalOpcodeSnapshotEnd:
+				sawEnd = true
+			}
+		}
+		return sawStart && sawChunk && sawEnd
+	}, "ws-b initial snapshot with UTF-16 seq=8")
+
+	// Verify ws-a received initial SnapshotEnd and viewport was applied to mux-pty-real.
+	waitFor(cfA, func(fs []rpc.TerminalStreamFrame) bool {
+		for _, f := range fs {
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeSnapshotEnd {
+				return true
+			}
+		}
+		return false
+	}, "ws-a initial snapshot end")
+	if sess, ok := d.PTY().Session("mux-pty-real"); !ok || sess.Snapshot().Cols != 110 || sess.Snapshot().Rows != 33 {
+		t.Fatalf("expected mux-pty-real resized to 110x33 on subscribe")
+	}
+
+	// Input (with seq=1) writes to real OS PTY, emits InputAck(seq=1), deduplicates replay, and streams Output ONLY to ws-a.
+	inputPayload := []byte("mux-live-echo-123\n")
+	for range 2 { // second frame is a replay of seq=1
+		if err := d.BinaryRouter().Dispatch("ws-a", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+			Opcode: rpc.TerminalOpcodeInput, StreamID: 1, Seq: 1, Payload: inputPayload,
+		})); err != nil {
+			t.Fatalf("dispatch input: %v", err)
+		}
+	}
+	waitFor(cfA, func(fs []rpc.TerminalStreamFrame) bool {
+		var acks int
+		var sawOut bool
+		for _, f := range fs {
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeInputAck && f.Seq == 1 && len(f.Payload) == 0 {
+				acks++
+			}
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeOutput && strings.Contains(string(f.Payload), "mux-live-echo-123") {
+				sawOut = true
+			}
+		}
+		return acks == 2 && sawOut
+	}, "ws-a InputAck x2 and live OS PTY Output")
+
+	// Ensure ws-b did NOT receive ws-a's output (strict per-connection stream isolation!).
+	cfB.mu.Lock()
+	for _, f := range cfB.frames {
+		if f.Opcode == rpc.TerminalOpcodeOutput && strings.Contains(string(f.Payload), "mux-live-echo-123") {
+			cfB.mu.Unlock()
+			t.Fatal("ws-b received ws-a's PTY output (isolation breach)")
+		}
+	}
+	cfB.mu.Unlock()
+
+	// ClaimViewport + Resize + Ack + SetOutputCadence on stream 1.
+	claimPayload, _ := json.Marshal(map[string]any{"cols": 125, "rows": 38})
+	_ = d.BinaryRouter().Dispatch("ws-a", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeClaimViewport, StreamID: 1, Payload: claimPayload,
+	}))
+	waitFor(cfA, func(fs []rpc.TerminalStreamFrame) bool {
+		for _, f := range fs {
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeResized && strings.Contains(string(f.Payload), `"cols":125`) {
+				return true
+			}
+		}
+		return false
+	}, "ws-a Resized 125")
+
+	// SetOutputPaused on ws-b via CONTROL_STREAM_ID=0 (verifies control-stream dispatch).
+	pausePayload, _ := json.Marshal(map[string]any{"streamId": 1, "paused": true})
+	_ = d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSetOutputPaused, StreamID: 0, Payload: pausePayload,
+	}))
+	callFacadeOK(t, ctx, r, "terminal.send", map[string]any{"sessionId": "mux-pty-b", "data": "while-paused\r\n"})
+	callFacadeOK(t, ctx, r, "terminal.send", map[string]any{"sessionId": "mux-pty-b", "data": "while-paused-2\r\n"})
+	waitFor(cfB, func(fs []rpc.TerminalStreamFrame) bool {
+		drops := 0
+		for _, f := range fs {
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodePausedOutputDropped {
+				drops++
+			}
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeOutput && strings.Contains(string(f.Payload), "while-paused") {
+				t.Errorf("received output while paused: %q", f.Payload)
+			}
+		}
+		return drops == 1
+	}, "ws-b single PausedOutputDropped notice")
+
+	// Unpause + live output with multi-byte UTF-8 maintains gap-free UTF-16 seq.
+	unpausePayload, _ := json.Marshal(map[string]any{"paused": false})
+	_ = d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSetOutputPaused, StreamID: 1, Payload: unpausePayload,
+	}))
+	callFacadeOK(t, ctx, r, "terminal.send", map[string]any{"sessionId": "mux-pty-b", "data": "✓ok"})
+	waitFor(cfB, func(fs []rpc.TerminalStreamFrame) bool {
+		for _, f := range fs {
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeOutput && string(f.Payload) == "✓ok" && f.Seq == 11 {
+				return true
+			}
+		}
+		return false
+	}, "ws-b resumed UTF-16 seq=11 output")
+
+	// SnapshotRequest (tagged requestId=7) includes paused bytes without resetting live outputSeq.
+	snapReq, _ := json.Marshal(map[string]any{"requestId": 7, "scrollbackRows": 100})
+	_ = d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSnapshotRequest, StreamID: 1, Payload: snapReq,
+	}))
+	waitFor(cfB, func(fs []rpc.TerminalStreamFrame) bool {
+		var sawMeta, sawData bool
+		for _, f := range fs {
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeSnapshotStart && strings.Contains(string(f.Payload), `"requestId":7`) {
+				sawMeta = true
+			}
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeSnapshotChunk && strings.Contains(string(f.Payload), "while-paused") {
+				sawData = true
+			}
+		}
+		return sawMeta && sawData
+	}, "ws-b tagged SnapshotRequest response")
+
+	// ClearBuffer clears multiplex scrollback snapshot.
+	callFacadeOK(t, ctx, r, "terminal.clearBuffer", map[string]any{"sessionId": "mux-pty-b"})
+	snapReq2, _ := json.Marshal(map[string]any{"requestId": 8})
+	_ = d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSnapshotRequest, StreamID: 1, Payload: snapReq2,
+	}))
+	waitFor(cfB, func(fs []rpc.TerminalStreamFrame) bool {
+		for _, f := range fs {
+			if f.StreamID == 1 && f.Opcode == rpc.TerminalOpcodeSnapshotStart && strings.Contains(string(f.Payload), `"requestId":8`) && f.Seq == 0 {
+				return true
+			}
+		}
+		return false
+	}, "ws-b empty SnapshotRequest after clearBuffer")
+
+	// Replace slot 1 on ws-b with a new subscribe -> successor handler must stay intact!
+	subBReplace, _ := json.Marshal(map[string]any{"streamId": 1, "terminal": "mux-pty-b"})
+	_ = d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSubscribe, StreamID: 0, Payload: subBReplace,
+	}))
+	cadPayload, _ := json.Marshal(map[string]any{"cadence": "background"})
+	_ = d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeSetOutputCadence, StreamID: 1, Payload: cadPayload,
+	}))
+	_ = d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeAck, StreamID: 1, Payload: []byte(`{"bytes":128}`),
+	}))
+
+	// Unsubscribe stops further Output frames on ws-b.
+	_ = d.BinaryRouter().Dispatch("ws-b", rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode: rpc.TerminalOpcodeUnsubscribe, StreamID: 1,
+	}))
+	cfB.mu.Lock()
+	before := len(cfB.frames)
+	cfB.mu.Unlock()
+	callFacadeOK(t, ctx, r, "terminal.send", map[string]any{"sessionId": "mux-pty-b", "data": "after-unsub\r\n"})
+	time.Sleep(40 * time.Millisecond)
+	cfB.mu.Lock()
+	for _, f := range cfB.frames[before:] {
+		if f.Opcode == rpc.TerminalOpcodeOutput && strings.Contains(string(f.Payload), "after-unsub") {
+			cfB.mu.Unlock()
+			t.Fatal("ws-b received Output after Unsubscribe")
+		}
+	}
+	cfB.mu.Unlock()
+
+	// Concurrent stress test under -race.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			connID := fmt.Sprintf("ws-race-%d", id)
+			d.onWSConnectionReady(connID, rpc.DeviceIdentity{DeviceID: connID, Scope: rpc.CallerScopePaired})
+			d.ensureTerminalMultiplexConn(connID, connID, func([]byte) bool { return true }, nil)
+			sub, _ := json.Marshal(map[string]any{"streamId": 1, "terminal": "mux-pty-b"})
+			for range 10 {
+				_ = d.BinaryRouter().Dispatch(connID, rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+					Opcode: rpc.TerminalOpcodeSubscribe, StreamID: 0, Payload: sub,
+				}))
+				_ = d.BinaryRouter().Dispatch(connID, rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+					Opcode: rpc.TerminalOpcodeSnapshotRequest, StreamID: 1, Payload: []byte(`{}`),
+				}))
+				d.handlePTYOutput("mux-pty-b", 1, uint64(id+1), []byte("x"))
+				_ = d.BinaryRouter().Dispatch(connID, rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+					Opcode: rpc.TerminalOpcodeUnsubscribe, StreamID: 1,
+				}))
+			}
+			d.onWSConnectionClose(connID, rpc.DeviceIdentity{DeviceID: connID}, false)
+		}(i)
+	}
+	wg.Wait()
+
+	d.onWSConnectionClose("ws-a", rpc.DeviceIdentity{DeviceID: "dev-a"}, false)
+	d.onWSConnectionClose("ws-b", rpc.DeviceIdentity{DeviceID: "dev-b"}, false)
+}
+
+func TestFacadeTerminalUISessionTabsContract(t *testing.T) {
+	d, ctx := startTestDaemonWithTerminalUI(t)
+	r := d.Router()
+
+	demoDir := t.TempDir()
+	wt := "repo-1::" + demoDir
+	selector := "id:" + wt
+
+	// Empty worktree returns non-nil empty tabs/tabGroups and valid publicationEpoch.
+	var emptyList struct {
+		Worktree         string                `json:"worktree"`
+		PublicationEpoch string                `json:"publicationEpoch"`
+		SnapshotVersion  int64                 `json:"snapshotVersion"`
+		ActiveGroupID    *string               `json:"activeGroupId"`
+		ActiveTabID      *string               `json:"activeTabId"`
+		ActiveTabType    *string               `json:"activeTabType"`
+		TabGroups        []sessionTabGroupView `json:"tabGroups"`
+		Tabs             []json.RawMessage     `json:"tabs"`
+	}
+	rawEmpty := callFacadeOK(t, ctx, r, "session.tabs.list", map[string]any{"worktree": selector})
+	if err := json.Unmarshal(rawEmpty, &emptyList); err != nil {
+		t.Fatalf("unmarshal empty list: %v (%s)", err, string(rawEmpty))
+	}
+	if emptyList.Worktree != wt {
+		t.Fatalf("expected worktree %q, got %q", wt, emptyList.Worktree)
+	}
+	if emptyList.PublicationEpoch == "" || emptyList.PublicationEpoch == "none" {
+		t.Fatalf("expected authoritative publicationEpoch, got %q", emptyList.PublicationEpoch)
+	}
+	if emptyList.SnapshotVersion != 0 {
+		t.Fatalf("expected initial snapshotVersion 0, got %d", emptyList.SnapshotVersion)
+	}
+	if emptyList.Tabs == nil || len(emptyList.Tabs) != 0 {
+		t.Fatalf("expected non-nil empty tabs, got %s", string(rawEmpty))
+	}
+	if emptyList.TabGroups == nil || len(emptyList.TabGroups) != 0 {
+		t.Fatalf("expected non-nil empty tabGroups, got %s", string(rawEmpty))
+	}
+	if emptyList.ActiveGroupID != nil || emptyList.ActiveTabID != nil || emptyList.ActiveTabType != nil {
+		t.Fatalf("expected null active fields on empty worktree, got %s", string(rawEmpty))
+	}
+
+	// createTerminal with id:-prefixed synthetic worktree spawns PTY in demoDir and returns full upstream contract.
+	rawCreate := callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktree":      selector,
+		"targetGroupId": "g1",
+		"select":        true,
+	})
+	var createRes struct {
+		Worktree         string                `json:"worktree"`
+		PublicationEpoch string                `json:"publicationEpoch"`
+		SnapshotVersion  int64                 `json:"snapshotVersion"`
+		ActiveGroupID    *string               `json:"activeGroupId"`
+		ActiveTabID      *string               `json:"activeTabId"`
+		ActiveTabType    *string               `json:"activeTabType"`
+		TabGroups        []sessionTabGroupView `json:"tabGroups"`
+		Tabs             []map[string]any      `json:"tabs"`
+		Tab              map[string]any        `json:"tab"`
+		Terminal         struct {
+			Handle        string `json:"handle"`
+			PtyID         string `json:"ptyId"`
+			SessionID     string `json:"sessionId"`
+			IncarnationID uint64 `json:"incarnationId"`
+			WorktreeID    string `json:"worktreeId"`
+			Title         string `json:"title"`
+			Cwd           string `json:"cwd"`
+		} `json:"terminal"`
+	}
+	if err := json.Unmarshal(rawCreate, &createRes); err != nil {
+		t.Fatalf("unmarshal createTerminal: %v (%s)", err, string(rawCreate))
+	}
+	if createRes.Worktree != wt {
+		t.Fatalf("expected worktree %q, got %q", wt, createRes.Worktree)
+	}
+	if createRes.PublicationEpoch != emptyList.PublicationEpoch {
+		t.Fatalf("expected stable publicationEpoch %q, got %q", emptyList.PublicationEpoch, createRes.PublicationEpoch)
+	}
+	if createRes.SnapshotVersion <= emptyList.SnapshotVersion {
+		t.Fatalf("expected snapshotVersion > %d, got %d", emptyList.SnapshotVersion, createRes.SnapshotVersion)
+	}
+	tab := createRes.Tab
+	tabID, _ := tab["id"].(string)
+	leafID, _ := tab["leafId"].(string)
+	ptyID, _ := tab["ptyId"].(string)
+	incStr, _ := tab["incarnationId"].(string)
+	if tabID == "" || leafID == "" || ptyID == "" {
+		t.Fatalf("expected non-empty id/leafId/ptyId, got %+v", tab)
+	}
+	if tab["type"] != "terminal" || tab["kind"] != "terminal" {
+		t.Fatalf("expected type/kind=terminal, got %+v", tab)
+	}
+	if tab["parentTabId"] != tabID {
+		t.Fatalf("expected parentTabId=%q, got %v", tabID, tab["parentTabId"])
+	}
+	if tab["status"] != "ready" || tab["terminal"] != ptyID {
+		t.Fatalf("expected status=ready and terminal=%q, got %+v", ptyID, tab)
+	}
+	if incStr == "" || incStr == "0" {
+		t.Fatalf("expected positive string incarnationId on tab, got %#v", tab["incarnationId"])
+	}
+	if tab["isActive"] != true || tab["active"] != true || tab["isPinned"] != false {
+		t.Fatalf("unexpected active/pinned flags: %+v", tab)
+	}
+	if tab["groupId"] != "g1" || tab["worktreeId"] != wt || tab["sessionId"] != ptyID {
+		t.Fatalf("unexpected group/worktree/session fields: %+v", tab)
+	}
+	if tab["startupCwd"] != demoDir {
+		t.Fatalf("expected startupCwd=%q, got %v", demoDir, tab["startupCwd"])
+	}
+	if createRes.ActiveGroupID == nil || *createRes.ActiveGroupID != "g1" {
+		t.Fatalf("expected activeGroupId=g1, got %v", createRes.ActiveGroupID)
+	}
+	if createRes.ActiveTabID == nil || *createRes.ActiveTabID != tabID {
+		t.Fatalf("expected activeTabId=%q, got %v", tabID, createRes.ActiveTabID)
+	}
+	if createRes.ActiveTabType == nil || *createRes.ActiveTabType != "terminal" {
+		t.Fatalf("expected activeTabType=terminal, got %v", createRes.ActiveTabType)
+	}
+	if createRes.Terminal.Handle != ptyID || createRes.Terminal.PtyID != ptyID || createRes.Terminal.SessionID != ptyID {
+		t.Fatalf("expected terminal handle/ptyId/sessionId=%q, got %+v", ptyID, createRes.Terminal)
+	}
+	if createRes.Terminal.IncarnationID == 0 || fmt.Sprintf("%d", createRes.Terminal.IncarnationID) != incStr {
+		t.Fatalf("expected terminal incarnationId matching %q, got %d", incStr, createRes.Terminal.IncarnationID)
+	}
+	if createRes.Terminal.WorktreeID != wt || createRes.Terminal.Cwd != demoDir {
+		t.Fatalf("unexpected terminal worktreeId/cwd: %+v", createRes.Terminal)
+	}
+	if len(createRes.Tabs) != 1 || createRes.Tabs[0]["id"] != tabID {
+		t.Fatalf("expected 1 tab in createTerminal result, got %+v", createRes.Tabs)
+	}
+	if len(createRes.TabGroups) != 1 || createRes.TabGroups[0].ID != "g1" {
+		t.Fatalf("expected 1 tabGroup g1, got %+v", createRes.TabGroups)
+	}
+
+	// Verify the spawned shell actually opened in demoDir.
+	callFacadeOK(t, ctx, r, "terminal.send", map[string]any{"sessionId": ptyID, "data": "pwd\r\n"})
+	var afterSeq uint64
+	var out strings.Builder
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		rawRead := callFacadeOK(t, ctx, r, "terminal.read", map[string]any{
+			"sessionId": ptyID,
+			"afterSeq":  afterSeq,
+			"wait":      true,
+			"timeoutMs": 200,
+		})
+		var readRes struct {
+			Data    string `json:"data"`
+			NextSeq uint64 `json:"nextSeq"`
+		}
+		_ = json.Unmarshal(rawRead, &readRes)
+		if readRes.NextSeq > afterSeq {
+			afterSeq = readRes.NextSeq
+		}
+		out.WriteString(readRes.Data)
+		if strings.Contains(out.String(), demoDir) {
+			break
+		}
+	}
+	if !strings.Contains(out.String(), demoDir) {
+		t.Fatalf("expected PTY pwd output to contain %q, got %q", demoDir, out.String())
+	}
+
+	// session.tabs.list accepts both worktree ("id:...") and worktreeId.
+	for _, listParams := range []map[string]any{
+		{"worktree": selector},
+		{"worktreeId": wt},
+		{"worktreeId": selector},
+	} {
+		rawList := callFacadeOK(t, ctx, r, "session.tabs.list", listParams)
+		var listRes struct {
+			Worktree         string           `json:"worktree"`
+			PublicationEpoch string           `json:"publicationEpoch"`
+			SnapshotVersion  int64            `json:"snapshotVersion"`
+			ActiveGroupID    *string          `json:"activeGroupId"`
+			ActiveTabID      *string          `json:"activeTabId"`
+			ActiveTabType    *string          `json:"activeTabType"`
+			Tabs             []map[string]any `json:"tabs"`
+		}
+		if err := json.Unmarshal(rawList, &listRes); err != nil {
+			t.Fatalf("unmarshal list(%v): %v", listParams, err)
+		}
+		if listRes.Worktree != wt || listRes.PublicationEpoch != createRes.PublicationEpoch || listRes.SnapshotVersion != createRes.SnapshotVersion {
+			t.Fatalf("list(%v) metadata mismatch: got %+v", listParams, listRes)
+		}
+		if listRes.ActiveTabID == nil || *listRes.ActiveTabID != tabID {
+			t.Fatalf("list(%v) expected activeTabId=%q, got %v", listParams, tabID, listRes.ActiveTabID)
+		}
+		if listRes.ActiveTabType == nil || *listRes.ActiveTabType != "terminal" {
+			t.Fatalf("list(%v) expected activeTabType=terminal, got %v", listParams, listRes.ActiveTabType)
+		}
+		if len(listRes.Tabs) != 1 || listRes.Tabs[0]["type"] != "terminal" || listRes.Tabs[0]["leafId"] != leafID || listRes.Tabs[0]["status"] != "ready" || listRes.Tabs[0]["terminal"] != ptyID {
+			t.Fatalf("list(%v) unexpected tabs: %+v", listParams, listRes.Tabs)
+		}
+	}
+
+	// terminal.list / terminal.show accept id:-prefixed worktree and expose handle + ptyId.
+	var tlist struct {
+		Terminals []struct {
+			Handle        string `json:"handle"`
+			PtyID         string `json:"ptyId"`
+			SessionID     string `json:"sessionId"`
+			IncarnationID uint64 `json:"incarnationId"`
+		} `json:"terminals"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.list", map[string]any{"worktree": selector}), &tlist)
+	if len(tlist.Terminals) != 1 || tlist.Terminals[0].Handle != ptyID || tlist.Terminals[0].PtyID != ptyID || tlist.Terminals[0].IncarnationID != createRes.Terminal.IncarnationID {
+		t.Fatalf("unexpected terminal.list result: %+v", tlist.Terminals)
+	}
+	var tshow struct {
+		Handle   string `json:"handle"`
+		PtyID    string `json:"ptyId"`
+		Terminal struct {
+			Handle        string `json:"handle"`
+			PtyID         string `json:"ptyId"`
+			SessionID     string `json:"sessionId"`
+			IncarnationID uint64 `json:"incarnationId"`
+		} `json:"terminal"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.show", map[string]any{"sessionId": ptyID}), &tshow)
+	if tshow.Handle != ptyID || tshow.PtyID != ptyID || tshow.Terminal.Handle != ptyID || tshow.Terminal.PtyID != ptyID {
+		t.Fatalf("unexpected terminal.show result: %+v", tshow)
+	}
+
+	// activate:false creates a second tab without stealing focus and bumps snapshotVersion.
+	prevVer := createRes.SnapshotVersion
+	var create2 struct {
+		SnapshotVersion int64          `json:"snapshotVersion"`
+		ActiveTabID     *string        `json:"activeTabId"`
+		Tab             map[string]any `json:"tab"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktree": selector,
+		"activate": false,
+		"inMemory": true,
+	}), &create2)
+	if create2.SnapshotVersion <= prevVer {
+		t.Fatalf("expected snapshotVersion > %d, got %d", prevVer, create2.SnapshotVersion)
+	}
+	if create2.ActiveTabID == nil || *create2.ActiveTabID != tabID {
+		t.Fatalf("expected activeTabId to stay %q when activate=false, got %v", tabID, create2.ActiveTabID)
+	}
+	tab2ID, _ := create2.Tab["id"].(string)
+	prevVer = create2.SnapshotVersion
+
+	// Sibling handlers accept id:-prefixed worktree and increment snapshotVersion consistently.
+	checkVersionBump := func(method string, params map[string]any) (int64, string) {
+		t.Helper()
+		raw := callFacadeOK(t, ctx, r, method, params)
+		var snap struct {
+			Worktree        string           `json:"worktree"`
+			SnapshotVersion int64            `json:"snapshotVersion"`
+			ActiveTabID     *string          `json:"activeTabId"`
+			Tabs            []map[string]any `json:"tabs"`
+		}
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			t.Fatalf("unmarshal %s: %v (%s)", method, err, string(raw))
+		}
+		if snap.Worktree != wt {
+			t.Fatalf("%s: expected worktree %q, got %q", method, wt, snap.Worktree)
+		}
+		if snap.SnapshotVersion <= prevVer {
+			t.Fatalf("%s: expected snapshotVersion > %d, got %d", method, prevVer, snap.SnapshotVersion)
+		}
+		prevVer = snap.SnapshotVersion
+		active := ""
+		if snap.ActiveTabID != nil {
+			active = *snap.ActiveTabID
+		}
+		return snap.SnapshotVersion, active
+	}
+	checkVersionBump("session.tabs.openFile", map[string]any{"worktree": selector, "filePath": filepath.Join(demoDir, "README.md")})
+	_, act := checkVersionBump("session.tabs.activate", map[string]any{"worktree": selector, "tabId": tab2ID})
+	if act != tab2ID {
+		t.Fatalf("expected activate to select %q, got %q", tab2ID, act)
+	}
+	checkVersionBump("session.tabs.setTabProps", map[string]any{"worktree": selector, "tabId": tab2ID, "customTitle": "Renamed", "isPinned": true})
+	checkVersionBump("session.tabs.move", map[string]any{"worktree": selector, "tabId": tab2ID, "targetGroupId": "g2", "kind": "move-to-group"})
+	_, actAfterClose := checkVersionBump("session.tabs.close", map[string]any{"worktree": selector, "tabId": tab2ID})
+	if actAfterClose == "" || actAfterClose == tab2ID {
+		t.Fatalf("expected close of active tab to promote another tab, got %q", actAfterClose)
+	}
+	_, actAfterReopen := checkVersionBump("session.tabs.reopenClosed", map[string]any{"worktree": selector})
+	if actAfterReopen != tab2ID {
+		t.Fatalf("expected reopenClosed to restore %q, got %q", tab2ID, actAfterReopen)
+	}
+	checkVersionBump("session.tabs.closeLifecycle", map[string]any{"worktree": selector, "tabId": tab2ID, "phase": "commit"})
+
+	// Managed worktree ID resolves cwd via d.store.
+	managedDir := t.TempDir()
+	if err := d.store.UpsertRepo(ctx, store.RepoRecord{
+		ID:            "repo-managed",
+		Name:          "managed",
+		Path:          managedDir,
+		DefaultBranch: "main",
+	}); err != nil {
+		t.Fatalf("upsert repo: %v", err)
+	}
+	if err := d.store.UpsertWorktree(ctx, store.WorktreeRow{
+		ID:     "wt-managed-1",
+		RepoID: "repo-managed",
+		Path:   managedDir,
+		Branch: "main",
+		Status: "active",
+	}); err != nil {
+		t.Fatalf("upsert worktree: %v", err)
+	}
+	var managedRes struct {
+		Worktree string         `json:"worktree"`
+		Tab      map[string]any `json:"tab"`
+		Terminal struct {
+			Cwd string `json:"cwd"`
+		} `json:"terminal"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktree": "id:wt-managed-1",
+		"inMemory": true,
+	}), &managedRes)
+	if managedRes.Worktree != "wt-managed-1" || managedRes.Terminal.Cwd != managedDir || managedRes.Tab["startupCwd"] != managedDir {
+		t.Fatalf("expected managed worktree cwd=%q, got %+v", managedDir, managedRes)
+	}
+
+	// Synthetic nonexistent path does not fail spawn and normalizes worktree.
+	var nonexistRes struct {
+		Worktree string         `json:"worktree"`
+		Tab      map[string]any `json:"tab"`
+		Terminal struct {
+			Cwd string `json:"cwd"`
+		} `json:"terminal"`
+	}
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktree": "id:repo-1::/nonexistent-orca-dir-xyz",
+		"inMemory": true,
+	}), &nonexistRes)
+	if nonexistRes.Worktree != "repo-1::/nonexistent-orca-dir-xyz" || nonexistRes.Tab["leafId"] == "" || nonexistRes.Terminal.Cwd != "" {
+		t.Fatalf("unexpected nonexistent synthetic create result: %+v", nonexistRes)
+	}
+}
+
+func TestFacadeTerminalUIParentLayoutAndLeafReconciliation(t *testing.T) {
+	d, ctx := startTestDaemonWithTerminalUI(t)
+	r := d.Router()
+
+	demoDir := t.TempDir()
+	wt := "repo-1::" + demoDir
+	selector := "id:" + wt
+
+	assertParentLayout := func(label string, tab map[string]any, wantLeafID, wantPtyID, wantTitle string) {
+		t.Helper()
+		pl, ok := tab["parentLayout"].(map[string]any)
+		if !ok || pl == nil {
+			t.Fatalf("%s: missing parentLayout in tab: %+v", label, tab)
+		}
+		root, ok := pl["root"].(map[string]any)
+		if !ok || root["type"] != "leaf" || root["leafId"] != wantLeafID {
+			t.Fatalf("%s: expected single-leaf root for %q, got %+v", label, wantLeafID, pl["root"])
+		}
+		if pl["activeLeafId"] != wantLeafID {
+			t.Fatalf("%s: expected activeLeafId=%q, got %v", label, wantLeafID, pl["activeLeafId"])
+		}
+		if _, hasExpanded := pl["expandedLeafId"]; !hasExpanded || pl["expandedLeafId"] != nil {
+			t.Fatalf("%s: expected expandedLeafId=null, got %#v", label, pl["expandedLeafId"])
+		}
+		ptyMap, ok := pl["ptyIdsByLeafId"].(map[string]any)
+		if !ok || ptyMap[wantLeafID] != wantPtyID {
+			t.Fatalf("%s: expected ptyIdsByLeafId[%q]=%q, got %+v", label, wantLeafID, wantPtyID, pl["ptyIdsByLeafId"])
+		}
+		titleMap, ok := pl["titlesByLeafId"].(map[string]any)
+		if !ok || titleMap[wantLeafID] != wantTitle {
+			t.Fatalf("%s: expected titlesByLeafId[%q]=%q, got %+v", label, wantLeafID, wantTitle, pl["titlesByLeafId"])
+		}
+	}
+
+	// 1. createTerminal and list must include upstream parentLayout.
+	var createRes struct {
+		Tab map[string]any `json:"tab"`
+	}
+	rawCreate := callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktree": selector,
+		"title":    "Dev Shell",
+		"inMemory": true,
+	})
+	if err := json.Unmarshal(rawCreate, &createRes); err != nil {
+		t.Fatalf("unmarshal createTerminal: %v", err)
+	}
+	tabID, _ := createRes.Tab["id"].(string)
+	oldLeafID, _ := createRes.Tab["leafId"].(string)
+	ptyID, _ := createRes.Tab["ptyId"].(string)
+	if tabID == "" || oldLeafID == "" || ptyID == "" {
+		t.Fatalf("unexpected createTerminal tab: %+v", createRes.Tab)
+	}
+	assertParentLayout("createTerminal", createRes.Tab, oldLeafID, ptyID, "Dev Shell")
+
+	var listRes struct {
+		Tabs []map[string]any `json:"tabs"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.list", map[string]any{"worktree": selector}), &listRes); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	if len(listRes.Tabs) != 1 {
+		t.Fatalf("expected 1 tab, got %d", len(listRes.Tabs))
+	}
+	assertParentLayout("list(initial)", listRes.Tabs[0], oldLeafID, ptyID, "Dev Shell")
+
+	// resolvePane works with "<tabId>:<initialLeafId>" even before updatePaneLayout.
+	var initResolve struct {
+		Found     bool         `json:"found"`
+		SessionID string       `json:"sessionId"`
+		Terminal  terminalMeta `json:"terminal"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.resolvePane", map[string]any{"paneKey": tabID + ":" + oldLeafID}), &initResolve); err != nil {
+		t.Fatalf("unmarshal init resolvePane: %v", err)
+	}
+	if !initResolve.Found || initResolve.SessionID != ptyID || initResolve.Terminal.LeafID != oldLeafID {
+		t.Fatalf("unexpected init resolvePane result: %+v", initResolve)
+	}
+
+	// 2. updatePaneLayout with a new client-UUID leaf reconciles tab, parentLayout, terminalMeta, resolvePane, and activate.
+	clientUUID := "11111111-2222-4333-8444-555555555555"
+	var updateRes struct {
+		Tab map[string]any `json:"tab"`
+	}
+	rawUpdate := callFacadeOK(t, ctx, r, "session.tabs.updatePaneLayout", map[string]any{
+		"worktree": selector,
+		"tabId":    tabID,
+		"root": map[string]any{
+			"type":   "leaf",
+			"leafId": clientUUID,
+		},
+		"expandedLeafId": nil,
+	})
+	if err := json.Unmarshal(rawUpdate, &updateRes); err != nil {
+		t.Fatalf("unmarshal updatePaneLayout: %v", err)
+	}
+	if updateRes.Tab["leafId"] != clientUUID {
+		t.Fatalf("expected reconciled leafId=%q, got %v", clientUUID, updateRes.Tab["leafId"])
+	}
+	assertParentLayout("updatePaneLayout", updateRes.Tab, clientUUID, ptyID, "Dev Shell")
+
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.list", map[string]any{"worktree": selector}), &listRes); err != nil {
+		t.Fatalf("unmarshal list after updatePaneLayout: %v", err)
+	}
+	if len(listRes.Tabs) != 1 || listRes.Tabs[0]["leafId"] != clientUUID {
+		t.Fatalf("expected list tab leafId=%q, got %+v", clientUUID, listRes.Tabs)
+	}
+	assertParentLayout("list(reconciled)", listRes.Tabs[0], clientUUID, ptyID, "Dev Shell")
+
+	var resolved struct {
+		Found     bool         `json:"found"`
+		SessionID string       `json:"sessionId"`
+		Terminal  terminalMeta `json:"terminal"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.resolvePane", map[string]any{"paneKey": tabID + ":" + clientUUID}), &resolved); err != nil {
+		t.Fatalf("unmarshal resolvePane(new): %v", err)
+	}
+	if !resolved.Found || resolved.SessionID != ptyID || resolved.Terminal.LeafID != clientUUID || resolved.Terminal.PaneID != clientUUID || resolved.Terminal.PaneKey != tabID+":"+clientUUID {
+		t.Fatalf("unexpected resolvePane(new): %+v", resolved)
+	}
+
+	// Old leaf paneKey must fail closed (found=false).
+	var staleResolved struct {
+		Found bool `json:"found"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.resolvePane", map[string]any{"paneKey": tabID + ":" + oldLeafID}), &staleResolved); err != nil {
+		t.Fatalf("unmarshal resolvePane(stale): %v", err)
+	}
+	if staleResolved.Found {
+		t.Fatalf("expected stale paneKey %q to return found=false", tabID+":"+oldLeafID)
+	}
+
+	// activate with tabId+leafId and with paneKey both return the reconciled leafId and parentLayout.
+	for name, params := range map[string]map[string]any{
+		"tabId+leafId": {"worktree": selector, "tabId": tabID, "leafId": clientUUID},
+		"paneKey":      {"worktree": selector, "paneKey": tabID + ":" + clientUUID},
+		"tabId:leafId": {"worktree": selector, "tabId": tabID + ":" + clientUUID},
+	} {
+		var actRes struct {
+			Tab map[string]any `json:"tab"`
+		}
+		if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.activate", params), &actRes); err != nil {
+			t.Fatalf("activate(%s) unmarshal: %v", name, err)
+		}
+		if actRes.Tab["leafId"] != clientUUID {
+			t.Fatalf("activate(%s) expected leafId=%q, got %v", name, clientUUID, actRes.Tab["leafId"])
+		}
+		assertParentLayout("activate("+name+")", actRes.Tab, clientUUID, ptyID, "Dev Shell")
+	}
+
+	// 3. Multi-leaf split layout preserves root and maps every leaf cleanly.
+	splitLeaf2 := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	var splitRes struct {
+		Tab map[string]any `json:"tab"`
+	}
+	rawSplit := callFacadeOK(t, ctx, r, "session.tabs.updatePaneLayout", map[string]any{
+		"worktree": selector,
+		"tabId":    tabID,
+		"root": map[string]any{
+			"type":      "split",
+			"direction": "vertical",
+			"first":     map[string]any{"type": "leaf", "leafId": clientUUID},
+			"second":    map[string]any{"type": "leaf", "leafId": splitLeaf2},
+		},
+		"titlesByLeafId": map[string]string{
+			clientUUID:   "primary",
+			splitLeaf2:   "secondary",
+		},
+	})
+	if err := json.Unmarshal(rawSplit, &splitRes); err != nil {
+		t.Fatalf("unmarshal split updatePaneLayout: %v", err)
+	}
+	pl, ok := splitRes.Tab["parentLayout"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected parentLayout on split tab, got %+v", splitRes.Tab)
+	}
+	root, _ := pl["root"].(map[string]any)
+	if root["type"] != "split" || root["direction"] != "vertical" {
+		t.Fatalf("expected split vertical root, got %+v", pl["root"])
+	}
+	if pl["activeLeafId"] != clientUUID {
+		t.Fatalf("expected activeLeafId=%q, got %v", clientUUID, pl["activeLeafId"])
+	}
+	titles, _ := pl["titlesByLeafId"].(map[string]any)
+	if titles[clientUUID] != "primary" || titles[splitLeaf2] != "secondary" {
+		t.Fatalf("unexpected split titlesByLeafId: %+v", titles)
+	}
+	ptys, _ := pl["ptyIdsByLeafId"].(map[string]any)
+	if ptys[clientUUID] != ptyID {
+		t.Fatalf("expected split ptyIdsByLeafId[%q]=%q, got %+v", clientUUID, ptyID, ptys)
+	}
+
+	// 4. Closing a running terminal tab via close and closeLifecycle kills its PTY and removes the tab.
+	var createReal struct {
+		Tab map[string]any `json:"tab"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktree": selector,
+		"title":    "Real PTY",
+	}), &createReal); err != nil {
+		t.Fatalf("unmarshal createReal: %v", err)
+	}
+	realTabID, _ := createReal.Tab["id"].(string)
+	realPtyID, _ := createReal.Tab["ptyId"].(string)
+	if _, alive := d.ptyMux.Session(realPtyID); !alive {
+		t.Fatalf("expected real PTY %q to exist in ptyMux before close", realPtyID)
+	}
+	callFacadeOK(t, ctx, r, "session.tabs.close", map[string]any{"worktree": selector, "tabId": realTabID})
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		sess, alive := d.ptyMux.Session(realPtyID)
+		if !alive || sess.Snapshot().TermState != pty.TermAlive {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if sess, alive := d.ptyMux.Session(realPtyID); alive && sess.Snapshot().TermState == pty.TermAlive {
+		t.Fatalf("expected session.tabs.close to terminate PTY %q, state=%+v", realPtyID, sess.Snapshot())
+	}
+	d.ptyIDsMu.Lock()
+	_, realTracked := d.ptyIDs[realPtyID]
+	d.ptyIDsMu.Unlock()
+	if realTracked {
+		t.Fatalf("expected closed PTY %q removed from d.ptyIDs", realPtyID)
+	}
+
+	callFacadeOK(t, ctx, r, "session.tabs.closeLifecycle", map[string]any{"worktree": selector, "tabId": tabID, "phase": "commit"})
+	if sess, alive := d.ptyMux.Session(ptyID); alive && sess.Snapshot().TermState == pty.TermAlive {
+		t.Fatalf("expected session.tabs.closeLifecycle to terminate PTY %q, state=%+v", ptyID, sess.Snapshot())
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.list", map[string]any{"worktree": selector}), &listRes); err != nil {
+		t.Fatalf("unmarshal final list: %v", err)
+	}
+	if len(listRes.Tabs) != 0 {
+		t.Fatalf("expected 0 tabs after closing both tabs, got %+v", listRes.Tabs)
+	}
+}
+
+func TestFacadeTerminalUIInspectProcessAndListExcludesClosedTabs(t *testing.T) {
+	d, ctx := startTestDaemonWithTerminalUI(t)
+	r := d.Router()
+
+	callFacadeOK(t, ctx, r, "terminal.create", map[string]any{
+		"sessionId":  "term-a",
+		"worktreeId": "wt-1",
+		"tabId":      "tab-a",
+		"shell":      "/bin/bash",
+		"cwd":        t.TempDir(),
+		"inMemory":   true,
+	})
+	callFacadeOK(t, ctx, r, "terminal.create", map[string]any{
+		"sessionId":  "term-b",
+		"worktreeId": "wt-1",
+		"tabId":      "tab-b",
+		"shell":      "/bin/bash",
+		"cwd":        t.TempDir(),
+		"inMemory":   true,
+	})
+
+	// inspectProcess accepts {"terminal": sid} and returns RuntimeTerminalProcessInspection-compatible process object.
+	inspectRaw := callFacadeOK(t, ctx, r, "terminal.inspectProcess", map[string]any{
+		"terminal":                      "term-a",
+		"scanChildProcesses":            true,
+		"includeForegroundCommandLines": true,
+	})
+	var inspectRes struct {
+		SessionID     string         `json:"sessionId"`
+		IncarnationID uint64         `json:"incarnationId"`
+		Process       map[string]any `json:"process"`
+	}
+	if err := json.Unmarshal(inspectRaw, &inspectRes); err != nil {
+		t.Fatalf("unmarshal inspectProcess: %v", err)
+	}
+	if inspectRes.SessionID != "term-a" {
+		t.Fatalf("expected sessionId term-a, got %q", inspectRes.SessionID)
+	}
+	if inspectRes.Process == nil {
+		t.Fatalf("expected process object in inspectProcess response: %s", inspectRaw)
+	}
+	if alive, _ := inspectRes.Process["alive"].(bool); !alive {
+		t.Fatalf("expected process.alive=true, got %+v", inspectRes.Process)
+	}
+	if hasChildren, _ := inspectRes.Process["hasChildProcesses"].(bool); hasChildren {
+		t.Fatalf("expected idle shell hasChildProcesses=false, got %+v", inspectRes.Process)
+	}
+	if inspectRes.Process["childProcessEvidence"] != "no-children" {
+		t.Fatalf("expected childProcessEvidence=no-children, got %+v", inspectRes.Process["childProcessEvidence"])
+	}
+	if inspectRes.Process["idleShellProven"] != true {
+		t.Fatalf("expected idleShellProven=true, got %+v", inspectRes.Process["idleShellProven"])
+	}
+	if cmdLines, ok := inspectRes.Process["foregroundCommandLines"].([]any); !ok || len(cmdLines) != 0 {
+		t.Fatalf("expected empty foregroundCommandLines slice, got %#v", inspectRes.Process["foregroundCommandLines"])
+	}
+	evidence, ok := inspectRes.Process["foregroundProcessEvidence"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected foregroundProcessEvidence map, got %#v", inspectRes.Process["foregroundProcessEvidence"])
+	}
+	if evidence["verdict"] != "live" || evidence["ptyId"] != "term-a" || evidence["ptyIncarnationId"] != "1" {
+		t.Fatalf("unexpected foregroundProcessEvidence: %+v", evidence)
+	}
+
+	// Matching expectedIncarnationId (string and number) succeeds; stale fails closed.
+	callFacadeOK(t, ctx, r, "terminal.inspectProcess", map[string]any{
+		"terminal":              "term-a",
+		"expectedIncarnationId": "1",
+	})
+	callFacadeOK(t, ctx, r, "terminal.inspectProcess", map[string]any{
+		"terminal":              "term-a",
+		"expectedIncarnationId": 1,
+	})
+	staleResp := callFacadeRaw(ctx, r, "terminal.inspectProcess", map[string]any{
+		"terminal":              "term-a",
+		"expectedIncarnationId": "99",
+	})
+	if staleResp.OK != nil && *staleResp.OK {
+		t.Fatal("expected stale expectedIncarnationId to be rejected")
+	}
+
+	// Closing tab-b (via session.tabs.close -> closeTab, which holds activeTerm) removes term-b
+	// from default terminal.list, keeps it available via includeExited:true, promotes activeTerm
+	// to term-a, and keeps inspectProcess({"terminal": "term-a"}) working.
+	var tabARes, tabBRes struct {
+		Tab map[string]any `json:"tab"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktree":  "wt-1",
+		"tabId":     "tab-a-real",
+		"sessionId": "term-a-real",
+		"inMemory":  true,
+		"title":     "Tab A",
+	}), &tabARes); err != nil {
+		t.Fatalf("unmarshal tabARes: %v", err)
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktree":  "wt-1",
+		"tabId":     "tab-b-real",
+		"sessionId": "term-b-real",
+		"inMemory":  true,
+		"title":     "Tab B",
+	}), &tabBRes); err != nil {
+		t.Fatalf("unmarshal tabBRes: %v", err)
+	}
+	tabAID, _ := tabARes.Tab["id"].(string)
+	tabBID, _ := tabBRes.Tab["id"].(string)
+	ptyAID, _ := tabARes.Tab["ptyId"].(string)
+	ptyBID, _ := tabBRes.Tab["ptyId"].(string)
+	callFacadeOK(t, ctx, r, "session.tabs.close", map[string]any{
+		"worktree": "wt-1",
+		"tabId":    tabBID,
+	})
+	_ = tabAID
+
+	var listRes struct {
+		Terminals []terminalSnapshotWithHandles `json:"terminals"`
+		Count     int                           `json:"count"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.list", nil), &listRes); err != nil {
+		t.Fatalf("unmarshal terminal.list: %v", err)
+	}
+	foundA := false
+	foundB := false
+	for _, tm := range listRes.Terminals {
+		if tm.SessionID == ptyAID {
+			foundA = true
+		}
+		if tm.SessionID == ptyBID {
+			foundB = true
+		}
+	}
+	if !foundA || foundB {
+		t.Fatalf("expected %s present and closed %s excluded in terminal.list, got %+v", ptyAID, ptyBID, listRes)
+	}
+
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.list", map[string]any{"includeExited": true}), &listRes); err != nil {
+		t.Fatalf("unmarshal terminal.list(includeExited): %v", err)
+	}
+	foundBWithExited := false
+	for _, tm := range listRes.Terminals {
+		if tm.SessionID == ptyBID {
+			foundBWithExited = true
+		}
+	}
+	if !foundBWithExited {
+		t.Fatalf("expected closed %s present in terminal.list with includeExited=true, got %+v", ptyBID, listRes)
+	}
+
+	var activeRes struct {
+		Found     bool   `json:"found"`
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.resolveActive", nil), &activeRes); err != nil {
+		t.Fatalf("unmarshal resolveActive: %v", err)
+	}
+	if !activeRes.Found || activeRes.SessionID != ptyAID {
+		t.Fatalf("expected active terminal promoted to %s after closing %s, got %+v", ptyAID, tabBID, activeRes)
+	}
+
+	afterCloseInspect := callFacadeOK(t, ctx, r, "terminal.inspectProcess", map[string]any{
+		"terminal": ptyAID,
+	})
+	if err := json.Unmarshal(afterCloseInspect, &inspectRes); err != nil {
+		t.Fatalf("unmarshal inspectProcess after close: %v", err)
+	}
+	if inspectRes.SessionID != ptyAID || inspectRes.Process == nil {
+		t.Fatalf("expected inspectProcess for %s to succeed after %s closed, got %s", ptyAID, tabBID, afterCloseInspect)
+	}
+
+	// terminal.closeTab also excludes its closed terminal from default terminal.list.
+	callFacadeOK(t, ctx, r, "terminal.create", map[string]any{
+		"sessionId":  "term-c",
+		"worktreeId": "wt-1",
+		"tabId":      "tab-c",
+		"shell":      "/bin/bash",
+		"cwd":        t.TempDir(),
+		"inMemory":   true,
+	})
+	callFacadeOK(t, ctx, r, "terminal.closeTab", map[string]any{"tabId": "tab-c"})
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.list", nil), &listRes); err != nil {
+		t.Fatalf("unmarshal terminal.list after terminal.closeTab: %v", err)
+	}
+	for _, tm := range listRes.Terminals {
+		if tm.SessionID == "term-c" {
+			t.Fatalf("expected closed term-c excluded from terminal.list after terminal.closeTab, got %+v", listRes)
+		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/rpc"
 	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/nacl/secretbox"
 )
 
 func dialAndAuthV2(
@@ -267,16 +269,38 @@ func TestWSServerE2EEV2EndToEndCompressedBinaryAndRevocation(t *testing.T) {
 		t.Fatalf("timed out waiting for binary terminal frame")
 	}
 
-	// 4. v1 downgrade attempt over real WebSocket after v2 auth closes with 4001!
+	// 4. v1 downgrade attempt by already-latched device mobile-1 closes with 4001!
 	downConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("dial downgrade: %v", err)
 	}
 	defer downConn.Close()
-	if err := downConn.WriteMessage(websocket.TextMessage, []byte(`{"type":"e2ee_hello","publicKeyB64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`)); err != nil {
+	downHello, _ := json.Marshal(map[string]string{
+		"type":         "e2ee_hello",
+		"publicKeyB64": base64.StdEncoding.EncodeToString(clientKP.PublicKey[:]),
+	})
+	if err := downConn.WriteMessage(websocket.TextMessage, downHello); err != nil {
 		t.Fatalf("write v1 hello: %v", err)
 	}
 	_ = downConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, readyRaw, err := downConn.ReadMessage()
+	if err != nil || string(readyRaw) != `{"type":"e2ee_ready"}` {
+		t.Fatalf("expected legacy v1 e2ee_ready before auth check, got %q err=%v", readyRaw, err)
+	}
+	downShared, err := rpc.DeriveSharedKey(clientKP.SecretKey, serverKP.PublicKey)
+	if err != nil {
+		t.Fatalf("DeriveSharedKey downgrade: %v", err)
+	}
+	var nonce [24]byte
+	downAuthPlain := []byte(`{"type":"e2ee_auth","deviceToken":"tok-mobile"}`)
+	downAuthSealed := append(nonce[:], secretbox.Seal(nil, downAuthPlain, &nonce, &downShared)...)
+	if err := downConn.WriteMessage(websocket.TextMessage, []byte(base64.StdEncoding.EncodeToString(downAuthSealed))); err != nil {
+		t.Fatalf("write v1 auth: %v", err)
+	}
+	// Expect sealed e2ee_error frame followed by WS close 4001.
+	if _, _, err := downConn.ReadMessage(); err != nil {
+		t.Fatalf("expected sealed e2ee_error before close 4001, got %v", err)
+	}
 	_, _, closeErr := downConn.ReadMessage()
 	if !websocket.IsCloseError(closeErr, 4001) {
 		t.Fatalf("expected WS close code 4001 on v1 downgrade, got %v", closeErr)
@@ -440,27 +464,37 @@ func TestWSServerCompressedInboundRPCAuthErrorsDeviceKeyBroadcastAndRxCleanup(t 
 	}{
 		{
 			name: "wrong_type",
-			msg:  func(string) map[string]any { return map[string]any{"type": "other", "v": 2, "deviceToken": "tok-dev-1"} },
+			msg: func(string) map[string]any {
+				return map[string]any{"type": "other", "v": 2, "deviceToken": "tok-dev-1"}
+			},
 			code: "invalid_auth_type",
 		},
 		{
 			name: "wrong_version",
-			msg:  func(string) map[string]any { return map[string]any{"type": "e2ee_auth", "v": 1, "deviceToken": "tok-dev-1"} },
+			msg: func(string) map[string]any {
+				return map[string]any{"type": "e2ee_auth", "v": 1, "deviceToken": "tok-dev-1"}
+			},
 			code: "unsupported_e2ee_version",
 		},
 		{
 			name: "transcript_mismatch",
-			msg:  func(string) map[string]any { return map[string]any{"type": "e2ee_auth", "v": 2, "transcriptHashB64": "AAAA", "deviceToken": "tok-dev-1"} },
+			msg: func(string) map[string]any {
+				return map[string]any{"type": "e2ee_auth", "v": 2, "transcriptHashB64": "AAAA", "deviceToken": "tok-dev-1"}
+			},
 			code: "transcript_mismatch",
 		},
 		{
 			name: "bad_device_proof",
-			msg:  func(string) map[string]any { return map[string]any{"type": "e2ee_auth", "v": 2, "deviceId": "key-dev-1", "deviceProofB64": "bad"} },
+			msg: func(string) map[string]any {
+				return map[string]any{"type": "e2ee_auth", "v": 2, "deviceId": "key-dev-1", "deviceProofB64": "bad"}
+			},
 			code: "invalid_device_proof",
 		},
 		{
 			name: "device_id_spoof",
-			msg:  func(string) map[string]any { return map[string]any{"type": "e2ee_auth", "v": 2, "deviceId": "spoofed", "deviceToken": "tok-dev-1"} },
+			msg: func(string) map[string]any {
+				return map[string]any{"type": "e2ee_auth", "v": 2, "deviceId": "spoofed", "deviceToken": "tok-dev-1"}
+			},
 			code: "unauthorized",
 		},
 	}

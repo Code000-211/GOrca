@@ -63,10 +63,10 @@ func WithBinaryFinder(fn BinaryFinder) RegistryOption {
 
 // CLIDetection reports whether a provider's CLI binary was found.
 type CLIDetection struct {
-	ProviderID string
-	Binary     string
-	Path       string
-	Found      bool
+	ProviderID string `json:"providerId"`
+	Binary     string `json:"binary"`
+	Path       string `json:"path"`
+	Found      bool   `json:"found"`
 }
 
 // BYOKStatus summarizes credential availability for a BYOK-capable provider.

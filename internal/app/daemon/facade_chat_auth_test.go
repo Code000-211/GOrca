@@ -242,11 +242,50 @@ func TestFacadeChatAuthNativeChatAndAIVault(t *testing.T) {
 	if list["count"] != float64(1) {
 		t.Fatalf("expected 1 listed session, got %+v", list)
 	}
+	if sessionsArr, ok := list["sessions"].([]any); !ok || len(sessionsArr) != 1 {
+		t.Fatalf("expected non-nil sessions array of len 1, got %+v", list["sessions"])
+	}
+	if issuesArr, ok := list["issues"].([]any); !ok || issuesArr == nil || len(issuesArr) != 0 {
+		t.Fatalf("expected non-nil empty issues array, got %+v", list["issues"])
+	}
+	if scannedAt, ok := list["scannedAt"].(string); !ok || scannedAt == "" {
+		t.Fatalf("expected non-empty scannedAt string, got %+v", list["scannedAt"])
+	}
+
+	// Empty list result must still return non-nil sessions and issues arrays.
+	emptyList := mustFacadeOK(t, r, "aiVault.listSessions", map[string]any{"agent": "nonexistent-agent"})
+	if sessionsArr, ok := emptyList["sessions"].([]any); !ok || sessionsArr == nil || len(sessionsArr) != 0 {
+		t.Fatalf("expected non-nil empty sessions array, got %+v", emptyList["sessions"])
+	}
+	if issuesArr, ok := emptyList["issues"].([]any); !ok || issuesArr == nil || len(issuesArr) != 0 {
+		t.Fatalf("expected non-nil empty issues array, got %+v", emptyList["issues"])
+	}
+
+	// resolveSessionTitles accepts both upstream { requests: [...] } and legacy { sessionIds: [...] }
+	// and always returns { titles: [{ agent, sessionId, title, kind }] }.
+	titlesFromReqs := mustFacadeOK(t, r, "aiVault.resolveSessionTitles", map[string]any{
+		"requests": []map[string]any{
+			{"agent": "claude", "sessionId": "sess-1"},
+			{"agent": "codex", "sessionId": "missing-id"},
+		},
+	})
+	titleArr, ok := titlesFromReqs["titles"].([]any)
+	if !ok || len(titleArr) != 1 {
+		t.Fatalf("expected titles array of len 1, got %+v", titlesFromReqs)
+	}
+	t0 := titleArr[0].(map[string]any)
+	if t0["agent"] != "claude" || t0["sessionId"] != "sess-1" || t0["title"] != "Lean Proof Verification" || t0["kind"] != "named" {
+		t.Fatalf("unexpected title entry from requests: %+v", t0)
+	}
 
 	titles := mustFacadeOK(t, r, "aiVault.resolveSessionTitles", map[string]any{"sessionIds": []string{"sess-1"}})
-	titleMap := titles["titles"].(map[string]any)
-	if titleMap["sess-1"] != "Lean Proof Verification" {
-		t.Fatalf("unexpected title map: %+v", titleMap)
+	legacyTitleArr, ok := titles["titles"].([]any)
+	if !ok || len(legacyTitleArr) != 1 {
+		t.Fatalf("expected titles array of len 1 from sessionIds, got %+v", titles)
+	}
+	lt0 := legacyTitleArr[0].(map[string]any)
+	if lt0["sessionId"] != "sess-1" || lt0["title"] != "Lean Proof Verification" {
+		t.Fatalf("unexpected title entry from sessionIds: %+v", lt0)
 	}
 
 	handoff := mustFacadeOK(t, r, "aiVault.prepareSessionHandoff", map[string]any{"sessionId": "sess-1"})
@@ -270,8 +309,24 @@ func TestFacadeChatAuthNativeChatAndAIVault(t *testing.T) {
 	}
 	mustFacadeOK(t, r, "aiVault.setSearchEnabled", map[string]any{"enabled": true})
 
-	// Delete session.
-	mustFacadeOK(t, r, "aiVault.deleteSession", map[string]any{"sessionId": "sess-1"})
+	// Delete session: rejected cases first, then real delete returns { outcome: "deleted" }.
+	rejEmpty := mustFacadeOK(t, r, "aiVault.deleteSession", map[string]any{"agent": "claude", "filePath": "/tmp/foo"})
+	if rejEmpty["outcome"] != "rejected" || rejEmpty["agent"] != "claude" || rejEmpty["reason"] != "invalid-path" {
+		t.Fatalf("expected rejected invalid-path for empty sessionId, got %+v", rejEmpty)
+	}
+	rejAgent := mustFacadeOK(t, r, "aiVault.deleteSession", map[string]any{"agent": "bogus-agent", "sessionId": "sess-1"})
+	if rejAgent["outcome"] != "rejected" || rejAgent["agent"] != "bogus-agent" || rejAgent["reason"] != "unsupported-agent" {
+		t.Fatalf("expected rejected unsupported-agent, got %+v", rejAgent)
+	}
+	rejMissing := mustFacadeOK(t, r, "aiVault.deleteSession", map[string]any{"agent": "claude", "sessionId": "does-not-exist"})
+	if rejMissing["outcome"] != "rejected" || rejMissing["agent"] != "claude" || rejMissing["reason"] != "undiscoverable-path" {
+		t.Fatalf("expected rejected undiscoverable-path for missing session, got %+v", rejMissing)
+	}
+
+	delRes := mustFacadeOK(t, r, "aiVault.deleteSession", map[string]any{"agent": "claude", "sessionId": "sess-1"})
+	if delRes["outcome"] != "deleted" {
+		t.Fatalf("expected outcome=deleted, got %+v", delRes)
+	}
 	afterDel := mustFacadeOK(t, r, "aiVault.searchStatus", nil)
 	if afterDel["sessionCount"] != float64(0) {
 		t.Fatalf("expected 0 sessions after delete, got %+v", afterDel)
@@ -412,11 +467,77 @@ func TestFacadeChatAuthAccountsOrcaAccountAndPairing(t *testing.T) {
 	// Claude accounts + sign-in flow.
 	mustFacadeOK(t, r, "accounts.addClaudeFromConfigDir", map[string]any{"accountId": "cl-1", "configDir": "/tmp/claude1"})
 	renamed := mustFacadeOK(t, r, "accounts.renameClaude", map[string]any{"accountId": "cl-1", "name": "Work Claude"})
-	if renamed["DisplayName"] != "Work Claude" {
+	if renamed["displayName"] != "Work Claude" {
 		t.Fatalf("unexpected renameClaude result: %+v", renamed)
 	}
 	mustFacadeOK(t, r, "accounts.selectClaude", map[string]any{"accountId": "cl-1"})
 	mustFacadeOK(t, r, "accounts.useClaudeResetGrant", map[string]any{"accountId": "cl-1"})
+
+	// Verify accounts.list with {"refreshUsage": false} matches upstream AccountsListSnapshot shape.
+	evCh, unsub := d.events.Subscribe(16)
+	defer unsub()
+	listSnap := mustFacadeOK(t, r, "accounts.list", map[string]any{"refreshUsage": false})
+	if _, bad := listSnap["Providers"]; bad {
+		t.Fatalf("accounts.list returned legacy PascalCase Providers: %+v", listSnap)
+	}
+	for _, key := range []string{"claude", "codex", "opencode", "devin", "antigravity", "grok", "cursor", "copilot", "minimax", "zcode", "deepseek"} {
+		prov, ok := listSnap[key].(map[string]any)
+		if !ok {
+			t.Fatalf("accounts.list missing provider key %q: %+v", key, listSnap)
+		}
+		if _, ok := prov["accounts"].([]any); !ok {
+			t.Fatalf("accounts.list[%s].accounts must be array, got %#v", key, prov["accounts"])
+		}
+		rt, ok := prov["activeAccountIdsByRuntime"].(map[string]any)
+		if !ok {
+			t.Fatalf("accounts.list[%s] missing activeAccountIdsByRuntime: %+v", key, prov)
+		}
+		if _, ok := rt["wsl"].(map[string]any); !ok {
+			t.Fatalf("accounts.list[%s].activeAccountIdsByRuntime.wsl must be object, got %#v", key, rt["wsl"])
+		}
+	}
+	claudeSnap := listSnap["claude"].(map[string]any)
+	if claudeSnap["activeAccountId"] != "cl-1" {
+		t.Fatalf("expected claude.activeAccountId=cl-1, got %+v", claudeSnap)
+	}
+	clAccts := claudeSnap["accounts"].([]any)
+	if len(clAccts) != 1 || clAccts[0].(map[string]any)["displayName"] != "Work Claude" {
+		t.Fatalf("expected renamed claude account in accounts.list snapshot, got %+v", clAccts)
+	}
+	if _, ok := listSnap["rateLimits"].(map[string]any); !ok {
+		t.Fatalf("accounts.list missing rateLimits object: %+v", listSnap)
+	}
+
+	// Verify accounts.subscribe returns initial ready snapshot AND emits initial snapshot event.
+	subRes := mustFacadeOK(t, r, "accounts.subscribe", nil)
+	if subRes["type"] != "ready" || subRes["subscribed"] != true {
+		t.Fatalf("unexpected accounts.subscribe response: %+v", subRes)
+	}
+	subSnap, ok := subRes["snapshot"].(map[string]any)
+	if !ok {
+		t.Fatalf("accounts.subscribe missing snapshot: %+v", subRes)
+	}
+	if _, ok := subSnap["claude"].(map[string]any)["accounts"].([]any); !ok {
+		t.Fatalf("accounts.subscribe snapshot.claude.accounts must be array: %+v", subSnap)
+	}
+	if _, ok := subSnap["rateLimits"].(map[string]any); !ok {
+		t.Fatalf("accounts.subscribe snapshot missing rateLimits: %+v", subSnap)
+	}
+	sawInitEvent := false
+	deadline := time.After(2 * time.Second)
+	for !sawInitEvent {
+		select {
+		case ev := <-evCh:
+			if ev.Topic == "accounts.changed" {
+				if m, ok := ev.Payload.(map[string]any); ok && m["type"] == "snapshot" && m["subscriptionId"] == subRes["subscriptionId"] {
+					sawInitEvent = true
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for initial accounts.subscribe snapshot event")
+		}
+	}
+	mustFacadeOK(t, r, "accounts.unsubscribe", map[string]any{"subscriptionId": subRes["subscriptionId"]})
 
 	flow := mustFacadeOK(t, r, "accounts.beginClaudeSignIn", map[string]any{"accountId": "cl-oauth-1"})
 	mustFacadeOK(t, r, "accounts.finishClaudeSignIn", map[string]any{
@@ -480,7 +601,7 @@ func TestFacadeChatAuthAccountsOrcaAccountAndPairing(t *testing.T) {
 	mustFacadeOK(t, r, "accounts.antigravityReorder", map[string]any{"accountIds": []string{"ag-2", "ag-1"}})
 	agList := mustFacadeOK(t, r, "accounts.antigravityList", nil)
 	firstAG := agList["accounts"].([]any)[0].(map[string]any)
-	if firstAG["ID"] != "ag-2" {
+	if firstAG["id"] != "ag-2" {
 		t.Fatalf("expected reordered first account ag-2, got %+v", firstAG)
 	}
 	mustFacadeOK(t, r, "accounts.antigravityChatApiKeySave", map[string]any{"apiKey": "ag-secret"})

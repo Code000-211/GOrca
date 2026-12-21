@@ -5,13 +5,18 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/Code000-211/GORCA/internal/auth"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/rpc"
+	"github.com/gorilla/websocket"
+	"golang.org/x/crypto/nacl/secretbox"
 )
 
 func mustKeyPair(t *testing.T) rpc.KeyPair {
@@ -331,5 +336,331 @@ func TestE2EEV2ReconnectStartsFreshRxCounterWhileKeepingLatch(t *testing.T) {
 	}
 	if !latch.IsPeerV2Latched("device-abc") {
 		t.Fatalf("expected latch persisted across reconnects")
+	}
+}
+
+func sealLegacyForTest(t *testing.T, plaintext []byte, shared [32]byte) []byte {
+	t.Helper()
+	var nonce [24]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		t.Fatalf("rand nonce: %v", err)
+	}
+	out := make([]byte, 24, 24+len(plaintext)+secretbox.Overhead)
+	copy(out[:24], nonce[:])
+	return secretbox.Seal(out, plaintext, &nonce, &shared)
+}
+
+func openLegacyForTest(t *testing.T, bundle []byte, shared [32]byte) []byte {
+	t.Helper()
+	if len(bundle) < 24+secretbox.Overhead {
+		t.Fatalf("legacy bundle too short: %d", len(bundle))
+	}
+	var nonce [24]byte
+	copy(nonce[:], bundle[:24])
+	plain, ok := secretbox.Open(nil, bundle[24:], &nonce, &shared)
+	if !ok {
+		t.Fatalf("secretbox.Open failed")
+	}
+	return plain
+}
+
+func TestE2EEV1UnlatchedHandshakeAndAntiDowngrade(t *testing.T) {
+	clientKP := mustKeyPair(t)
+	serverKP := mustKeyPair(t)
+	latch, err := auth.NewHostLatch(auth.NewMemoryLatchStore())
+	if err != nil {
+		t.Fatalf("NewHostLatch: %v", err)
+	}
+	mgr := auth.NewManager(latch)
+	expectedCtx := rpc.DirectE2EEV2Context()
+
+	v1Hello, err := json.Marshal(map[string]string{
+		"type":         "e2ee_hello",
+		"publicKeyB64": base64.StdEncoding.EncodeToString(clientKP.PublicKey[:]),
+	})
+	if err != nil {
+		t.Fatalf("marshal v1 hello: %v", err)
+	}
+
+	// Unlatched peer doing initial legacy v1 handshake is accepted.
+	sess, ready, closeCode, err := rpc.AcceptV2Hello("peer-v1", v1Hello, expectedCtx, serverKP.SecretKey, mgr, mgr)
+	if err != nil || closeCode != 0 {
+		t.Fatalf("expected unlatched v1 handshake accepted, got closeCode=%d err=%v", closeCode, err)
+	}
+	if !sess.IsLegacy() {
+		t.Fatalf("expected legacy session flag")
+	}
+	readyJSON, err := json.Marshal(ready)
+	if err != nil {
+		t.Fatalf("marshal legacy ready: %v", err)
+	}
+	if string(readyJSON) != `{"type":"e2ee_ready"}` {
+		t.Fatalf("unexpected legacy ready wire JSON: %s", readyJSON)
+	}
+
+	// Legacy NaCl box encryption round-trip in both directions.
+	shared, err := rpc.DeriveSharedKey(clientKP.SecretKey, serverKP.PublicKey)
+	if err != nil {
+		t.Fatalf("DeriveSharedKey: %v", err)
+	}
+	clientSealedText := base64.StdEncoding.EncodeToString(sealLegacyForTest(t, []byte(`{"type":"e2ee_auth","deviceToken":"tok"}`), shared))
+	opened, err := sess.OpenText(clientSealedText)
+	if err != nil || opened != `{"type":"e2ee_auth","deviceToken":"tok"}` {
+		t.Fatalf("legacy OpenText mismatch: got=%q err=%v", opened, err)
+	}
+	serverSealedText, err := sess.SealText(`{"type":"e2ee_authenticated"}`)
+	if err != nil {
+		t.Fatalf("legacy SealText: %v", err)
+	}
+	rawServerText, err := base64.StdEncoding.DecodeString(serverSealedText)
+	if err != nil {
+		t.Fatalf("decode server text: %v", err)
+	}
+	if got := string(openLegacyForTest(t, rawServerText, shared)); got != `{"type":"e2ee_authenticated"}` {
+		t.Fatalf("client open legacy text mismatch: %q", got)
+	}
+	binPayload := []byte{0x74, 0x01, 0x02, 0x03}
+	serverSealedBin, err := sess.SealBinary(binPayload)
+	if err != nil {
+		t.Fatalf("legacy SealBinary: %v", err)
+	}
+	if got := openLegacyForTest(t, serverSealedBin, shared); !bytes.Equal(got, binPayload) {
+		t.Fatalf("client open legacy bin mismatch: %x", got)
+	}
+	tampered := append([]byte(nil), serverSealedBin...)
+	tampered[len(tampered)-1] ^= 0xff
+	if _, err := sess.OpenBinary(tampered); !errors.Is(err, rpc.ErrE2EEDecryptFailed) {
+		t.Fatalf("expected ErrE2EEDecryptFailed on tampered legacy frame, got %v", err)
+	}
+
+	// Authenticating over legacy v1 MUST NOT latch v2.
+	if err := sess.MarkAuthenticated("peer-v1"); err != nil {
+		t.Fatalf("MarkAuthenticated legacy: %v", err)
+	}
+	if latch.IsPeerV2Latched("peer-v1") || latch.IsPeerV2Latched("default") {
+		t.Fatalf("legacy authentication must not latch v2")
+	}
+
+	// Invalid legacy hellos fail closed with 4001.
+	badHellos := [][]byte{
+		[]byte(`{"type":"e2ee_hello"}`),
+		[]byte(`{"type":"e2ee_hello","publicKeyB64":"not-valid-base64"}`),
+		[]byte(`{"type":"e2ee_hello","v":3,"publicKeyB64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`),
+		[]byte(`{"type":"e2ee_hello","v":"2","publicKeyB64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}`),
+	}
+	for _, bh := range badHellos {
+		if _, _, code, hErr := rpc.AcceptV2Hello("peer-bad", bh, expectedCtx, serverKP.SecretKey, mgr, mgr); code != 4001 || hErr == nil {
+			t.Fatalf("expected malformed hello %s rejected with 4001, got code=%d err=%v", bh, code, hErr)
+		}
+	}
+
+	// Missing latch fails closed with 4001 on v1 hello.
+	if _, _, code, hErr := rpc.AcceptV2Hello("peer-v1", v1Hello, expectedCtx, serverKP.SecretKey, nil, mgr); code != 4001 || !errors.Is(hErr, auth.ErrDowngradeRejected4001) {
+		t.Fatalf("expected nil latch to fail closed 4001, got code=%d err=%v", code, hErr)
+	}
+
+	// Once peer authenticates via v2, v1 downgrade MUST return 4001 + ErrDowngradeRejected4001.
+	_, rawV2Hello, err := rpc.NewClientV2Hello(clientKP, expectedCtx, []string{rpc.E2EEV2CipherAES256GCM})
+	if err != nil {
+		t.Fatalf("NewClientV2Hello: %v", err)
+	}
+	v2Sess, _, code, err := rpc.AcceptV2Hello("peer-v1", rawV2Hello, expectedCtx, serverKP.SecretKey, mgr, mgr)
+	if err != nil || code != 0 {
+		t.Fatalf("AcceptV2Hello v2: code=%d err=%v", code, err)
+	}
+	if err := v2Sess.MarkAuthenticated("peer-v1"); err != nil {
+		t.Fatalf("MarkAuthenticated v2: %v", err)
+	}
+	if _, _, code, err := rpc.AcceptV2Hello("peer-v1", v1Hello, expectedCtx, serverKP.SecretKey, mgr, mgr); code != 4001 || !errors.Is(err, auth.ErrDowngradeRejected4001) {
+		t.Fatalf("expected latched v1 downgrade rejected 4001, got code=%d err=%v", code, err)
+	}
+}
+
+func TestWSServerLegacyV1WebConnectThenV2Latch(t *testing.T) {
+	serverKP := mustKeyPair(t)
+	clientKP := mustKeyPair(t)
+	latch, err := auth.NewHostLatch(auth.NewMemoryLatchStore())
+	if err != nil {
+		t.Fatalf("NewHostLatch: %v", err)
+	}
+	mgr := auth.NewManager(latch)
+	router := rpc.NewRouter(rpc.RouterOptions{RuntimeID: "rt-v1-compat", AppVersion: "2.0.0-go"})
+	srv := rpc.NewWSServer(rpc.WSServerOptions{
+		Host:          "127.0.0.1",
+		Port:          0,
+		ServerKeyPair: serverKP,
+		HostLatch:     mgr,
+		AuthManager:   mgr,
+		Router:        router,
+		ResolveDevice: func(tok string) (rpc.DeviceIdentity, bool) {
+			switch tok {
+			case "desktop-tok":
+				return rpc.DeviceIdentity{DeviceID: "web-1", Scope: rpc.CallerScopeDesktop, Token: tok}, true
+			case "desktop-tok-b":
+				return rpc.DeviceIdentity{DeviceID: "web-2", Scope: rpc.CallerScopeDesktop, Token: tok}, true
+			default:
+				return rpc.DeviceIdentity{}, false
+			}
+		},
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Stop(t.Context()) })
+
+	wsURL := fmt.Sprintf("ws://127.0.0.1:%d", srv.Port())
+	shared, err := rpc.DeriveSharedKey(clientKP.SecretKey, serverKP.PublicKey)
+	if err != nil {
+		t.Fatalf("DeriveSharedKey: %v", err)
+	}
+	v1Hello, _ := json.Marshal(map[string]string{
+		"type":         "e2ee_hello",
+		"publicKeyB64": base64.StdEncoding.EncodeToString(clientKP.PublicKey[:]),
+	})
+
+	// Helper to perform a legacy v1 WebConnect status.get exchange.
+	connectLegacy := func(token string) rpc.StatusResponse {
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial v1: %v", err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.WriteMessage(websocket.TextMessage, v1Hello); err != nil {
+			t.Fatalf("write v1 hello: %v", err)
+		}
+		_, readyRaw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read v1 ready: %v", err)
+		}
+		if string(readyRaw) != `{"type":"e2ee_ready"}` {
+			t.Fatalf("unexpected v1 ready: %s", readyRaw)
+		}
+		authPayload, _ := json.Marshal(map[string]string{"type": "e2ee_auth", "deviceToken": token})
+		authFrame := base64.StdEncoding.EncodeToString(sealLegacyForTest(t, authPayload, shared))
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(authFrame)); err != nil {
+			t.Fatalf("write v1 auth: %v", err)
+		}
+		_, ackRaw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read v1 ack: %v", err)
+		}
+		ackDecoded, _ := base64.StdEncoding.DecodeString(string(ackRaw))
+		var ack map[string]any
+		if err := json.Unmarshal(openLegacyForTest(t, ackDecoded, shared), &ack); err != nil || ack["type"] != "e2ee_authenticated" {
+			t.Fatalf("unexpected v1 ack: %v (err=%v)", ack, err)
+		}
+		reqFrame := base64.StdEncoding.EncodeToString(sealLegacyForTest(t, []byte(`{"id":"st-1","method":"status.get"}`), shared))
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(reqFrame)); err != nil {
+			t.Fatalf("write status.get: %v", err)
+		}
+		_, respRaw, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read status.get: %v", err)
+		}
+		respDecoded, _ := base64.StdEncoding.DecodeString(string(respRaw))
+		var rpcResp contracts.RPCResponse
+		if err := json.Unmarshal(openLegacyForTest(t, respDecoded, shared), &rpcResp); err != nil {
+			t.Fatalf("unmarshal rpcResp: %v", err)
+		}
+		if rpcResp.OK == nil || !*rpcResp.OK {
+			t.Fatalf("status.get failed: %+v", rpcResp)
+		}
+		var st rpc.StatusResponse
+		if err := json.Unmarshal(rpcResp.Result, &st); err != nil {
+			t.Fatalf("unmarshal status: %v", err)
+		}
+		return st
+	}
+
+	// Two consecutive legacy v1 connections succeed (v1 must not latch v2).
+	st1 := connectLegacy("desktop-tok")
+	if st1.RuntimeID != "rt-v1-compat" || st1.HostPlatform == "" {
+		t.Fatalf("unexpected first v1 status.get: %+v", st1)
+	}
+	_ = connectLegacy("desktop-tok")
+
+	// Now authenticate Device A ("web-1") with v2 -> permanently latches ONLY "web-1" to v2.
+	v2Conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial v2: %v", err)
+	}
+	defer v2Conn.Close()
+	_ = v2Conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	ch, rawV2Hello, err := rpc.NewClientV2Hello(clientKP, rpc.DirectE2EEV2Context(), []string{rpc.E2EEV2CipherAES256GCM})
+	if err != nil {
+		t.Fatalf("NewClientV2Hello: %v", err)
+	}
+	if err := v2Conn.WriteMessage(websocket.TextMessage, rawV2Hello); err != nil {
+		t.Fatalf("write v2 hello: %v", err)
+	}
+	_, v2ReadyRaw, err := v2Conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read v2 ready: %v", err)
+	}
+	var v2Ready rpc.E2EEV2Ready
+	if err := json.Unmarshal(v2ReadyRaw, &v2Ready); err != nil {
+		t.Fatalf("unmarshal v2 ready: %v", err)
+	}
+	v2Sess, err := rpc.CompleteClientV2Handshake(clientKP.SecretKey, ch, v2Ready, rpc.DirectE2EEV2Context())
+	if err != nil {
+		t.Fatalf("CompleteClientV2Handshake: %v", err)
+	}
+	v2Auth, err := v2Sess.SealText(`{"type":"e2ee_auth","v":2,"deviceToken":"desktop-tok"}`)
+	if err != nil {
+		t.Fatalf("seal v2 auth: %v", err)
+	}
+	if err := v2Conn.WriteMessage(websocket.TextMessage, []byte(v2Auth)); err != nil {
+		t.Fatalf("write v2 auth: %v", err)
+	}
+	if _, _, err := v2Conn.ReadMessage(); err != nil {
+		t.Fatalf("read v2 ack: %v", err)
+	}
+
+	// (a) After v2 latches Device A ("web-1"), Device A attempting v1 MUST be rejected with 4001.
+	downConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial downgrade: %v", err)
+	}
+	defer downConn.Close()
+	_ = downConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if err := downConn.WriteMessage(websocket.TextMessage, v1Hello); err != nil {
+		t.Fatalf("write downgrade hello: %v", err)
+	}
+	_, downReadyRaw, err := downConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read downgrade ready: %v", err)
+	}
+	if string(downReadyRaw) != `{"type":"e2ee_ready"}` {
+		t.Fatalf("unexpected downgrade ready: %s", downReadyRaw)
+	}
+	downAuth := base64.StdEncoding.EncodeToString(sealLegacyForTest(t, []byte(`{"type":"e2ee_auth","deviceToken":"desktop-tok"}`), shared))
+	if err := downConn.WriteMessage(websocket.TextMessage, []byte(downAuth)); err != nil {
+		t.Fatalf("write downgrade auth: %v", err)
+	}
+	_, downErrRaw, err := downConn.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected sealed e2ee_error before 4001 close, got %v", err)
+	}
+	downErrDecoded, _ := base64.StdEncoding.DecodeString(string(downErrRaw))
+	var downErr struct {
+		Type string `json:"type"`
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(openLegacyForTest(t, downErrDecoded, shared), &downErr); err != nil {
+		t.Fatalf("unmarshal downgrade error: %v", err)
+	}
+	if downErr.Type != "e2ee_error" || downErr.Code != "e2ee_v2_downgrade_refused" {
+		t.Fatalf("unexpected downgrade error payload: %+v", downErr)
+	}
+	_, _, closeErr := downConn.ReadMessage()
+	if !websocket.IsCloseError(closeErr, 4001) {
+		t.Fatalf("expected WS close code 4001 for latched Device A v1 downgrade, got %v", closeErr)
+	}
+
+	// (b) Brand-new Device B ("web-2", incognito scope:desktop) MUST still connect with legacy v1.
+	stB := connectLegacy("desktop-tok-b")
+	if stB.RuntimeID != "rt-v1-compat" || stB.PairedDeviceID != "web-2" {
+		t.Fatalf("expected fresh Device B v1 WebConnect to succeed, got %+v", stB)
 	}
 }

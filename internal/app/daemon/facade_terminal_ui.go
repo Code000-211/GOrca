@@ -39,6 +39,8 @@ const (
 	settingKeyTerminalQuickCommands    = "terminalQuickCommands"
 	settingKeyNativeChatSessionOptions = "nativeChatSessionOptions"
 	settingKeyPRBotAuthorOverride      = "prBotAuthorOverride"
+	settingKeyViewerColors             = "terminal.viewerColors"
+	settingKeyViewerAttributes         = "terminal.viewerAttributes"
 
 	uiKeyPrefix                   = "ui."
 	uiKeyState                    = "ui.state"
@@ -141,23 +143,98 @@ func (w *windowRecord) clone() windowRecord {
 }
 
 type tabRecord struct {
-	ID         string          `json:"id"`
-	WorktreeID string          `json:"worktreeId,omitempty"`
-	WindowID   string          `json:"windowId,omitempty"`
-	Kind       string          `json:"kind"` // "terminal" | "file"
-	Title      string          `json:"title,omitempty"`
-	FilePath   string          `json:"filePath,omitempty"`
-	SessionID  string          `json:"sessionId,omitempty"`
-	PaneIDs    []string        `json:"paneIds"`
-	Active     bool            `json:"active"`
-	Pinned     bool            `json:"pinned"`
-	Muted      bool            `json:"muted"`
-	Order      int             `json:"order"`
-	PaneLayout json.RawMessage `json:"paneLayout,omitempty"`
-	Props      map[string]any  `json:"props,omitempty"`
-	CreatedAt  int64           `json:"createdAt"`
-	UpdatedAt  int64           `json:"updatedAt"`
-	ClosedAt   int64           `json:"closedAt,omitempty"`
+	ID          string          `json:"id"`
+	WorktreeID  string          `json:"worktreeId,omitempty"`
+	WindowID    string          `json:"windowId,omitempty"`
+	GroupID     string          `json:"groupId,omitempty"`
+	ParentTabID string          `json:"parentTabId,omitempty"`
+	LeafID      string          `json:"leafId,omitempty"`
+	Kind        string          `json:"kind"` // "terminal" | "file" | "markdown" | "browser" | "agent-session"
+	Title       string          `json:"title,omitempty"`
+	FilePath    string          `json:"filePath,omitempty"`
+	SessionID   string          `json:"sessionId,omitempty"`
+	PaneIDs     []string        `json:"paneIds"`
+	Active      bool            `json:"active"`
+	Pinned      bool            `json:"pinned"`
+	Muted       bool            `json:"muted"`
+	Order       int             `json:"order"`
+	PaneLayout  json.RawMessage `json:"paneLayout,omitempty"`
+	Props       map[string]any  `json:"props,omitempty"`
+	CreatedAt   int64           `json:"createdAt"`
+	UpdatedAt   int64           `json:"updatedAt"`
+	ClosedAt    int64           `json:"closedAt,omitempty"`
+}
+
+type worktreeTabMeta struct {
+	PublicationEpoch string `json:"publicationEpoch"`
+	SnapshotVersion  int64  `json:"snapshotVersion"`
+	ActiveGroupID    string `json:"activeGroupId,omitempty"`
+}
+
+type terminalSnapshotWithHandles struct {
+	terminalMeta
+	Handle string `json:"handle"`
+	PtyID  string `json:"ptyId"`
+}
+
+type sessionTerminalTabView struct {
+	tabRecord
+	Type          string         `json:"type"`
+	Title         string         `json:"title"`
+	ParentTabID   string         `json:"parentTabId"`
+	LeafID        string         `json:"leafId"`
+	PtyID         *string        `json:"ptyId"`
+	IncarnationID *string        `json:"incarnationId,omitempty"`
+	Status        string         `json:"status"`
+	Terminal      *string        `json:"terminal"`
+	StartupCwd    string         `json:"startupCwd,omitempty"`
+	ParentLayout  map[string]any `json:"parentLayout,omitempty"`
+	IsActive      bool           `json:"isActive"`
+	IsPinned      bool           `json:"isPinned"`
+	GroupID       string         `json:"groupId,omitempty"`
+}
+
+type sessionNonTerminalTabView struct {
+	tabRecord
+	Type               string `json:"type"`
+	Title              string `json:"title"`
+	FilePath           string `json:"filePath,omitempty"`
+	RelativePath       string `json:"relativePath,omitempty"`
+	Language           string `json:"language,omitempty"`
+	Mode               string `json:"mode,omitempty"`
+	IsDirty            *bool  `json:"isDirty,omitempty"`
+	SourceFileID       string `json:"sourceFileId,omitempty"`
+	SourceFilePath     string `json:"sourceFilePath,omitempty"`
+	SourceRelativePath string `json:"sourceRelativePath,omitempty"`
+	DocumentVersion    string `json:"documentVersion,omitempty"`
+	IsActive           bool   `json:"isActive"`
+	IsPinned           bool   `json:"isPinned"`
+	GroupID            string `json:"groupId,omitempty"`
+}
+
+type sessionTabGroupView struct {
+	ID          string   `json:"id"`
+	ActiveTabID *string  `json:"activeTabId"`
+	TabOrder    []string `json:"tabOrder"`
+}
+
+type sessionTabsSnapshotResult struct {
+	Worktree         string                `json:"worktree"`
+	PublicationEpoch string                `json:"publicationEpoch"`
+	SnapshotVersion  int64                 `json:"snapshotVersion"`
+	ActiveGroupID    *string               `json:"activeGroupId"`
+	ActiveTabID      *string               `json:"activeTabId"`
+	ActiveTabType    *string               `json:"activeTabType"`
+	TabGroups        []sessionTabGroupView `json:"tabGroups"`
+	Tabs             []any                 `json:"tabs"`
+	Tab              any                   `json:"tab,omitempty"`
+	Terminal         any                   `json:"terminal,omitempty"`
+	Ok               *bool                 `json:"ok,omitempty"`
+	Moved            *bool                 `json:"moved,omitempty"`
+	Closed           *bool                 `json:"closed,omitempty"`
+	Reopened         *bool                 `json:"reopened,omitempty"`
+	Phase            string                `json:"phase,omitempty"`
+	TabID            string                `json:"tabId,omitempty"`
 }
 
 func (t *tabRecord) clone() tabRecord {
@@ -241,12 +318,14 @@ type terminalUIState struct {
 	terminals   map[string]*terminalMeta
 	paneToTerm  map[string]string
 	tabToTerms  map[string][]string
-	windows     map[string]*windowRecord
-	focusedWin  string
-	tabs        map[string]*tabRecord
-	tabOrder    []string
-	activeTabs  map[string]string // worktreeId -> tabId
-	closedTabs  []tabRecord
+	windows         map[string]*windowRecord
+	focusedWin      string
+	tabs            map[string]*tabRecord
+	tabOrder        []string
+	activeTabs      map[string]string // worktreeId -> tabId
+	defaultPubEpoch string
+	wtTabMeta       map[string]*worktreeTabMeta // worktreeId -> publication metadata
+	closedTabs      []tabRecord
 	layouts     map[string]layoutSnapshot
 	layoutViews map[string]map[string]any
 	layoutVer   uint64
@@ -256,6 +335,9 @@ type terminalUIState struct {
 
 	sidebarView     map[string]any
 	sidebarSessions map[string]sidebarSessionState
+
+	viewerColors     map[string]string
+	viewerAttributes json.RawMessage
 
 	uiCache map[string]json.RawMessage
 
@@ -277,6 +359,8 @@ func newTerminalUIState() *terminalUIState {
 		windows:         make(map[string]*windowRecord),
 		tabs:            make(map[string]*tabRecord),
 		activeTabs:      make(map[string]string),
+		defaultPubEpoch: fmt.Sprintf("epoch-%d", time.Now().UnixNano()),
+		wtTabMeta:       make(map[string]*worktreeTabMeta),
 		layouts:         make(map[string]layoutSnapshot),
 		layoutViews:     make(map[string]map[string]any),
 		subscriptions:   make(map[string]subscriptionRecord),
@@ -445,6 +529,30 @@ func (s *terminalUIState) countLiveTerminalsLocked() int {
 	return n
 }
 
+func splitPaneKey(paneKey string) (tabID, leafID string, ok bool) {
+	idx := strings.LastIndex(paneKey, ":")
+	if idx <= 0 || idx+1 >= len(paneKey) {
+		return "", "", false
+	}
+	end := idx
+	if paneKey[idx-1] == ':' {
+		end = idx - 1
+		if end == 0 {
+			return "", "", false
+		}
+	}
+	return paneKey[:end], paneKey[idx+1:], true
+}
+
+func sliceContainsString(xs []string, target string) bool {
+	for _, x := range xs {
+		if x == target {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *terminalUIState) resolveSessionIDLocked(sessionID, paneID, paneKey, tabID string) (string, bool) {
 	if sessionID != "" {
 		if _, ok := s.terminals[sessionID]; ok {
@@ -456,18 +564,48 @@ func (s *terminalUIState) resolveSessionIDLocked(sessionID, paneID, paneKey, tab
 		if sid, ok := s.paneToTerm[paneID]; ok {
 			return sid, true
 		}
+		if tabID != "" {
+			if sid, ok := s.paneToTerm[tabID+":"+paneID]; ok {
+				return sid, true
+			}
+			if t, ok := s.tabs[tabID]; ok && t.SessionID != "" && (t.LeafID == paneID || sliceContainsString(t.PaneIDs, paneID)) {
+				if _, exists := s.terminals[t.SessionID]; exists {
+					return t.SessionID, true
+				}
+			}
+		}
 	}
 	if paneKey != "" {
 		if sid, ok := s.paneToTerm[paneKey]; ok {
 			return sid, true
+		}
+		if keyTabID, keyLeafID, ok := splitPaneKey(paneKey); ok {
+			if sid, ok := s.paneToTerm[keyTabID+":"+keyLeafID]; ok {
+				return sid, true
+			}
+			if sid, ok := s.paneToTerm[keyLeafID]; ok {
+				if m, exists := s.terminals[sid]; !exists || m.TabID == "" || m.TabID == keyTabID {
+					return sid, true
+				}
+			}
+			if t, ok := s.tabs[keyTabID]; ok && t.SessionID != "" && (t.LeafID == keyLeafID || sliceContainsString(t.PaneIDs, keyLeafID)) {
+				if _, exists := s.terminals[t.SessionID]; exists {
+					return t.SessionID, true
+				}
+			}
 		}
 	}
 	if tabID != "" {
 		if lst := s.tabToTerms[tabID]; len(lst) > 0 {
 			return lst[len(lst)-1], true
 		}
+		if t, ok := s.tabs[tabID]; ok && t.SessionID != "" {
+			if _, exists := s.terminals[t.SessionID]; exists {
+				return t.SessionID, true
+			}
+		}
 	}
-	if s.activeTerm != "" {
+	if paneID == "" && paneKey == "" && tabID == "" && s.activeTerm != "" {
 		if _, ok := s.terminals[s.activeTerm]; ok {
 			return s.activeTerm, true
 		}
@@ -533,6 +671,7 @@ func (d *Daemon) registerTerminalUIDomainFacades(r *rpc.Router) {
 		return
 	}
 	st := newTerminalUIState()
+	d.setTerminalUIState(st)
 	d.AddCleanup(func() {
 		st.mu.Lock()
 		for id, up := range st.uploads {
@@ -592,10 +731,11 @@ func (d *Daemon) writeSettingJSON(ctx context.Context, key string, raw json.RawM
 }
 
 type persistedTabsState struct {
-	Tabs       map[string]tabRecord `json:"tabs"`
-	TabOrder   []string             `json:"tabOrder"`
-	ActiveTabs map[string]string    `json:"activeTabs"`
-	ClosedTabs []tabRecord          `json:"closedTabs,omitempty"`
+	Tabs       map[string]tabRecord       `json:"tabs"`
+	TabOrder   []string                   `json:"tabOrder"`
+	ActiveTabs map[string]string          `json:"activeTabs"`
+	Worktrees  map[string]worktreeTabMeta `json:"worktrees,omitempty"`
+	ClosedTabs []tabRecord                `json:"closedTabs,omitempty"`
 }
 
 type persistedWindowState struct {
@@ -641,6 +781,10 @@ func isInternalSettingKey(k string) bool {
 	return k == settingKeyFlat ||
 		k == settingKeySessionTabsState ||
 		k == settingKeyWindowState ||
+		k == pairedDevicesSettingKey ||
+		k == settingKeyViewerColors ||
+		k == settingKeyViewerAttributes ||
+		strings.HasPrefix(k, "auth.") ||
 		strings.HasPrefix(k, layoutSnapshotSettingPrefix) ||
 		strings.HasPrefix(k, terminalMetaSettingPrefix) ||
 		strings.HasPrefix(k, uiKeyPrefix)
@@ -658,7 +802,7 @@ func (d *Daemon) defaultFlatSettings() map[string]any {
 		"botsEnabled":             false,
 		"agentStatusHooksEnabled": true,
 		"defaultTuiAgent":         "claude",
-		"theme":                   "dark",
+		"theme":                   "system",
 	}
 }
 
@@ -796,6 +940,15 @@ func (d *Daemon) ensureTerminalUIHydrated(ctx context.Context, st *terminalUISta
 					st.activeTabs[wtID] = tabID
 				}
 			}
+			for wtID, wm := range hydratedTabs.Worktrees {
+				if _, exists := st.wtTabMeta[wtID]; !exists {
+					cp := wm
+					if cp.PublicationEpoch == "" {
+						cp.PublicationEpoch = st.defaultPubEpoch
+					}
+					st.wtTabMeta[wtID] = &cp
+				}
+			}
 			if len(st.closedTabs) == 0 && len(hydratedTabs.ClosedTabs) > 0 {
 				st.closedTabs = append([]tabRecord(nil), hydratedTabs.ClosedTabs...)
 			}
@@ -839,6 +992,7 @@ func (d *Daemon) persistTabs(ctx context.Context, st *terminalUIState) {
 		Tabs:       make(map[string]tabRecord, len(st.tabs)),
 		TabOrder:   append([]string(nil), st.tabOrder...),
 		ActiveTabs: make(map[string]string, len(st.activeTabs)),
+		Worktrees:  make(map[string]worktreeTabMeta, len(st.wtTabMeta)),
 		ClosedTabs: append([]tabRecord(nil), st.closedTabs...),
 	}
 	for id, t := range st.tabs {
@@ -846,6 +1000,9 @@ func (d *Daemon) persistTabs(ctx context.Context, st *terminalUIState) {
 	}
 	for k, v := range st.activeTabs {
 		state.ActiveTabs[k] = v
+	}
+	for k, v := range st.wtTabMeta {
+		state.Worktrees[k] = *v
 	}
 	st.mu.RUnlock()
 	if encoded, err := json.Marshal(state); err == nil {
@@ -1021,6 +1178,12 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 			AutoRestoreFit: true,
 			CreatedAt:      now,
 		}
+		if len(st.viewerColors) > 0 {
+			meta.ViewerColors = make(map[string]string, len(st.viewerColors))
+			for k, v := range st.viewerColors {
+				meta.ViewerColors[k] = v
+			}
+		}
 		st.terminals[sid] = meta
 	}
 	meta.IncarnationID = inc
@@ -1119,14 +1282,59 @@ func (d *Daemon) syncTerminalState(st *terminalUIState, sid string) (terminalMet
 		st.paneToTerm[m.PaneID] = sid
 	}
 	if ok {
+		wasClosed := m.Severed && m.Exited && ptyState.IncarnationID == m.IncarnationID
 		m.IncarnationID = ptyState.IncarnationID
 		m.Cols = uint16(ptyState.Cols)
 		m.Rows = uint16(ptyState.Rows)
 		m.Paused = ptyState.StreamPaused || ptyState.HandoverPaused
-		m.Exited = ptyState.TermState == pty.TermExited
+		m.Exited = ptyState.TermState == pty.TermExited || wasClosed
 		m.ExitCode = ptyState.ExitCode
 	}
 	return m.clone(), ptyState, true
+}
+
+func parseOptionalIncarnationID(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return "", false
+		}
+		return s, true
+	}
+	var n uint64
+	if err := json.Unmarshal(trimmed, &n); err == nil {
+		if n == 0 {
+			return "", false
+		}
+		return strconv.FormatUint(n, 10), true
+	}
+	return string(trimmed), true
+}
+
+func inspectLinuxProcChildren(pid int) bool {
+	if pid <= 0 || runtime.GOOS != "linux" {
+		return false
+	}
+	pattern := filepath.Join("/proc", strconv.Itoa(pid), "task", "*", "children")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return false
+	}
+	for _, path := range matches {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if len(strings.TrimSpace(string(data))) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Daemon) resolveSessionAndInc(st *terminalUIState, sessionID, paneID, paneKey, tabID string, inc uint64) (string, uint64, error) {
@@ -1211,18 +1419,38 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err != nil {
 			return nil, err
 		}
-		return snap, nil
+		var titlePtr *string
+		if snap.Title != "" {
+			t := snap.Title
+			titlePtr = &t
+		}
+		return struct {
+			terminalMeta
+			Handle     string  `json:"handle"`
+			PtyID      string  `json:"ptyId"`
+			WorktreeID string  `json:"worktreeId"`
+			Title      *string `json:"title"`
+		}{
+			terminalMeta: snap,
+			Handle:       snap.SessionID,
+			PtyID:        snap.SessionID,
+			WorktreeID:   snap.WorktreeID,
+			Title:        titlePtr,
+		}, nil
 	})
 
 	r.Register("terminal.list", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			WorktreeID string `json:"worktreeId"`
-			WindowID   string `json:"windowId"`
-			TabID      string `json:"tabId"`
+			WorktreeID    string `json:"worktreeId"`
+			Worktree      string `json:"worktree"`
+			WindowID      string `json:"windowId"`
+			TabID         string `json:"tabId"`
+			IncludeExited bool   `json:"includeExited"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		filterWT := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
 		d.ensureTerminalUIHydrated(ctx, st)
 		d.ptyIDsMu.Lock()
 		idsMap := make(map[string]uint64, len(d.ptyIDs))
@@ -1245,13 +1473,16 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		sort.Strings(ids)
 
-		out := make([]terminalMeta, 0, len(ids))
+		out := make([]terminalSnapshotWithHandles, 0, len(ids))
 		for _, id := range ids {
 			snap, _, ok := d.syncTerminalState(st, id)
 			if !ok {
 				continue
 			}
-			if p.WorktreeID != "" && snap.WorktreeID != p.WorktreeID {
+			if !p.IncludeExited && snap.Exited && snap.Severed {
+				continue
+			}
+			if filterWT != "" && wsStripIDPrefix(snap.WorktreeID) != filterWT {
 				continue
 			}
 			if p.WindowID != "" && snap.WindowID != p.WindowID {
@@ -1260,7 +1491,11 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			if p.TabID != "" && snap.TabID != p.TabID {
 				continue
 			}
-			out = append(out, snap)
+			out = append(out, terminalSnapshotWithHandles{
+				terminalMeta: snap,
+				Handle:       snap.SessionID,
+				PtyID:        snap.SessionID,
+			})
 		}
 		return map[string]any{"terminals": out, "count": len(out)}, nil
 	})
@@ -1286,7 +1521,13 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			return nil, pty.ErrSessionNotFound
 		}
 		return map[string]any{
-			"terminal":  snap,
+			"terminal": terminalSnapshotWithHandles{
+				terminalMeta: snap,
+				Handle:       snap.SessionID,
+				PtyID:        snap.SessionID,
+			},
+			"handle":    snap.SessionID,
+			"ptyId":     snap.SessionID,
 			"headSeq":   ptyState.HeadSeq,
 			"oldestSeq": pty.OldestSeq(ptyState),
 			"termState": ptyState.TermState.String(),
@@ -1456,6 +1697,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 				head = sess.HeadSeq()
 			}
 		}
+		d.clearTerminalScrollback(sid)
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
 			m.scrollback = nil
@@ -1508,17 +1750,20 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
 			ID            string `json:"id"`
+			Terminal      string `json:"terminal"`
 			PaneID        string `json:"paneId"`
 			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
 			ClientID      string `json:"clientId"`
+			Mode          string `json:"mode"`
+			Role          string `json:"role"`
 			Cols          uint16 `json:"cols"`
 			Rows          uint16 `json:"rows"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID, p.Terminal), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -1526,7 +1771,30 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if clientID == "" {
 			clientID = "default-client"
 		}
-		if err := d.ptyMux.Resize(sid, inc, clientID, p.Cols, p.Rows); err != nil {
+		if strings.EqualFold(p.Role, "observer") {
+			return nil, pty.ErrObserverCannotResize
+		}
+		if p.Cols == 0 && p.Rows == 0 && p.Mode == "restore" {
+			cols, rows := defaultTerminalCols, defaultTerminalRows
+			if sess, ok := d.ptyMux.Session(sid); ok {
+				snap := sess.Snapshot()
+				if snap.Cols > 0 {
+					cols = uint16(snap.Cols)
+				}
+				if snap.Rows > 0 {
+					rows = uint16(snap.Rows)
+				}
+			}
+			return map[string]any{"ok": true, "sessionId": sid, "cols": cols, "rows": rows}, nil
+		}
+		err = d.ptyMux.Resize(sid, inc, clientID, p.Cols, p.Rows)
+		if errors.Is(err, pty.ErrNotSizeOwner) {
+			if cErr := d.ptyMux.ClaimFocus(sid, inc, clientID, contracts.PtyRoleInteractive); cErr != nil {
+				return nil, cErr
+			}
+			err = d.ptyMux.Resize(sid, inc, clientID, p.Cols, p.Rows)
+		}
+		if err != nil {
 			return nil, err
 		}
 		st.mu.Lock()
@@ -1676,6 +1944,17 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		st.mu.Lock()
 		terms := append([]string(nil), st.tabToTerms[p.TabID]...)
 		delete(st.tabToTerms, p.TabID)
+		now := time.Now().UnixMilli()
+		for _, sid := range terms {
+			if m, ok := st.terminals[sid]; ok {
+				m.Exited = true
+				m.Severed = true
+				m.UpdatedAt = now
+			}
+			if st.activeTerm == sid {
+				st.activeTerm = ""
+			}
+		}
 		st.mu.Unlock()
 
 		closed := 0
@@ -1942,20 +2221,62 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("terminal.setViewerColors", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SessionID string            `json:"sessionId"`
-			ID        string            `json:"id"`
-			Colors    map[string]string `json:"colors"`
+			SessionID  string            `json:"sessionId"`
+			ID         string            `json:"id"`
+			Colors     map[string]string `json:"colors"`
+			Attributes json.RawMessage   `json:"attributes"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), "", "", "", 0)
-		if err != nil {
-			return nil, err
-		}
 		cp := make(map[string]string, len(p.Colors))
 		for k, v := range p.Colors {
-			cp[k] = v
+			if strings.TrimSpace(v) != "" {
+				cp[k] = v
+			}
+		}
+		applied := len(cp) > 0
+		attrsTrimmed := bytes.TrimSpace(p.Attributes)
+		hasAttrs := applied && len(attrsTrimmed) > 0 && !bytes.Equal(attrsTrimmed, []byte("null"))
+
+		rawSID := firstNonEmptyTUI(p.SessionID, p.ID)
+		if rawSID == "" {
+			if applied {
+				st.mu.Lock()
+				st.viewerColors = make(map[string]string, len(cp))
+				for k, v := range cp {
+					st.viewerColors[k] = v
+				}
+				if hasAttrs {
+					st.viewerAttributes = append(json.RawMessage(nil), attrsTrimmed...)
+				}
+				for _, m := range st.terminals {
+					if m.ViewerColors == nil {
+						m.ViewerColors = make(map[string]string, len(cp))
+						for k, v := range cp {
+							m.ViewerColors[k] = v
+						}
+						m.UpdatedAt = time.Now().UnixMilli()
+					}
+				}
+				st.mu.Unlock()
+				if encodedColors, err := json.Marshal(cp); err == nil {
+					_ = d.writeSettingJSON(ctx, settingKeyViewerColors, encodedColors)
+				}
+				if hasAttrs {
+					_ = d.writeSettingJSON(ctx, settingKeyViewerAttributes, attrsTrimmed)
+				}
+			}
+			resp := map[string]any{"applied": applied, "ok": true, "colors": cp}
+			if hasAttrs {
+				resp["attributes"] = json.RawMessage(attrsTrimmed)
+			}
+			return resp, nil
+		}
+
+		sid, _, err := d.resolveSessionAndInc(st, rawSID, "", "", "", 0)
+		if err != nil {
+			return nil, err
 		}
 		var snap terminalMeta
 		var found bool
@@ -1970,7 +2291,11 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if found {
 			d.persistTerminalMeta(ctx, snap)
 		}
-		return map[string]any{"ok": true, "sessionId": sid, "colors": cp}, nil
+		resp := map[string]any{"applied": applied, "ok": true, "sessionId": sid, "colors": cp}
+		if hasAttrs {
+			resp["attributes"] = json.RawMessage(attrsTrimmed)
+		}
+		return resp, nil
 	})
 
 	r.Register("terminal.updateViewport", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2498,12 +2823,17 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("terminal.inspectProcess", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SessionID string `json:"sessionId"`
+			Terminal                      string          `json:"terminal"`
+			SessionID                     string          `json:"sessionId"`
+			ID                            string          `json:"id"`
+			ExpectedIncarnationID         json.RawMessage `json:"expectedIncarnationId"`
+			ScanChildProcesses            bool            `json:"scanChildProcesses"`
+			IncludeForegroundCommandLines bool            `json:"includeForegroundCommandLines"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", 0)
+		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.Terminal, p.SessionID, p.ID), "", "", "", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -2511,7 +2841,70 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if !ok {
 			return nil, pty.ErrSessionNotFound
 		}
+		incStr := strconv.FormatUint(ps.IncarnationID, 10)
+		if expectedInc, hasExpected := parseOptionalIncarnationID(p.ExpectedIncarnationID); hasExpected && expectedInc != incStr {
+			return nil, fmt.Errorf("%w: terminal_handle_stale", contracts.ErrInvalidParams)
+		}
+
+		st.mu.RLock()
+		authorityGen := st.defaultPubEpoch
+		st.mu.RUnlock()
+		if authorityGen == "" {
+			authorityGen = "orca-go"
+		}
+		alive := ps.TermState == pty.TermAlive
+		pid := 0
+		hasChildren := false
+		if alive && p.ScanChildProcesses {
+			hasChildren = inspectLinuxProcChildren(pid)
+		}
+		obsEpoch := time.Now().UnixMilli()
+		var evidence map[string]any
+		if alive {
+			evidence = map[string]any{
+				"authorityGeneration": authorityGen,
+				"observationEpoch":    obsEpoch,
+				"capturedAgeMs":       0,
+				"ptyId":               sid,
+				"ptyIncarnationId":    incStr,
+				"verdict":             "live",
+				"processName":         nil,
+			}
+		} else {
+			evidence = map[string]any{
+				"authorityGeneration": authorityGen,
+				"observationEpoch":    obsEpoch,
+				"capturedAgeMs":       0,
+				"ptyId":               sid,
+				"ptyIncarnationId":    incStr,
+				"verdict":             "exited",
+				"reason":              fmt.Sprintf("pty_exit_%d", ps.ExitCode),
+			}
+		}
+		childEvidence := "no-children"
+		runningWork := "idle"
+		if alive && hasChildren {
+			childEvidence = "children"
+			runningWork = "running"
+		}
+		process := map[string]any{
+			"alive":                     alive,
+			"pid":                       pid,
+			"shell":                     snap.Shell,
+			"cwd":                       snap.Cwd,
+			"agentId":                   snap.AgentID,
+			"foregroundProcess":         nil,
+			"hasChildProcesses":         hasChildren,
+			"childProcessEvidence":      childEvidence,
+			"runningWork":               runningWork,
+			"foregroundCommandLines":    []string{},
+			"foregroundProcessEvidence": evidence,
+		}
+		if alive && !hasChildren {
+			process["idleShellProven"] = true
+		}
 		return map[string]any{
+			"process":       process,
 			"sessionId":     sid,
 			"incarnationId": ps.IncarnationID,
 			"termState":     ps.TermState.String(),
@@ -2526,7 +2919,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		}, nil
 	})
 
-	r.Register("terminal.multiplex", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.multiplex", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionIDs []string `json:"sessionIds"`
 		}
@@ -2534,7 +2927,15 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			return nil, err
 		}
 		sub := st.addSubscription("terminal.multiplex", strings.Join(p.SessionIDs, ","), "")
-		return map[string]any{"ok": true, "subscriptionId": sub.ID, "sessionIds": p.SessionIDs}, nil
+		if call.SocketID != "" {
+			d.ensureTerminalMultiplexConn(call.SocketID, call.DeviceID, call.SendBinary, call.Emit)
+		}
+		return map[string]any{
+			"type":           "ready",
+			"ok":             true,
+			"subscriptionId": sub.ID,
+			"sessionIds":     p.SessionIDs,
+		}, nil
 	})
 
 	r.Register("terminal.readKittyFile", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3098,6 +3499,456 @@ func (d *Daemon) registerLayoutMethods(r *rpc.Router, st *terminalUIState) {
 	})
 }
 
+func (s *terminalUIState) ensureWorktreeTabMetaLocked(wtID string) *worktreeTabMeta {
+	if s.defaultPubEpoch == "" {
+		s.defaultPubEpoch = fmt.Sprintf("epoch-%d", time.Now().UnixNano())
+	}
+	if s.wtTabMeta == nil {
+		s.wtTabMeta = make(map[string]*worktreeTabMeta)
+	}
+	m, ok := s.wtTabMeta[wtID]
+	if !ok {
+		m = &worktreeTabMeta{PublicationEpoch: s.defaultPubEpoch}
+		s.wtTabMeta[wtID] = m
+	} else if m.PublicationEpoch == "" {
+		m.PublicationEpoch = s.defaultPubEpoch
+	}
+	return m
+}
+
+func (s *terminalUIState) bumpWorktreeSnapshotLocked(wtID string) (string, int64) {
+	m := s.ensureWorktreeTabMetaLocked(wtID)
+	m.SnapshotVersion++
+	return m.PublicationEpoch, m.SnapshotVersion
+}
+
+func sessionTabUpstreamType(kind string) string {
+	switch kind {
+	case "file", "markdown", "browser", "agent-session", "terminal":
+		return kind
+	default:
+		return "terminal"
+	}
+}
+
+func sessionFileLanguage(filePath, kind string) string {
+	if kind == "markdown" {
+		return "markdown"
+	}
+	switch strings.ToLower(filepath.Ext(filePath)) {
+	case ".md", ".markdown":
+		return "markdown"
+	case ".go":
+		return "go"
+	case ".ts", ".tsx":
+		return "typescript"
+	case ".js", ".jsx":
+		return "javascript"
+	case ".json":
+		return "json"
+	case ".yaml", ".yml":
+		return "yaml"
+	case ".py":
+		return "python"
+	case ".rs":
+		return "rust"
+	case ".sh", ".bash", ".zsh":
+		return "shell"
+	default:
+		return "plaintext"
+	}
+}
+
+const maxPaneLayoutDepth = 32
+
+func extractPaneLayoutLeafIDs(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var node map[string]any
+	if err := json.Unmarshal(raw, &node); err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	var walk func(n map[string]any, depth int)
+	walk = func(n map[string]any, depth int) {
+		if n == nil || depth > maxPaneLayoutDepth {
+			return
+		}
+		typ, _ := n["type"].(string)
+		switch typ {
+		case "leaf":
+			if lid, ok := n["leafId"].(string); ok {
+				lid = strings.TrimSpace(lid)
+				if lid != "" {
+					if _, dup := seen[lid]; !dup {
+						seen[lid] = struct{}{}
+						out = append(out, lid)
+					}
+				}
+			}
+		case "split":
+			if first, ok := n["first"].(map[string]any); ok {
+				walk(first, depth+1)
+			}
+			if second, ok := n["second"].(map[string]any); ok {
+				walk(second, depth+1)
+			}
+		}
+	}
+	walk(node, 0)
+	return out
+}
+
+func (s *terminalUIState) buildParentLayoutLocked(cp *tabRecord, activeLeafID, tabTitle string) map[string]any {
+	var saved struct {
+		Root           json.RawMessage   `json:"root"`
+		ExpandedLeafID *string           `json:"expandedLeafId"`
+		ChatLeafID     *string           `json:"chatLeafId"`
+		PtyIDsByLeafID map[string]string `json:"ptyIdsByLeafId"`
+		TitlesByLeafID map[string]string `json:"titlesByLeafId"`
+	}
+	if len(cp.PaneLayout) > 0 {
+		_ = json.Unmarshal(cp.PaneLayout, &saved)
+	}
+
+	var rootObj any
+	leafIDs := extractPaneLayoutLeafIDs(saved.Root)
+	if len(leafIDs) > 0 {
+		var parsed any
+		if err := json.Unmarshal(saved.Root, &parsed); err == nil {
+			rootObj = parsed
+		}
+	}
+	if rootObj == nil {
+		rootObj = map[string]any{
+			"type":   "leaf",
+			"leafId": activeLeafID,
+		}
+		leafIDs = []string{activeLeafID}
+	}
+
+	leafSet := make(map[string]bool, len(leafIDs))
+	for _, lid := range leafIDs {
+		leafSet[lid] = true
+	}
+	if activeLeafID == "" || !leafSet[activeLeafID] {
+		activeLeafID = leafIDs[0]
+	}
+
+	var expanded any = nil
+	if saved.ExpandedLeafID != nil && leafSet[*saved.ExpandedLeafID] {
+		expanded = *saved.ExpandedLeafID
+	}
+
+	ptyIDsByLeaf := make(map[string]string, len(leafIDs))
+	titlesByLeaf := make(map[string]string, len(leafIDs))
+	for _, lid := range leafIDs {
+		var sid string
+		if mapped, ok := s.paneToTerm[cp.ID+":"+lid]; ok && mapped != "" {
+			sid = mapped
+		} else if mapped, ok := s.paneToTerm[lid]; ok && mapped != "" {
+			if m, exists := s.terminals[mapped]; !exists || m.TabID == "" || m.TabID == cp.ID {
+				sid = mapped
+			}
+		} else if savedSID := saved.PtyIDsByLeafID[lid]; savedSID != "" {
+			if _, ok := s.terminals[savedSID]; ok {
+				sid = savedSID
+			}
+		}
+		if sid == "" && (len(leafIDs) == 1 || lid == activeLeafID) && cp.SessionID != "" {
+			sid = cp.SessionID
+		}
+		if sid != "" {
+			ptyIDsByLeaf[lid] = sid
+		}
+
+		leafTitle := strings.TrimSpace(saved.TitlesByLeafID[lid])
+		if leafTitle == "" && sid != "" {
+			if m, ok := s.terminals[sid]; ok {
+				leafTitle = firstNonEmptyTUI(strings.TrimSpace(m.PaneTitle), strings.TrimSpace(m.Title))
+			}
+		}
+		if leafTitle == "" {
+			leafTitle = tabTitle
+		}
+		titlesByLeaf[lid] = leafTitle
+	}
+
+	layout := map[string]any{
+		"root":           rootObj,
+		"activeLeafId":   activeLeafID,
+		"expandedLeafId": expanded,
+		"titlesByLeafId": titlesByLeaf,
+	}
+	if len(ptyIDsByLeaf) > 0 {
+		layout["ptyIdsByLeafId"] = ptyIDsByLeaf
+	}
+	if saved.ChatLeafID != nil && *saved.ChatLeafID != "" && leafSet[*saved.ChatLeafID] {
+		layout["chatLeafId"] = *saved.ChatLeafID
+	}
+	return layout
+}
+
+func (s *terminalUIState) buildSessionTabViewLocked(t *tabRecord, groupFallback string) any {
+	cp := t.clone()
+	if cp.PaneIDs == nil {
+		cp.PaneIDs = []string{}
+	}
+	typ := sessionTabUpstreamType(cp.Kind)
+	groupID := firstNonEmptyTUI(cp.GroupID, groupFallback, "group-1")
+	cp.GroupID = groupID
+	if typ == "terminal" {
+		parentTabID := firstNonEmptyTUI(cp.ParentTabID, cp.ID)
+		cp.ParentTabID = parentTabID
+		var (
+			incStr  string
+			severed bool
+			cwd     string
+			leafID  = cp.LeafID
+		)
+		if cp.SessionID != "" {
+			if m, ok := s.terminals[cp.SessionID]; ok {
+				if m.IncarnationID > 0 {
+					incStr = strconv.FormatUint(m.IncarnationID, 10)
+				}
+				severed = m.Severed
+				cwd = m.Cwd
+				if leafID == "" {
+					leafID = firstNonEmptyTUI(m.LeafID, m.PaneID)
+				}
+			}
+		}
+		if leafID == "" && len(cp.PaneIDs) > 0 {
+			leafID = cp.PaneIDs[0]
+		}
+		if leafID == "" {
+			leafID = "leaf-" + cp.ID
+		}
+		cp.LeafID = leafID
+		title := firstNonEmptyTUI(cp.Title, "Terminal")
+		cp.Title = title
+		parentLayout := s.buildParentLayoutLocked(&cp, leafID, title)
+		if resolvedActive, ok := parentLayout["activeLeafId"].(string); ok && resolvedActive != "" {
+			leafID = resolvedActive
+			cp.LeafID = resolvedActive
+		}
+		var (
+			ptyIDPtr *string
+			termPtr  *string
+			incPtr   *string
+			status   = "pending-handle"
+		)
+		if cp.SessionID != "" {
+			sid := cp.SessionID
+			ptyIDPtr = &sid
+			if !severed {
+				status = "ready"
+				termID := cp.SessionID
+				termPtr = &termID
+			}
+		}
+		if incStr != "" {
+			inc := incStr
+			incPtr = &inc
+		}
+		return sessionTerminalTabView{
+			tabRecord:     cp,
+			Type:          "terminal",
+			Title:         title,
+			ParentTabID:   parentTabID,
+			LeafID:        leafID,
+			PtyID:         ptyIDPtr,
+			IncarnationID: incPtr,
+			Status:        status,
+			Terminal:      termPtr,
+			StartupCwd:    cwd,
+			ParentLayout:  parentLayout,
+			IsActive:      cp.Active,
+			IsPinned:      cp.Pinned,
+			GroupID:       groupID,
+		}
+	}
+	title := firstNonEmptyTUI(cp.Title, filepath.Base(cp.FilePath), typ)
+	cp.Title = title
+	view := sessionNonTerminalTabView{
+		tabRecord: cp,
+		Type:      typ,
+		Title:     title,
+		FilePath:  cp.FilePath,
+		IsActive:  cp.Active,
+		IsPinned:  cp.Pinned,
+		GroupID:   groupID,
+	}
+	if typ == "file" || typ == "markdown" {
+		rel := cp.FilePath
+		if cp.FilePath != "" {
+			rel = filepath.Base(cp.FilePath)
+		}
+		dirty := false
+		view.RelativePath = rel
+		view.Language = sessionFileLanguage(cp.FilePath, typ)
+		view.IsDirty = &dirty
+		if typ == "markdown" {
+			view.Mode = "edit"
+			view.SourceFileID = cp.ID
+			view.SourceFilePath = cp.FilePath
+			view.SourceRelativePath = rel
+			view.DocumentVersion = "1"
+		}
+	}
+	return view
+}
+
+func (s *terminalUIState) buildWorktreeSnapshotLocked(wtID, windowID string) sessionTabsSnapshotResult {
+	meta := s.ensureWorktreeTabMetaLocked(wtID)
+	tabs := make([]any, 0, len(s.tabOrder))
+	groupOrder := make([]string, 0, 2)
+	groupTabs := make(map[string][]string)
+	groupActive := make(map[string]string)
+
+	var (
+		activeTabID   string
+		activeTabType string
+		activeGroupID string
+	)
+	preferredActiveID := s.activeTabs[wtID]
+
+	for _, id := range s.tabOrder {
+		t, ok := s.tabs[id]
+		if !ok {
+			continue
+		}
+		if wtID != "" && t.WorktreeID != wtID {
+			continue
+		}
+		if windowID != "" && t.WindowID != windowID {
+			continue
+		}
+		gid := firstNonEmptyTUI(t.GroupID, meta.ActiveGroupID, "group-1")
+		view := s.buildSessionTabViewLocked(t, gid)
+		tabs = append(tabs, view)
+
+		if _, seen := groupTabs[gid]; !seen {
+			groupOrder = append(groupOrder, gid)
+		}
+		groupTabs[gid] = append(groupTabs[gid], t.ID)
+		if t.Active || (wtID != "" && preferredActiveID == t.ID) {
+			groupActive[gid] = t.ID
+		}
+		typ := sessionTabUpstreamType(t.Kind)
+		if wtID != "" && preferredActiveID == t.ID {
+			activeTabID = t.ID
+			activeTabType = typ
+			activeGroupID = gid
+		} else if activeTabID == "" && t.Active {
+			activeTabID = t.ID
+			activeTabType = typ
+			activeGroupID = gid
+		}
+	}
+
+	tabGroups := make([]sessionTabGroupView, 0, len(groupOrder))
+	for _, gid := range groupOrder {
+		order := groupTabs[gid]
+		var actPtr *string
+		if act := groupActive[gid]; act != "" {
+			a := act
+			actPtr = &a
+		} else if len(order) > 0 {
+			a := order[0]
+			actPtr = &a
+		}
+		tabGroups = append(tabGroups, sessionTabGroupView{
+			ID:          gid,
+			ActiveTabID: actPtr,
+			TabOrder:    order,
+		})
+	}
+
+	var (
+		activeGroupPtr *string
+		activeTabPtr   *string
+		activeTypePtr  *string
+	)
+	if activeGroupID == "" && len(tabGroups) > 0 {
+		activeGroupID = tabGroups[0].ID
+	}
+	if activeGroupID != "" {
+		g := activeGroupID
+		activeGroupPtr = &g
+	}
+	if activeTabID != "" {
+		a := activeTabID
+		activeTabPtr = &a
+	}
+	if activeTabType != "" {
+		ty := activeTabType
+		activeTypePtr = &ty
+	}
+
+	return sessionTabsSnapshotResult{
+		Worktree:         wtID,
+		PublicationEpoch: meta.PublicationEpoch,
+		SnapshotVersion:  meta.SnapshotVersion,
+		ActiveGroupID:    activeGroupPtr,
+		ActiveTabID:      activeTabPtr,
+		ActiveTabType:    activeTypePtr,
+		TabGroups:        tabGroups,
+		Tabs:             tabs,
+	}
+}
+
+func (s *terminalUIState) promoteNextActiveTabLocked(wtID string) {
+	for i := len(s.tabOrder) - 1; i >= 0; i-- {
+		id := s.tabOrder[i]
+		t, ok := s.tabs[id]
+		if !ok || t.WorktreeID != wtID {
+			continue
+		}
+		t.Active = true
+		s.activeTabs[wtID] = t.ID
+		if t.GroupID != "" {
+			s.ensureWorktreeTabMetaLocked(wtID).ActiveGroupID = t.GroupID
+		}
+		return
+	}
+	delete(s.activeTabs, wtID)
+}
+
+func (d *Daemon) resolveSessionWorktreeCwd(ctx context.Context, wtID, explicitCwd string) string {
+	if cwd := strings.TrimSpace(explicitCwd); cwd != "" {
+		return cwd
+	}
+	if wtID == "" {
+		return ""
+	}
+	if d.worktrees != nil {
+		if rec, err := d.worktrees.Get(wtID); err == nil && rec.Path != "" {
+			if fi, serr := os.Stat(rec.Path); serr == nil && fi.IsDir() {
+				return rec.Path
+			}
+		}
+	}
+	if d.store != nil {
+		if row, ok, err := d.store.GetWorktree(ctx, wtID); err == nil && ok && row.Path != "" {
+			if fi, serr := os.Stat(row.Path); serr == nil && fi.IsDir() {
+				return row.Path
+			}
+		}
+	}
+	if _, after, ok := strings.Cut(wtID, "::"); ok {
+		candidate := strings.TrimSpace(after)
+		if candidate != "" {
+			if fi, serr := os.Stat(candidate); serr == nil && fi.IsDir() {
+				return candidate
+			}
+		}
+	}
+	return ""
+}
+
 func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("session.readTerminalScrollback", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3146,36 +3997,60 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("session.tabs.createTerminal", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TabID      string `json:"tabId"`
-			SessionID  string `json:"sessionId"`
-			ID         string `json:"id"`
-			WorktreeID string `json:"worktreeId"`
-			Worktree   string `json:"worktree"`
-			WindowID   string `json:"windowId"`
-			Title      string `json:"title"`
-			Shell      string `json:"shell"`
-			Cwd        string `json:"cwd"`
-			Cols       uint16 `json:"cols"`
-			Rows       uint16 `json:"rows"`
-			InMemory   bool   `json:"inMemory"`
+			TabID         string          `json:"tabId"`
+			SessionID     string          `json:"sessionId"`
+			ID            string          `json:"id"`
+			WorktreeID    string          `json:"worktreeId"`
+			Worktree      string          `json:"worktree"`
+			WindowID      string          `json:"windowId"`
+			TargetGroupID string          `json:"targetGroupId"`
+			AfterTabID    string          `json:"afterTabId"`
+			Activate      *bool           `json:"activate"`
+			Select        *bool           `json:"select"`
+			Navigation    string          `json:"navigation"`
+			Title         string          `json:"title"`
+			Shell         string          `json:"shell"`
+			Command       string          `json:"command"`
+			Args          []string        `json:"args"`
+			Env           json.RawMessage `json:"env"`
+			EnvToDelete   []string        `json:"envToDelete"`
+			Cwd           string          `json:"cwd"`
+			Cols          uint16          `json:"cols"`
+			Rows          uint16          `json:"rows"`
+			InMemory      bool            `json:"inMemory"`
+			LaunchAgent   string          `json:"launchAgent"`
+			Agent         string          `json:"agent"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		envList, err := parseEnvParam(p.Env)
+		if err != nil {
+			return nil, err
+		}
 		d.ensureTerminalUIHydrated(ctx, st)
-		wtID := firstNonEmptyTUI(p.WorktreeID, p.Worktree)
+		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
+		cwd := d.resolveSessionWorktreeCwd(ctx, wtID, p.Cwd)
 		tabID := p.TabID
 		if tabID == "" {
 			tabID = st.nextID("tab")
 		}
+		leafID := st.nextID("leaf")
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
 			SessionID:  firstNonEmptyTUI(p.SessionID, p.ID),
 			WorktreeID: wtID,
 			TabID:      tabID,
+			PaneKey:    tabID + ":" + leafID,
+			LeafID:     leafID,
 			WindowID:   p.WindowID,
 			Title:      p.Title,
 			Shell:      p.Shell,
-			Cwd:        p.Cwd,
+			Command:    p.Command,
+			Args:       p.Args,
+			Env:        envList,
+			EnvDelete:  p.EnvToDelete,
+			Cwd:        cwd,
+			AgentID:    firstNonEmptyTUI(p.LaunchAgent, p.Agent),
 			Cols:       p.Cols,
 			Rows:       p.Rows,
 			InMemory:   p.InMemory,
@@ -3187,43 +4062,86 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if title == "" {
 			title = "Terminal"
 		}
+		shouldActivate := true
+		if p.Activate != nil && !*p.Activate {
+			shouldActivate = false
+		} else if p.Select != nil && !*p.Select {
+			shouldActivate = false
+		}
 		now := time.Now().UnixMilli()
 		st.mu.Lock()
-		for _, t := range st.tabs {
-			if t.WorktreeID == wtID {
-				t.Active = false
+		wtMeta := st.ensureWorktreeTabMetaLocked(wtID)
+		groupID := firstNonEmptyTUI(strings.TrimSpace(p.TargetGroupID), wtMeta.ActiveGroupID, "group-1")
+		if shouldActivate || st.activeTabs[wtID] == "" {
+			shouldActivate = true
+			for _, t := range st.tabs {
+				if t.WorktreeID == wtID {
+					t.Active = false
+				}
 			}
+			st.activeTabs[wtID] = tabID
+			wtMeta.ActiveGroupID = groupID
 		}
 		tab := &tabRecord{
-			ID:         tabID,
-			WorktreeID: wtID,
-			WindowID:   p.WindowID,
-			Kind:       "terminal",
-			Title:      title,
-			SessionID:  snap.SessionID,
-			PaneIDs:    []string{snap.PaneID},
-			Active:     true,
-			Order:      len(st.tabOrder),
-			CreatedAt:  now,
-			UpdatedAt:  now,
+			ID:          tabID,
+			WorktreeID:  wtID,
+			WindowID:    p.WindowID,
+			GroupID:     groupID,
+			ParentTabID: tabID,
+			LeafID:      snap.LeafID,
+			Kind:        "terminal",
+			Title:       title,
+			SessionID:   snap.SessionID,
+			PaneIDs:     []string{snap.PaneID},
+			Active:      shouldActivate,
+			Order:       len(st.tabOrder),
+			CreatedAt:   now,
+			UpdatedAt:   now,
 		}
 		st.tabs[tabID] = tab
-		st.tabOrder = append(st.tabOrder, tabID)
-		st.activeTabs[wtID] = tabID
-		tabSnap := tab.clone()
+		inserted := false
+		if p.AfterTabID != "" {
+			for i, existingID := range st.tabOrder {
+				if existingID == p.AfterTabID {
+					pos := i + 1
+					st.tabOrder = append(st.tabOrder[:pos], append([]string{tabID}, st.tabOrder[pos:]...)...)
+					inserted = true
+					break
+				}
+			}
+		}
+		if !inserted {
+			st.tabOrder = append(st.tabOrder, tabID)
+		}
+		for i, existingID := range st.tabOrder {
+			if existing, exists := st.tabs[existingID]; exists {
+				existing.Order = i
+			}
+		}
+		st.bumpWorktreeSnapshotLocked(wtID)
+		tabView := st.buildSessionTabViewLocked(tab, groupID)
+		res := st.buildWorktreeSnapshotLocked(wtID, p.WindowID)
 		st.mu.Unlock()
+		res.Tab = tabView
+		res.Terminal = terminalSnapshotWithHandles{
+			terminalMeta: snap,
+			Handle:       snap.SessionID,
+			PtyID:        snap.SessionID,
+		}
 		d.persistTabs(ctx, st)
-		d.publishUIEvent("session.tabs.created", tabSnap)
-		return map[string]any{"tab": tabSnap, "terminal": snap}, nil
+		d.publishUIEvent("session.tabs.created", tabView)
+		return res, nil
 	})
 
 	r.Register("session.tabs.openFile", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TabID      string `json:"tabId"`
-			WorktreeID string `json:"worktreeId"`
-			WindowID   string `json:"windowId"`
-			FilePath   string `json:"filePath"`
-			Title      string `json:"title"`
+			TabID         string `json:"tabId"`
+			WorktreeID    string `json:"worktreeId"`
+			Worktree      string `json:"worktree"`
+			WindowID      string `json:"windowId"`
+			TargetGroupID string `json:"targetGroupId"`
+			FilePath      string `json:"filePath"`
+			Title         string `json:"title"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -3232,6 +4150,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			return nil, fmt.Errorf("%w: filePath is required", contracts.ErrInvalidParams)
 		}
 		d.ensureTerminalUIHydrated(ctx, st)
+		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
 		tabID := p.TabID
 		if tabID == "" {
 			tabID = st.nextID("tab")
@@ -3242,15 +4161,18 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		now := time.Now().UnixMilli()
 		st.mu.Lock()
+		wtMeta := st.ensureWorktreeTabMetaLocked(wtID)
+		groupID := firstNonEmptyTUI(strings.TrimSpace(p.TargetGroupID), wtMeta.ActiveGroupID, "group-1")
 		for _, t := range st.tabs {
-			if t.WorktreeID == p.WorktreeID {
+			if t.WorktreeID == wtID {
 				t.Active = false
 			}
 		}
 		tab := &tabRecord{
 			ID:         tabID,
-			WorktreeID: p.WorktreeID,
+			WorktreeID: wtID,
 			WindowID:   p.WindowID,
+			GroupID:    groupID,
 			Kind:       "file",
 			Title:      title,
 			FilePath:   p.FilePath,
@@ -3262,96 +4184,217 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		st.tabs[tabID] = tab
 		st.tabOrder = append(st.tabOrder, tabID)
-		st.activeTabs[p.WorktreeID] = tabID
-		tabSnap := tab.clone()
+		st.activeTabs[wtID] = tabID
+		wtMeta.ActiveGroupID = groupID
+		st.bumpWorktreeSnapshotLocked(wtID)
+		tabView := st.buildSessionTabViewLocked(tab, groupID)
+		res := st.buildWorktreeSnapshotLocked(wtID, p.WindowID)
 		st.mu.Unlock()
+		res.Tab = tabView
 		d.persistTabs(ctx, st)
-		d.publishUIEvent("session.tabs.created", tabSnap)
-		return map[string]any{"tab": tabSnap}, nil
+		d.publishUIEvent("session.tabs.created", tabView)
+		return res, nil
 	})
 
 	r.Register("session.tabs.list", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WorktreeID string `json:"worktreeId"`
+			Worktree   string `json:"worktree"`
 			WindowID   string `json:"windowId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		d.ensureTerminalUIHydrated(ctx, st)
-		st.mu.RLock()
-		out := make([]tabRecord, 0, len(st.tabOrder))
-		for _, id := range st.tabOrder {
-			t, ok := st.tabs[id]
-			if !ok {
-				continue
-			}
-			if p.WorktreeID != "" && t.WorktreeID != p.WorktreeID {
-				continue
-			}
-			if p.WindowID != "" && t.WindowID != p.WindowID {
-				continue
-			}
-			out = append(out, t.clone())
-		}
-		active := st.activeTabs[p.WorktreeID]
-		st.mu.RUnlock()
-		return map[string]any{"tabs": out, "activeTabId": active}, nil
+		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
+		st.mu.Lock()
+		res := st.buildWorktreeSnapshotLocked(wtID, p.WindowID)
+		st.mu.Unlock()
+		return res, nil
 	})
 
 	r.Register("session.tabs.listAll", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
 		d.ensureTerminalUIHydrated(ctx, st)
-		st.mu.RLock()
-		out := make([]tabRecord, 0, len(st.tabOrder))
+		st.mu.Lock()
+		out := make([]any, 0, len(st.tabOrder))
+		seenWT := make(map[string]bool)
+		wtOrder := make([]string, 0)
 		for _, id := range st.tabOrder {
 			if t, ok := st.tabs[id]; ok {
-				out = append(out, t.clone())
+				meta := st.ensureWorktreeTabMetaLocked(t.WorktreeID)
+				out = append(out, st.buildSessionTabViewLocked(t, meta.ActiveGroupID))
+				if !seenWT[t.WorktreeID] {
+					seenWT[t.WorktreeID] = true
+					wtOrder = append(wtOrder, t.WorktreeID)
+				}
 			}
 		}
-		st.mu.RUnlock()
-		return map[string]any{"tabs": out, "count": len(out)}, nil
+		snapshots := make([]sessionTabsSnapshotResult, 0, len(wtOrder))
+		for _, wtID := range wtOrder {
+			snapshots = append(snapshots, st.buildWorktreeSnapshotLocked(wtID, ""))
+		}
+		st.mu.Unlock()
+		return map[string]any{"tabs": out, "count": len(out), "snapshots": snapshots}, nil
 	})
 
 	r.Register("session.tabs.activate", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TabID string `json:"tabId"`
+			WorktreeID string `json:"worktreeId"`
+			Worktree   string `json:"worktree"`
+			TabID      string `json:"tabId"`
+			LeafID     string `json:"leafId"`
+			PaneKey    string `json:"paneKey"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		d.ensureTerminalUIHydrated(ctx, st)
-		st.mu.Lock()
-		t, ok := st.tabs[p.TabID]
-		if !ok {
-			st.mu.Unlock()
-			return nil, fmt.Errorf("%w: tab %q not found", contracts.ErrInvalidParams, p.TabID)
-		}
-		for _, other := range st.tabs {
-			if other.WorktreeID == t.WorktreeID {
-				other.Active = false
+		tabID := p.TabID
+		leafID := p.LeafID
+		if p.PaneKey != "" {
+			if keyTabID, keyLeafID, ok := splitPaneKey(p.PaneKey); ok {
+				if tabID == "" {
+					tabID = keyTabID
+				}
+				if leafID == "" {
+					leafID = keyLeafID
+				}
 			}
 		}
-		t.Active = true
-		t.UpdatedAt = time.Now().UnixMilli()
-		st.activeTabs[t.WorktreeID] = t.ID
-		snap := t.clone()
-		st.mu.Unlock()
-		d.persistTabs(ctx, st)
-		d.publishUIEvent("session.tabs.activated", snap)
-		return map[string]any{"ok": true, "tab": snap}, nil
-	})
-
-	closeTab := func(ctx context.Context, tabID string) (tabRecord, bool) {
 		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		t, ok := st.tabs[tabID]
 		if !ok {
-			st.mu.Unlock()
-			return tabRecord{}, false
+			if parentTabID, keyLeafID, splitOK := splitPaneKey(tabID); splitOK {
+				if parent, parentOK := st.tabs[parentTabID]; parentOK {
+					t, ok = parent, true
+					if leafID == "" {
+						leafID = keyLeafID
+					}
+				}
+			}
 		}
+		if !ok {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: tab %q not found", contracts.ErrInvalidParams, tabID)
+		}
+		wtID := t.WorktreeID
+		for _, other := range st.tabs {
+			if other.WorktreeID == wtID {
+				other.Active = false
+			}
+		}
+		t.Active = true
+		if leafID != "" && sliceContainsString(t.PaneIDs, leafID) {
+			t.LeafID = leafID
+			if sid, found := st.paneToTerm[t.ID+":"+leafID]; found {
+				if m, exists := st.terminals[sid]; exists && (m.TabID == "" || m.TabID == t.ID) {
+					t.SessionID = sid
+				}
+			} else if sid, found := st.paneToTerm[leafID]; found {
+				if m, exists := st.terminals[sid]; exists && (m.TabID == "" || m.TabID == t.ID) {
+					t.SessionID = sid
+				}
+			}
+		}
+		t.UpdatedAt = time.Now().UnixMilli()
+		st.activeTabs[wtID] = t.ID
+		wtMeta := st.ensureWorktreeTabMetaLocked(wtID)
+		wtMeta.ActiveGroupID = firstNonEmptyTUI(t.GroupID, wtMeta.ActiveGroupID, "group-1")
+		st.bumpWorktreeSnapshotLocked(wtID)
+		snap := st.buildSessionTabViewLocked(t, wtMeta.ActiveGroupID)
+		res := st.buildWorktreeSnapshotLocked(wtID, "")
+		st.mu.Unlock()
+		okVal := true
+		res.Ok = &okVal
+		res.Tab = snap
+		d.persistTabs(ctx, st)
+		d.publishUIEvent("session.tabs.activated", snap)
+		return res, nil
+	})
+
+	closeTab := func(ctx context.Context, tabID string) (any, tabRecord, sessionTabsSnapshotResult, bool) {
+		d.ensureTerminalUIHydrated(ctx, st)
+		st.mu.Lock()
+		t, ok := st.tabs[tabID]
+		if !ok {
+			if parentID, _, splitOK := splitPaneKey(tabID); splitOK {
+				if parent, parentOK := st.tabs[parentID]; parentOK {
+					t, ok = parent, true
+					tabID = parent.ID
+				}
+			}
+		}
+		if !ok {
+			st.mu.Unlock()
+			return nil, tabRecord{}, sessionTabsSnapshotResult{}, false
+		}
+		wasActive := t.Active
 		closed := t.clone()
 		closed.Active = false
 		closed.ClosedAt = time.Now().UnixMilli()
+		wtMeta := st.ensureWorktreeTabMetaLocked(closed.WorktreeID)
+		closedView := st.buildSessionTabViewLocked(&closed, wtMeta.ActiveGroupID)
+
+		seenSID := make(map[string]struct{})
+		var termIDs []string
+		addSID := func(sid string) {
+			if sid == "" {
+				return
+			}
+			if m, exists := st.terminals[sid]; exists && m.TabID != "" && m.TabID != tabID {
+				return
+			}
+			if _, dup := seenSID[sid]; dup {
+				return
+			}
+			seenSID[sid] = struct{}{}
+			termIDs = append(termIDs, sid)
+		}
+		for _, sid := range st.tabToTerms[tabID] {
+			addSID(sid)
+		}
+		addSID(closed.SessionID)
+		delete(st.tabToTerms, tabID)
+
+		winChanged := false
+		now := time.Now().UnixMilli()
+		for _, sid := range termIDs {
+			if m, exists := st.terminals[sid]; exists {
+				if m.WindowID != "" {
+					st.removePtyFromWindowLocked(m.WindowID, sid)
+					winChanged = true
+				}
+				if m.PaneID != "" && st.paneToTerm[m.PaneID] == sid {
+					delete(st.paneToTerm, m.PaneID)
+				}
+				if m.PaneKey != "" && st.paneToTerm[m.PaneKey] == sid {
+					delete(st.paneToTerm, m.PaneKey)
+				}
+				m.Exited = true
+				m.Severed = true
+				m.UpdatedAt = now
+			}
+			if st.activeTerm == sid {
+				st.activeTerm = ""
+			}
+		}
+		for _, pid := range closed.PaneIDs {
+			if pid == "" {
+				continue
+			}
+			if sid, exists := st.paneToTerm[pid]; exists {
+				if _, closing := seenSID[sid]; closing {
+					delete(st.paneToTerm, pid)
+				}
+			}
+			pk := tabID + ":" + pid
+			if sid, exists := st.paneToTerm[pk]; exists {
+				if _, closing := seenSID[sid]; closing {
+					delete(st.paneToTerm, pk)
+				}
+			}
+		}
+
 		delete(st.tabs, tabID)
 		newOrder := st.tabOrder[:0]
 		for _, id := range st.tabOrder {
@@ -3360,37 +4403,85 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			}
 		}
 		st.tabOrder = newOrder
-		if st.activeTabs[closed.WorktreeID] == tabID {
-			delete(st.activeTabs, closed.WorktreeID)
+		if st.activeTabs[closed.WorktreeID] == tabID || wasActive {
+			st.promoteNextActiveTabLocked(closed.WorktreeID)
+		}
+		if st.activeTerm == "" {
+			if nextTabID := st.activeTabs[closed.WorktreeID]; nextTabID != "" {
+				if nextTab, ok := st.tabs[nextTabID]; ok && nextTab.SessionID != "" {
+					if m, exists := st.terminals[nextTab.SessionID]; exists && !m.Severed && !m.Exited {
+						st.activeTerm = nextTab.SessionID
+					}
+				}
+			}
 		}
 		st.closedTabs = append(st.closedTabs, closed)
 		if len(st.closedTabs) > 32 {
 			st.closedTabs = append([]tabRecord(nil), st.closedTabs[len(st.closedTabs)-32:]...)
 		}
+		st.bumpWorktreeSnapshotLocked(closed.WorktreeID)
+		res := st.buildWorktreeSnapshotLocked(closed.WorktreeID, "")
 		st.mu.Unlock()
+
+		type closedTerm struct {
+			sid string
+			inc uint64
+		}
+		var terminated []closedTerm
+		for _, sid := range termIDs {
+			var inc uint64
+			if d.ptyMux != nil {
+				if sess, exists := d.ptyMux.Session(sid); exists {
+					inc = sess.Snapshot().IncarnationID
+					_ = d.ptyMux.BeginTermination(sid, inc)
+				}
+			}
+			d.ptyIDsMu.Lock()
+			delete(d.ptyIDs, sid)
+			d.ptyIDsMu.Unlock()
+			d.deleteTerminalMeta(ctx, sid)
+			if inc > 0 {
+				terminated = append(terminated, closedTerm{sid: sid, inc: inc})
+			}
+		}
 		d.persistTabs(ctx, st)
-		d.publishUIEvent("session.tabs.closed", closed)
-		return closed, true
+		if winChanged {
+			d.persistWindows(ctx, st)
+		}
+		for _, term := range terminated {
+			d.publishUIEvent("terminal.closed", map[string]any{"sessionId": term.sid, "incarnationId": term.inc})
+		}
+		d.publishUIEvent("session.tabs.closed", closedView)
+		return closedView, closed, res, true
 	}
 
 	r.Register("session.tabs.close", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TabID string `json:"tabId"`
+			WorktreeID string `json:"worktreeId"`
+			Worktree   string `json:"worktree"`
+			TabID      string `json:"tabId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		closed, ok := closeTab(ctx, p.TabID)
+		closedView, _, res, ok := closeTab(ctx, p.TabID)
 		if !ok {
 			return nil, fmt.Errorf("%w: tab %q not found", contracts.ErrInvalidParams, p.TabID)
 		}
-		return map[string]any{"ok": true, "tab": closed}, nil
+		okVal := true
+		closedVal := true
+		res.Ok = &okVal
+		res.Closed = &closedVal
+		res.Tab = closedView
+		return res, nil
 	})
 
 	r.Register("session.tabs.closeLifecycle", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TabID string `json:"tabId"`
-			Phase string `json:"phase"`
+			WorktreeID string `json:"worktreeId"`
+			Worktree   string `json:"worktree"`
+			TabID      string `json:"tabId"`
+			Phase      string `json:"phase"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -3403,31 +4494,58 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			phase = "commit"
 		}
 		if phase == "commit" {
-			closed, ok := closeTab(ctx, p.TabID)
-			return map[string]any{"ok": true, "phase": phase, "closed": ok, "tab": closed}, nil
+			closedView, _, res, ok := closeTab(ctx, p.TabID)
+			if !ok {
+				wtID := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
+				st.mu.Lock()
+				res = st.buildWorktreeSnapshotLocked(wtID, "")
+				st.mu.Unlock()
+			}
+			okVal := true
+			closedVal := ok
+			res.Ok = &okVal
+			res.Phase = phase
+			res.Closed = &closedVal
+			if ok {
+				res.Tab = closedView
+			}
+			return res, nil
 		}
-		return map[string]any{"ok": true, "phase": phase, "tabId": p.TabID}, nil
+		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
+		st.mu.Lock()
+		res := st.buildWorktreeSnapshotLocked(wtID, "")
+		st.mu.Unlock()
+		okVal := true
+		res.Ok = &okVal
+		res.Phase = phase
+		res.TabID = p.TabID
+		return res, nil
 	})
 
 	r.Register("session.tabs.reopenClosed", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WorktreeID string `json:"worktreeId"`
+			Worktree   string `json:"worktree"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		wtFilter := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
 		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		idx := -1
 		for i := len(st.closedTabs) - 1; i >= 0; i-- {
-			if p.WorktreeID == "" || st.closedTabs[i].WorktreeID == p.WorktreeID {
+			if wtFilter == "" || st.closedTabs[i].WorktreeID == wtFilter {
 				idx = i
 				break
 			}
 		}
 		if idx < 0 {
+			res := st.buildWorktreeSnapshotLocked(wtFilter, "")
 			st.mu.Unlock()
-			return map[string]any{"reopened": false}, nil
+			reopened := false
+			res.Reopened = &reopened
+			return res, nil
 		}
 		rec := st.closedTabs[idx]
 		st.closedTabs = append(st.closedTabs[:idx], st.closedTabs[idx+1:]...)
@@ -3440,20 +4558,36 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			}
 		}
 		cp := rec.clone()
+		wtMeta := st.ensureWorktreeTabMetaLocked(rec.WorktreeID)
+		cp.GroupID = firstNonEmptyTUI(cp.GroupID, wtMeta.ActiveGroupID, "group-1")
 		st.tabs[rec.ID] = &cp
 		st.tabOrder = append(st.tabOrder, rec.ID)
 		st.activeTabs[rec.WorktreeID] = rec.ID
+		wtMeta.ActiveGroupID = cp.GroupID
+		st.bumpWorktreeSnapshotLocked(rec.WorktreeID)
+		tabView := st.buildSessionTabViewLocked(&cp, wtMeta.ActiveGroupID)
+		res := st.buildWorktreeSnapshotLocked(rec.WorktreeID, "")
 		st.mu.Unlock()
+		reopened := true
+		res.Reopened = &reopened
+		res.TabID = rec.ID
+		res.Tab = tabView
 		d.persistTabs(ctx, st)
-		d.publishUIEvent("session.tabs.reopened", rec)
-		return map[string]any{"reopened": true, "tab": rec}, nil
+		d.publishUIEvent("session.tabs.reopened", tabView)
+		return res, nil
 	})
 
 	r.Register("session.tabs.move", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TabID      string `json:"tabId"`
-			ToIndex    int    `json:"toIndex"`
-			ToWindowID string `json:"toWindowId"`
+			WorktreeID    string   `json:"worktreeId"`
+			Worktree      string   `json:"worktree"`
+			TabID         string   `json:"tabId"`
+			ToIndex       *int     `json:"toIndex"`
+			Index         *int     `json:"index"`
+			ToWindowID    string   `json:"toWindowId"`
+			TargetGroupID string   `json:"targetGroupId"`
+			Kind          string   `json:"kind"`
+			TabOrder      []string `json:"tabOrder"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -3465,83 +4599,139 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			st.mu.Unlock()
 			return nil, fmt.Errorf("%w: tab %q not found", contracts.ErrInvalidParams, p.TabID)
 		}
+		wtID := t.WorktreeID
+		wtMeta := st.ensureWorktreeTabMetaLocked(wtID)
 		if p.ToWindowID != "" {
 			t.WindowID = p.ToWindowID
 		}
-		filtered := make([]string, 0, len(st.tabOrder))
-		for _, id := range st.tabOrder {
-			if id != p.TabID {
-				filtered = append(filtered, id)
+		if p.TargetGroupID != "" {
+			t.GroupID = p.TargetGroupID
+			if t.Active {
+				wtMeta.ActiveGroupID = p.TargetGroupID
 			}
 		}
-		idx := p.ToIndex
-		if idx < 0 {
-			idx = 0
+		if p.Kind == "reorder" && len(p.TabOrder) > 0 {
+			want := make(map[string]bool, len(p.TabOrder))
+			ordered := make([]string, 0, len(p.TabOrder))
+			for _, id := range p.TabOrder {
+				if _, exists := st.tabs[id]; exists && !want[id] {
+					want[id] = true
+					ordered = append(ordered, id)
+				}
+			}
+			nextIdx := 0
+			for i, id := range st.tabOrder {
+				if want[id] && nextIdx < len(ordered) {
+					st.tabOrder[i] = ordered[nextIdx]
+					nextIdx++
+				}
+			}
+		} else if p.ToIndex != nil || p.Index != nil {
+			filtered := make([]string, 0, len(st.tabOrder))
+			for _, id := range st.tabOrder {
+				if id != p.TabID {
+					filtered = append(filtered, id)
+				}
+			}
+			idx := 0
+			if p.ToIndex != nil {
+				idx = *p.ToIndex
+			} else if p.Index != nil {
+				idx = *p.Index
+			}
+			if idx < 0 {
+				idx = 0
+			}
+			if idx > len(filtered) {
+				idx = len(filtered)
+			}
+			filtered = append(filtered[:idx], append([]string{p.TabID}, filtered[idx:]...)...)
+			st.tabOrder = filtered
 		}
-		if idx > len(filtered) {
-			idx = len(filtered)
-		}
-		filtered = append(filtered[:idx], append([]string{p.TabID}, filtered[idx:]...)...)
-		st.tabOrder = filtered
 		for i, id := range st.tabOrder {
 			if tab, exists := st.tabs[id]; exists {
 				tab.Order = i
 			}
 		}
 		t.UpdatedAt = time.Now().UnixMilli()
-		snap := t.clone()
+		st.bumpWorktreeSnapshotLocked(wtID)
+		snap := st.buildSessionTabViewLocked(t, wtMeta.ActiveGroupID)
+		res := st.buildWorktreeSnapshotLocked(wtID, "")
 		st.mu.Unlock()
+		okVal := true
+		movedVal := true
+		res.Ok = &okVal
+		res.Moved = &movedVal
+		res.Tab = snap
 		d.persistTabs(ctx, st)
 		d.publishUIEvent("session.tabs.moved", snap)
-		return map[string]any{"ok": true, "tab": snap}, nil
+		return res, nil
 	})
 
 	r.Register("session.tabs.movePaneToNewTab", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SourceTabID string `json:"sourceTabId"`
-			PaneID      string `json:"paneId"`
-			NewTabID    string `json:"newTabId"`
+			WorktreeID    string `json:"worktreeId"`
+			Worktree      string `json:"worktree"`
+			SourceTabID   string `json:"sourceTabId"`
+			TargetTabID   string `json:"targetTabId"`
+			PaneID        string `json:"paneId"`
+			LeafID        string `json:"leafId"`
+			NewTabID      string `json:"newTabId"`
+			TargetGroupID string `json:"targetGroupId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.PaneID == "" {
+		paneID := firstNonEmptyTUI(p.PaneID, p.LeafID)
+		if paneID == "" {
 			return nil, fmt.Errorf("%w: paneId is required", contracts.ErrInvalidParams)
 		}
 		d.ensureTerminalUIHydrated(ctx, st)
 		var movedTermSnap *terminalMeta
 		st.mu.Lock()
-		newID := p.NewTabID
+		newID := firstNonEmptyTUI(p.NewTabID, p.TargetTabID)
 		if newID == "" {
 			newID = st.nextID("tab")
 		}
-		var wtID, winID string
+		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
+		var winID, srcGroupID string
 		if src, ok := st.tabs[p.SourceTabID]; ok {
-			wtID = src.WorktreeID
+			wtID = firstNonEmptyTUI(src.WorktreeID, wtID)
 			winID = src.WindowID
+			srcGroupID = src.GroupID
 			out := src.PaneIDs[:0]
 			for _, pid := range src.PaneIDs {
-				if pid != p.PaneID {
+				if pid != paneID {
 					out = append(out, pid)
 				}
 			}
 			src.PaneIDs = out
 			src.UpdatedAt = time.Now().UnixMilli()
 		}
+		wtMeta := st.ensureWorktreeTabMetaLocked(wtID)
+		groupID := firstNonEmptyTUI(strings.TrimSpace(p.TargetGroupID), srcGroupID, wtMeta.ActiveGroupID, "group-1")
 		now := time.Now().UnixMilli()
-		newTab := &tabRecord{
-			ID:         newID,
-			WorktreeID: wtID,
-			WindowID:   winID,
-			Kind:       "terminal",
-			Title:      "Terminal",
-			PaneIDs:    []string{p.PaneID},
-			Active:     true,
-			Order:      len(st.tabOrder),
-			CreatedAt:  now,
-			UpdatedAt:  now,
+		for _, other := range st.tabs {
+			if other.WorktreeID == wtID {
+				other.Active = false
+			}
 		}
-		if sid, ok := st.paneToTerm[p.PaneID]; ok {
+		newTab := &tabRecord{
+			ID:          newID,
+			WorktreeID:  wtID,
+			WindowID:    winID,
+			GroupID:     groupID,
+			ParentTabID: newID,
+			LeafID:      paneID,
+			Kind:        "terminal",
+			Title:       "Terminal",
+			PaneIDs:     []string{paneID},
+			Active:      true,
+			Order:       len(st.tabOrder),
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		if sid, ok := st.paneToTerm[paneID]; ok {
 			newTab.SessionID = sid
 			st.removeTermFromTabLocked(p.SourceTabID, sid)
 			st.addTermToTabLocked(newID, sid)
@@ -3555,22 +4745,34 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		st.tabs[newID] = newTab
 		st.tabOrder = append(st.tabOrder, newID)
 		st.activeTabs[wtID] = newID
-		snap := newTab.clone()
+		wtMeta.ActiveGroupID = groupID
+		st.bumpWorktreeSnapshotLocked(wtID)
+		snap := st.buildSessionTabViewLocked(newTab, groupID)
+		res := st.buildWorktreeSnapshotLocked(wtID, "")
 		st.mu.Unlock()
+		okVal := true
+		res.Ok = &okVal
+		res.Tab = snap
 		d.persistTabs(ctx, st)
 		if movedTermSnap != nil {
 			d.persistTerminalMeta(ctx, *movedTermSnap)
 		}
-		return map[string]any{"ok": true, "tab": snap}, nil
+		return res, nil
 	})
 
 	r.Register("session.tabs.setTabProps", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TabID  string         `json:"tabId"`
-			Title  *string        `json:"title"`
-			Pinned *bool          `json:"pinned"`
-			Muted  *bool          `json:"muted"`
-			Props  map[string]any `json:"props"`
+			WorktreeID  string         `json:"worktreeId"`
+			Worktree    string         `json:"worktree"`
+			TabID       string         `json:"tabId"`
+			Title       *string        `json:"title"`
+			CustomTitle *string        `json:"customTitle"`
+			Pinned      *bool          `json:"pinned"`
+			IsPinned    *bool          `json:"isPinned"`
+			Muted       *bool          `json:"muted"`
+			Color       *string        `json:"color"`
+			ViewMode    *string        `json:"viewMode"`
+			Props       map[string]any `json:"props"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -3585,48 +4787,177 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if p.Title != nil {
 			t.Title = *p.Title
 		}
+		if p.CustomTitle != nil {
+			t.Title = *p.CustomTitle
+		}
 		if p.Pinned != nil {
 			t.Pinned = *p.Pinned
+		}
+		if p.IsPinned != nil {
+			t.Pinned = *p.IsPinned
 		}
 		if p.Muted != nil {
 			t.Muted = *p.Muted
 		}
-		if p.Props != nil {
+		if p.Color != nil || p.ViewMode != nil || p.Props != nil {
 			if t.Props == nil {
-				t.Props = make(map[string]any, len(p.Props))
+				t.Props = make(map[string]any)
 			}
 			for k, v := range p.Props {
 				t.Props[k] = v
 			}
+			if p.Color != nil {
+				t.Props["color"] = *p.Color
+			}
+			if p.ViewMode != nil {
+				t.Props["viewMode"] = *p.ViewMode
+			}
 		}
 		t.UpdatedAt = time.Now().UnixMilli()
-		snap := t.clone()
+		wtID := t.WorktreeID
+		wtMeta := st.ensureWorktreeTabMetaLocked(wtID)
+		st.bumpWorktreeSnapshotLocked(wtID)
+		snap := st.buildSessionTabViewLocked(t, wtMeta.ActiveGroupID)
+		res := st.buildWorktreeSnapshotLocked(wtID, "")
 		st.mu.Unlock()
+		okVal := true
+		res.Ok = &okVal
+		res.Tab = snap
 		d.persistTabs(ctx, st)
-		return map[string]any{"ok": true, "tab": snap}, nil
+		return res, nil
 	})
 
 	r.Register("session.tabs.updatePaneLayout", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TabID      string          `json:"tabId"`
-			PaneLayout json.RawMessage `json:"paneLayout"`
+			WorktreeID     string            `json:"worktreeId"`
+			Worktree       string            `json:"worktree"`
+			TabID          string            `json:"tabId"`
+			PaneLayout     json.RawMessage   `json:"paneLayout"`
+			Root           json.RawMessage   `json:"root"`
+			ExpandedLeafID *string           `json:"expandedLeafId"`
+			ChatLeafID     *string           `json:"chatLeafId"`
+			TitlesByLeafID map[string]string `json:"titlesByLeafId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		d.ensureTerminalUIHydrated(ctx, st)
+		var updatedTermSnap *terminalMeta
 		st.mu.Lock()
 		t, ok := st.tabs[p.TabID]
+		if !ok {
+			if parentID, _, splitOK := splitPaneKey(p.TabID); splitOK {
+				t, ok = st.tabs[parentID]
+			}
+		}
 		if !ok {
 			st.mu.Unlock()
 			return nil, fmt.Errorf("%w: tab %q not found", contracts.ErrInvalidParams, p.TabID)
 		}
-		t.PaneLayout = append(json.RawMessage(nil), p.PaneLayout...)
-		t.UpdatedAt = time.Now().UnixMilli()
-		snap := t.clone()
+		var effectiveRoot json.RawMessage
+		if len(p.PaneLayout) > 0 {
+			t.PaneLayout = append(json.RawMessage(nil), p.PaneLayout...)
+			var parsed struct {
+				Root json.RawMessage `json:"root"`
+			}
+			if json.Unmarshal(p.PaneLayout, &parsed) == nil && len(parsed.Root) > 0 {
+				effectiveRoot = parsed.Root
+			}
+		} else if len(p.Root) > 0 || p.ExpandedLeafID != nil || p.ChatLeafID != nil || p.TitlesByLeafID != nil {
+			layoutObj := map[string]any{}
+			if len(t.PaneLayout) > 0 {
+				_ = json.Unmarshal(t.PaneLayout, &layoutObj)
+			}
+			if len(p.Root) > 0 {
+				layoutObj["root"] = json.RawMessage(p.Root)
+				effectiveRoot = p.Root
+			}
+			if p.ExpandedLeafID != nil {
+				layoutObj["expandedLeafId"] = *p.ExpandedLeafID
+			} else if len(p.Root) > 0 {
+				layoutObj["expandedLeafId"] = nil
+			}
+			if p.ChatLeafID != nil {
+				layoutObj["chatLeafId"] = *p.ChatLeafID
+			}
+			if p.TitlesByLeafID != nil {
+				layoutObj["titlesByLeafId"] = p.TitlesByLeafID
+			}
+			if raw, merr := json.Marshal(layoutObj); merr == nil {
+				t.PaneLayout = raw
+			}
+		}
+		now := time.Now().UnixMilli()
+		if leafIDs := extractPaneLayoutLeafIDs(effectiveRoot); len(leafIDs) > 0 {
+			if len(leafIDs) == 1 {
+				newLeafID := leafIDs[0]
+				oldLeafID := t.LeafID
+				if len(t.PaneIDs) <= 1 {
+					t.LeafID = newLeafID
+					t.PaneIDs = []string{newLeafID}
+					if t.SessionID != "" {
+						wantPaneKey := t.ID + ":" + newLeafID
+						if m, exists := st.terminals[t.SessionID]; exists && (oldLeafID != newLeafID || m.LeafID != newLeafID || m.PaneID != newLeafID || m.PaneKey != wantPaneKey) {
+							if m.PaneID != "" && m.PaneID != newLeafID && st.paneToTerm[m.PaneID] == t.SessionID {
+								delete(st.paneToTerm, m.PaneID)
+							}
+							if m.PaneKey != "" && m.PaneKey != wantPaneKey && st.paneToTerm[m.PaneKey] == t.SessionID {
+								delete(st.paneToTerm, m.PaneKey)
+							}
+							if oldLeafID != "" && oldLeafID != newLeafID {
+								if st.paneToTerm[oldLeafID] == t.SessionID {
+									delete(st.paneToTerm, oldLeafID)
+								}
+								if st.paneToTerm[t.ID+":"+oldLeafID] == t.SessionID {
+									delete(st.paneToTerm, t.ID+":"+oldLeafID)
+								}
+							}
+							m.LeafID = newLeafID
+							m.PaneID = newLeafID
+							m.PaneKey = wantPaneKey
+							m.UpdatedAt = now
+							st.paneToTerm[newLeafID] = t.SessionID
+							st.paneToTerm[wantPaneKey] = t.SessionID
+							cp := m.clone()
+							updatedTermSnap = &cp
+						}
+					}
+				} else if sliceContainsString(t.PaneIDs, newLeafID) {
+					t.LeafID = newLeafID
+					t.PaneIDs = []string{newLeafID}
+					if sid, found := st.paneToTerm[t.ID+":"+newLeafID]; found {
+						t.SessionID = sid
+					} else if sid, found := st.paneToTerm[newLeafID]; found {
+						if m, exists := st.terminals[sid]; exists && (m.TabID == "" || m.TabID == t.ID) {
+							t.SessionID = sid
+						}
+					}
+				} else {
+					t.LeafID = newLeafID
+					t.PaneIDs = []string{newLeafID}
+				}
+			} else {
+				t.PaneIDs = leafIDs
+				if !sliceContainsString(leafIDs, t.LeafID) {
+					t.LeafID = leafIDs[0]
+				}
+			}
+		}
+		t.UpdatedAt = now
+		wtID := t.WorktreeID
+		wtMeta := st.ensureWorktreeTabMetaLocked(wtID)
+		st.bumpWorktreeSnapshotLocked(wtID)
+		snap := st.buildSessionTabViewLocked(t, wtMeta.ActiveGroupID)
+		res := st.buildWorktreeSnapshotLocked(wtID, "")
 		st.mu.Unlock()
+		okVal := true
+		res.Ok = &okVal
+		res.Tab = snap
 		d.persistTabs(ctx, st)
-		return map[string]any{"ok": true, "tab": snap}, nil
+		if updatedTermSnap != nil {
+			d.persistTerminalMeta(ctx, *updatedTermSnap)
+		}
+		return res, nil
 	})
 
 	r.Register("session.tabs.terminalShellChoices", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -3655,12 +4986,14 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("session.tabs.subscribe", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WorktreeID string `json:"worktreeId"`
+			Worktree   string `json:"worktree"`
 			WindowID   string `json:"windowId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return st.addSubscription("session.tabs", p.WorktreeID, p.WindowID), nil
+		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
+		return st.addSubscription("session.tabs", wtID, p.WindowID), nil
 	})
 
 	r.Register("session.tabs.subscribeAll", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -3849,6 +5182,7 @@ func (d *Daemon) registerSidebarMethods(r *rpc.Router, st *terminalUIState) {
 }
 
 func (d *Daemon) registerUIMethods(r *rpc.Router, st *terminalUIState) {
+	var uiWriteMu sync.Mutex
 	readUI := func(ctx context.Context, key string, fallback json.RawMessage) (json.RawMessage, error) {
 		if d.store != nil {
 			raw, err := d.readSettingJSON(ctx, key, nil)
@@ -4067,26 +5401,79 @@ func (d *Daemon) registerUIMethods(r *rpc.Router, st *terminalUIState) {
 	})
 
 	r.Register("ui.recordFeatureInteraction", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		var p struct {
-			Feature string `json:"feature"`
+		trimmed := bytes.TrimSpace(params)
+		var feature string
+		if len(trimmed) > 0 && trimmed[0] == '"' {
+			if err := json.Unmarshal(trimmed, &feature); err != nil {
+				return nil, fmt.Errorf("%w: invalid feature interaction id: %v", contracts.ErrInvalidParams, err)
+			}
+		} else {
+			var p struct {
+				Feature string `json:"feature"`
+			}
+			if err := decodeParams(params, &p); err != nil {
+				return nil, err
+			}
+			feature = p.Feature
 		}
-		if err := decodeParams(params, &p); err != nil {
-			return nil, err
-		}
+		feature = strings.TrimSpace(feature)
+
+		uiWriteMu.Lock()
+		defer uiWriteMu.Unlock()
+
 		curRaw, err := readUI(ctx, uiKeyFeatureInteractions, json.RawMessage(`{}`))
 		if err != nil {
 			return nil, err
 		}
 		m := map[string]int64{}
 		_ = json.Unmarshal(curRaw, &m)
-		if p.Feature != "" {
-			m[p.Feature]++
-		}
-		encoded, _ := json.Marshal(m)
-		if err := writeUI(ctx, uiKeyFeatureInteractions, encoded); err != nil {
+
+		uiRaw, err := readUI(ctx, uiKeyState, json.RawMessage(`{}`))
+		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "feature": p.Feature, "count": m[p.Feature]}, nil
+		uiState := map[string]any{}
+		if err := json.Unmarshal(uiRaw, &uiState); err != nil || uiState == nil {
+			uiState = map[string]any{}
+		}
+		fiMap, _ := uiState["featureInteractions"].(map[string]any)
+		if fiMap == nil {
+			fiMap = map[string]any{}
+		}
+
+		if feature != "" {
+			m[feature]++
+			now := time.Now().UnixMilli()
+			firstAt := now
+			if existing, ok := fiMap[feature].(map[string]any); ok {
+				if ts, ok := existing["firstInteractedAt"].(float64); ok && ts >= 0 {
+					firstAt = int64(ts)
+				}
+			}
+			fiMap[feature] = map[string]any{
+				"firstInteractedAt": firstAt,
+				"interactionCount":  m[feature],
+			}
+			uiState["featureInteractions"] = fiMap
+			if encodedCounts, err := json.Marshal(m); err == nil {
+				if err := writeUI(ctx, uiKeyFeatureInteractions, encodedCounts); err != nil {
+					return nil, err
+				}
+			}
+			if encodedUI, err := json.Marshal(uiState); err == nil {
+				if err := writeUI(ctx, uiKeyState, encodedUI); err != nil {
+					return nil, err
+				}
+			}
+		} else if len(fiMap) > 0 {
+			uiState["featureInteractions"] = fiMap
+		}
+		return map[string]any{
+			"ui":      uiState,
+			"ok":      true,
+			"feature": feature,
+			"count":   m[feature],
+		}, nil
 	})
 
 	r.Register("ui.setWorkspaceNotificationMuted", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4473,6 +5860,7 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 		if err != nil {
 			return nil, nil, err
 		}
+		filtered := make([]store.SettingRecord, 0, len(all))
 		var flatRaw string
 		for _, rec := range all {
 			if rec.Key == settingKeyFlat {
@@ -4482,6 +5870,7 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 			if isInternalSettingKey(rec.Key) {
 				continue
 			}
+			filtered = append(filtered, rec)
 			var val any
 			if err := json.Unmarshal([]byte(rec.ValueJSON), &val); err == nil {
 				merged[rec.Key] = val
@@ -4493,11 +5882,14 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 			var flatMap map[string]any
 			if err := json.Unmarshal([]byte(flatRaw), &flatMap); err == nil {
 				for k, v := range flatMap {
+					if isInternalSettingKey(k) {
+						continue
+					}
 					merged[k] = v
 				}
 			}
 		}
-		return merged, all, nil
+		return merged, filtered, nil
 	}
 
 	mergeIntoFlat := func(ctx context.Context, patch map[string]any) (map[string]any, error) {
@@ -4507,7 +5899,15 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 		}
 		cur := map[string]any{}
 		_ = json.Unmarshal(curRaw, &cur)
+		for k := range cur {
+			if isInternalSettingKey(k) {
+				delete(cur, k)
+			}
+		}
 		for k, v := range patch {
+			if isInternalSettingKey(k) {
+				continue
+			}
 			cur[k] = v
 		}
 		encoded, err := json.Marshal(cur)
@@ -4532,6 +5932,9 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 			return nil, err
 		}
 		if p.Key != "" {
+			if isInternalSettingKey(p.Key) {
+				return nil, contracts.NewCodedError("forbidden", fmt.Sprintf("setting %q is restricted", p.Key), nil, contracts.ErrUnauthorized)
+			}
 			if d.store == nil {
 				return map[string]any{"key": p.Key, "value": nil}, nil
 			}
@@ -4561,6 +5964,9 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 			return nil, err
 		}
 		if p.Key != "" {
+			if isInternalSettingKey(p.Key) {
+				return nil, contracts.NewCodedError("forbidden", fmt.Sprintf("setting %q is restricted", p.Key), nil, contracts.ErrUnauthorized)
+			}
 			val := p.ValueJSON
 			if val == "" && len(p.Value) > 0 {
 				val = string(p.Value)
@@ -4588,6 +5994,11 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 		if trimmed := bytes.TrimSpace(params); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			if err := json.Unmarshal(trimmed, &patch); err != nil {
 				return nil, fmt.Errorf("%w: invalid settings object: %v", contracts.ErrInvalidParams, err)
+			}
+		}
+		for k := range patch {
+			if isInternalSettingKey(k) {
+				return nil, contracts.NewCodedError("forbidden", fmt.Sprintf("setting %q is restricted", k), nil, contracts.ErrUnauthorized)
 			}
 		}
 		settingsMu.Lock()

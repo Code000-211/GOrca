@@ -178,10 +178,10 @@ type WSServer struct {
 	upgrader websocket.Upgrader
 	static   http.Handler
 
-	mu       sync.Mutex
-	listener net.Listener
-	httpSrv  *http.Server
-	port     int
+	mu               sync.Mutex
+	listener         net.Listener
+	httpSrv          *http.Server
+	port             int
 	conns            map[string]*wsClientConn
 	byDevice         map[string]map[string]*wsClientConn
 	revocationHooked map[string]bool
@@ -230,7 +230,7 @@ func NewWSServer(opts WSServerOptions) *WSServer {
 			WriteBufferSize: 32 * 1024,
 			CheckOrigin:     checkOrigin,
 		},
-		static:   NewStaticAssetsHandler(StaticAssetsOptions{RootDir: opts.StaticRoot, FS: opts.StaticFS}),
+		static:           NewStaticAssetsHandler(StaticAssetsOptions{RootDir: opts.StaticRoot, FS: opts.StaticFS}),
 		conns:            make(map[string]*wsClientConn),
 		byDevice:         make(map[string]map[string]*wsClientConn),
 		revocationHooked: make(map[string]bool),
@@ -803,12 +803,15 @@ func (s *WSServer) handleAuthFrame(c *wsClientConn, sess *V2Session, plaintext s
 		return false
 	}
 
-	// Permanently latch v2 on both default host key and specific device ID via internal/auth.
-	if err := sess.MarkAuthenticated("default"); err != nil {
-		s.sendAuthErrorAndClose(c, "latch_failed", "Failed to latch E2EE v2", E2EEV2DowngradeCloseCode)
-		return false
-	}
-	if dev.DeviceID != "default" {
+	if sess.IsLegacy() {
+		// Reject legacy v1 auth if this specific device has already latched v2.
+		if dev.DeviceID != "" && s.opts.HostLatch != nil && s.opts.HostLatch.AllowV1Handshake(dev.DeviceID) != nil {
+			s.sendAuthErrorAndClose(c, "e2ee_v2_downgrade_refused", "E2EE v2 downgrade refused", E2EEV2DowngradeCloseCode)
+			return false
+		}
+	} else if dev.DeviceID != "" {
+		// Permanently latch v2 only on the authenticated device's own DeviceID
+		// so fresh incognito browsers can still complete initial legacy v1 WebConnect.
 		if err := sess.MarkAuthenticated(dev.DeviceID); err != nil {
 			s.sendAuthErrorAndClose(c, "latch_failed", "Failed to latch E2EE v2", E2EEV2DowngradeCloseCode)
 			return false
@@ -914,7 +917,9 @@ func (s *WSServer) dispatchRPC(connCtx context.Context, c *wsClientConn, dev Dev
 		return
 	}
 
+	reqID := req.ID
 	callCtx := CallContext{
+		RequestID:       reqID,
 		Scope:           dev.Scope,
 		DeviceID:        dev.DeviceID,
 		SocketID:        c.id,
@@ -922,6 +927,17 @@ func (s *WSServer) dispatchRPC(connCtx context.Context, c *wsClientConn, dev Dev
 		DelegatedMobile: dev.DelegatedMobile,
 		SendBinary: func(payload []byte) bool {
 			return c.enqueue(wsOutboundItem{kind: wsOutboundSealedBinary, binary: payload})
+		},
+		Emit: func(result any) bool {
+			evResp, err := contracts.NewRPCSuccess(reqID, s.opts.Router.RuntimeID(), result)
+			if err != nil {
+				return false
+			}
+			raw, err := json.Marshal(evResp)
+			if err != nil {
+				return false
+			}
+			return c.enqueue(wsOutboundItem{kind: wsOutboundSealedText, text: string(raw)})
 		},
 	}
 

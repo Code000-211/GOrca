@@ -1612,6 +1612,27 @@ func (s *agentsOrchState) detectAllAgents() []aoAgentDetection {
 	return out
 }
 
+func aoDetectedAgentIDs(dets []aoAgentDetection) []string {
+	out := make([]string, 0, len(dets))
+	seen := make(map[string]struct{}, len(dets))
+	for _, det := range dets {
+		if !det.Found {
+			continue
+		}
+		id := strings.TrimSpace(det.ID)
+		if id == "" {
+			continue
+		}
+		key := strings.ToLower(id)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 func aoACPDialectSummary(d *acp.Dialect) map[string]any {
 	return map[string]any{
 		"id":                 string(d.ID),
@@ -2962,19 +2983,15 @@ func (d *Daemon) registerAgentCliUpdateNamespace(r *rpc.Router, st *agentsOrchSt
 			}
 			all = filtered
 		}
-		updates := make([]map[string]any, 0, len(all))
-		for _, det := range all {
-			updates = append(updates, map[string]any{
-				"agent":           det.ID,
-				"kind":            det.Kind,
-				"binary":          det.Binary,
-				"path":            det.Path,
-				"installed":       det.Found,
-				"updateAvailable": false,
-				"checkedOffline":  true,
-			})
-		}
-		return map[string]any{"checkedAt": nowISO(), "agents": updates, "count": len(updates)}, nil
+		updates := make([]map[string]any, 0)
+		channelLags := make([]map[string]any, 0)
+		current := aoDetectedAgentIDs(all)
+		return map[string]any{
+			"checkedAt":   nowISO(),
+			"updates":     updates,
+			"current":     current,
+			"channelLags": channelLags,
+		}, nil
 	})
 
 	buildPlan := func(requested []string) map[string]any {
@@ -3184,16 +3201,7 @@ func (d *Daemon) registerPreflightNamespace(r *rpc.Router, st *agentsOrchState) 
 	})
 
 	r.Register("preflight.detectAgents", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		var regAgents []registry.CLIDetection
-		if d.agentRegistry != nil {
-			regAgents = d.agentRegistry.DetectAllCLI()
-		}
-		all := st.detectAllAgents()
-		return map[string]any{
-			"agents":          regAgents,
-			"allAgents":       all,
-			"acpDialectCount": len(acp.AllAgentIDs()),
-		}, nil
+		return aoDetectedAgentIDs(st.detectAllAgents()), nil
 	})
 
 	r.Register("preflight.installedAgents", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -3607,6 +3615,11 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		_ = cancelSessionHolds(sid)
 		if d.journal != nil {
 			if err := d.journal.DeleteSession(ctx, sid); err != nil && !errors.Is(err, chat.ErrSessionNotFound) {
+				return nil, err
+			}
+		}
+		if d.vault != nil {
+			if err := d.vault.DeleteSession(ctx, sid); err != nil {
 				return nil, err
 			}
 		}
@@ -5237,22 +5250,37 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 	r.Register("agentSession.restartLaunchSettled", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			Until     string `json:"until"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		meta, err := st.getOrLoadSession(ctx, p.SessionID)
-		if err != nil {
-			return nil, err
+		sid := strings.TrimSpace(p.SessionID)
+		if sid != "" {
+			meta, err := st.getOrLoadSession(ctx, sid)
+			if err != nil {
+				return nil, err
+			}
+			st.mu.Lock()
+			meta.RestartSettled = true
+			cp := meta.clone()
+			st.mu.Unlock()
+			if err := st.persistSessionMeta(ctx, cp); err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "sessionId": sid, "settled": true}, nil
 		}
-		st.mu.Lock()
-		meta.RestartSettled = true
-		cp := meta.clone()
-		st.mu.Unlock()
-		if err := st.persistSessionMeta(ctx, cp); err != nil {
-			return nil, err
+		switch p.Until {
+		case "taken":
+			return map[string]any{"sessions": []*aoSessionMeta{}}, nil
+		case "", "settled":
+			return map[string]any{
+				"continuedSessionIds": []string{},
+				"sessions":            []*aoSessionMeta{},
+			}, nil
+		default:
+			return nil, fmt.Errorf("%w: invalid until %q (expected taken or settled)", contracts.ErrInvalidParams, p.Until)
 		}
-		return map[string]any{"ok": true, "sessionId": p.SessionID, "settled": true}, nil
 	})
 
 	r.Register("agentSession.sleepWorkspace", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {

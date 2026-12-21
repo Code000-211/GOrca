@@ -110,33 +110,115 @@ type AddAccountInput struct {
 
 // AccountRecord is the secret-free view returned by AccountsService.List and Add.
 type AccountRecord struct {
-	ID                 string
-	Provider           AccountProvider
-	DisplayName        string
-	Email              string
-	Subject            string
-	AuthMethod         string
-	Selected           bool
-	HasCredential      bool
-	LoginGeneration    uint64
-	AccessTokenVersion uint64
-	HasRefreshToken    bool
-	CreatedAt          time.Time
-	UpdatedAt          time.Time
+	ID                 string          `json:"id"`
+	Provider           AccountProvider `json:"provider"`
+	DisplayName        string          `json:"displayName,omitempty"`
+	Email              string          `json:"email"`
+	Subject            string          `json:"subject,omitempty"`
+	AuthMethod         string          `json:"authMethod,omitempty"`
+	Selected           bool            `json:"selected"`
+	HasCredential      bool            `json:"hasCredential"`
+	LoginGeneration    uint64          `json:"loginGeneration"`
+	AccessTokenVersion uint64          `json:"accessTokenVersion"`
+	HasRefreshToken    bool            `json:"hasRefreshToken"`
+	CreatedAt          time.Time       `json:"createdAt"`
+	UpdatedAt          time.Time       `json:"updatedAt"`
 }
 
 // ProviderStatus summarizes account and credential configuration without exposing secrets.
 type ProviderStatus struct {
-	Provider             AccountProvider
-	AccountCount         int
-	SelectedAccountID    string
-	CredentialConfigured bool
-	APIKeyConfigured     bool
+	Provider             AccountProvider `json:"provider"`
+	AccountCount         int             `json:"accountCount"`
+	SelectedAccountID    string          `json:"selectedAccountId"`
+	CredentialConfigured bool            `json:"credentialConfigured"`
+	APIKeyConfigured     bool            `json:"apiKeyConfigured"`
 }
 
 // AccountSummary exports secret-free status across all 10 consolidated providers.
 type AccountSummary struct {
-	Providers map[AccountProvider]ProviderStatus
+	Providers map[AccountProvider]ProviderStatus `json:"providers"`
+}
+
+// RuntimeAccountSelection mirrors upstream { host: string | null, wsl: Record<string, string | null> }.
+type RuntimeAccountSelection struct {
+	Host *string            `json:"host"`
+	WSL  map[string]*string `json:"wsl"`
+}
+
+// AccountSnapshotEntry is the secret-free upstream account summary shape used in accounts.list / accounts.subscribe.
+type AccountSnapshotEntry struct {
+	ID                  string   `json:"id"`
+	Email               string   `json:"email"`
+	DisplayName         string   `json:"displayName,omitempty"`
+	Label               string    `json:"label,omitempty"`
+	Integrations        *[]string `json:"integrations,omitempty"`
+	ManagedAuthRuntime  string   `json:"managedAuthRuntime,omitempty"`
+	ManagedHomeRuntime  string   `json:"managedHomeRuntime,omitempty"`
+	AuthMethod          string   `json:"authMethod,omitempty"`
+	CreatedAt           int64    `json:"createdAt"`
+	UpdatedAt           int64    `json:"updatedAt"`
+	LastAuthenticatedAt int64    `json:"lastAuthenticatedAt"`
+}
+
+// ProviderAccountsSnapshot mirrors upstream ClaudeRateLimitAccountsState / CodexRateLimitAccountsState.
+type ProviderAccountsSnapshot struct {
+	Accounts                  []AccountSnapshotEntry  `json:"accounts"`
+	ActiveAccountID           *string                 `json:"activeAccountId"`
+	ActiveAccountIdsByRuntime RuntimeAccountSelection `json:"activeAccountIdsByRuntime"`
+}
+
+// RateLimitTargetSnapshot mirrors upstream { runtime: 'host' | 'wsl', wslDistro: string | null }.
+type RateLimitTargetSnapshot struct {
+	Runtime   string  `json:"runtime"`
+	WSLDistro *string `json:"wslDistro"`
+}
+
+// RateLimitStateSnapshot mirrors upstream createEmptyRateLimitState() with live credential-configured flags.
+type RateLimitStateSnapshot struct {
+	Claude                     any                     `json:"claude"`
+	Codex                      any                     `json:"codex"`
+	Gemini                     any                     `json:"gemini"`
+	OpenCodeGo                 any                     `json:"opencodeGo"`
+	Kimi                       any                     `json:"kimi"`
+	Minimax                    any                     `json:"minimax"`
+	Grok                       any                     `json:"grok"`
+	Antigravity                any                     `json:"antigravity"`
+	Cursor                     any                     `json:"cursor"`
+	Copilot                    any                     `json:"copilot"`
+	Zcode                      any                     `json:"zcode"`
+	Muse                       any                     `json:"muse"`
+	DeepSeek                   any                     `json:"deepseek"`
+	MistralVibe                any                     `json:"mistralVibe"`
+	MinimaxCookieConfigured    bool                    `json:"minimaxCookieConfigured"`
+	MinimaxAPIKeyConfigured    bool                    `json:"minimaxApiKeyConfigured"`
+	OpenCodeGoAPIKeyConfigured bool                    `json:"opencodeGoApiKeyConfigured"`
+	GrokAuthConfigured         bool                    `json:"grokAuthConfigured"`
+	CursorAuthConfigured       bool                    `json:"cursorAuthConfigured"`
+	CopilotAuthConfigured      bool                    `json:"copilotAuthConfigured"`
+	ZcodePlanAPIKeyConfigured  bool                    `json:"zcodePlanApiKeyConfigured"`
+	DeepSeekAPIKeyConfigured   bool                    `json:"deepseekApiKeyConfigured"`
+	ClaudeTarget               RateLimitTargetSnapshot `json:"claudeTarget"`
+	CodexTarget                RateLimitTargetSnapshot `json:"codexTarget"`
+	AntigravityTarget          RateLimitTargetSnapshot `json:"antigravityTarget"`
+	InactiveClaudeAccounts     []any                   `json:"inactiveClaudeAccounts"`
+	InactiveCodexAccounts      []any                   `json:"inactiveCodexAccounts"`
+	AntigravityAccounts        []any                   `json:"antigravityAccounts"`
+}
+
+// AccountsListSnapshot mirrors upstream AccountsSnapshot / ProviderAccountsSnapshot returned by accounts.list and accounts.subscribe.
+type AccountsListSnapshot struct {
+	Claude      ProviderAccountsSnapshot `json:"claude"`
+	Codex       ProviderAccountsSnapshot `json:"codex"`
+	OpenCode    ProviderAccountsSnapshot `json:"opencode"`
+	Devin       ProviderAccountsSnapshot `json:"devin"`
+	Antigravity ProviderAccountsSnapshot `json:"antigravity"`
+	Grok        ProviderAccountsSnapshot `json:"grok"`
+	Cursor      ProviderAccountsSnapshot `json:"cursor"`
+	Copilot     ProviderAccountsSnapshot `json:"copilot"`
+	Minimax     ProviderAccountsSnapshot `json:"minimax"`
+	Zcode       ProviderAccountsSnapshot `json:"zcode"`
+	DeepSeek    ProviderAccountsSnapshot `json:"deepseek"`
+	RateLimits  RateLimitStateSnapshot   `json:"rateLimits"`
 }
 
 type accountKey struct {
@@ -738,4 +820,124 @@ func (s *AccountsService) ExportSummary() AccountSummary {
 		out[p] = s.statusLocked(p)
 	}
 	return AccountSummary{Providers: out}
+}
+
+func emptyProviderAccountsSnapshot() ProviderAccountsSnapshot {
+	return ProviderAccountsSnapshot{
+		Accounts:        make([]AccountSnapshotEntry, 0),
+		ActiveAccountID: nil,
+		ActiveAccountIdsByRuntime: RuntimeAccountSelection{
+			Host: nil,
+			WSL:  make(map[string]*string),
+		},
+	}
+}
+
+func (s *AccountsService) providerSnapshotLocked(p AccountProvider) ProviderAccountsSnapshot {
+	b, ok := s.buckets[p]
+	if !ok || b == nil {
+		return emptyProviderAccountsSnapshot()
+	}
+	ids := make([]string, 0, len(b.accounts))
+	for id := range b.accounts {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	entries := make([]AccountSnapshotEntry, 0, len(ids))
+	for _, id := range ids {
+		a := b.accounts[id]
+		var createdAt, updatedAt int64
+		if !a.createdAt.IsZero() {
+			createdAt = a.createdAt.UnixMilli()
+		}
+		if !a.updatedAt.IsZero() {
+			updatedAt = a.updatedAt.UnixMilli()
+		}
+		entry := AccountSnapshotEntry{
+			ID:                  a.id,
+			Email:               a.email,
+			DisplayName:         a.displayName,
+			CreatedAt:           createdAt,
+			UpdatedAt:           updatedAt,
+			LastAuthenticatedAt: updatedAt,
+		}
+		switch p {
+		case ProviderClaudeAccounts:
+			entry.ManagedAuthRuntime = "host"
+			if a.authMethod == "subscription-oauth" || a.authMethod == "unknown" {
+				entry.AuthMethod = a.authMethod
+			} else {
+				entry.AuthMethod = "unknown"
+			}
+		case ProviderCodexAccounts:
+			entry.ManagedHomeRuntime = "host"
+		case ProviderOpenCodeGo:
+			label := a.displayName
+			if label == "" {
+				label = a.email
+			}
+			if label == "" {
+				label = a.id
+			}
+			entry.Label = label
+			ints := make([]string, 0)
+			entry.Integrations = &ints
+		}
+		entries = append(entries, entry)
+	}
+	var activePtr *string
+	if b.selectedID != "" {
+		sel := b.selectedID
+		activePtr = &sel
+	}
+	return ProviderAccountsSnapshot{
+		Accounts:        entries,
+		ActiveAccountID: activePtr,
+		ActiveAccountIdsByRuntime: RuntimeAccountSelection{
+			Host: activePtr,
+			WSL:  make(map[string]*string),
+		},
+	}
+}
+
+func (s *AccountsService) credentialConfiguredLocked(p AccountProvider) bool {
+	b, ok := s.buckets[p]
+	return ok && b != nil && len(b.credentialKeys) > 0
+}
+
+// AccountsSnapshot returns a secret-free snapshot matching upstream AccountsSnapshot
+// / ProviderAccountsSnapshot for accounts.list and accounts.subscribe.
+// It acquires only mu and never blocks on keyring or persistence I/O.
+func (s *AccountsService) AccountsSnapshot() AccountsListSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hostTarget := RateLimitTargetSnapshot{Runtime: "host", WSLDistro: nil}
+	return AccountsListSnapshot{
+		Claude:      s.providerSnapshotLocked(ProviderClaudeAccounts),
+		Codex:       s.providerSnapshotLocked(ProviderCodexAccounts),
+		OpenCode:    s.providerSnapshotLocked(ProviderOpenCodeGo),
+		Devin:       emptyProviderAccountsSnapshot(),
+		Antigravity: s.providerSnapshotLocked(ProviderAntigravityAccounts),
+		Grok:        s.providerSnapshotLocked(ProviderGrokAccounts),
+		Cursor:      s.providerSnapshotLocked(ProviderCursorAccounts),
+		Copilot:     s.providerSnapshotLocked(ProviderCopilotAccounts),
+		Minimax:     s.providerSnapshotLocked(ProviderMinimax),
+		Zcode:       s.providerSnapshotLocked(ProviderZcodePlan),
+		DeepSeek:    s.providerSnapshotLocked(ProviderDeepSeek),
+		RateLimits: RateLimitStateSnapshot{
+			MinimaxAPIKeyConfigured:    s.credentialConfiguredLocked(ProviderMinimax),
+			OpenCodeGoAPIKeyConfigured: s.credentialConfiguredLocked(ProviderOpenCodeGo),
+			GrokAuthConfigured:         s.credentialConfiguredLocked(ProviderGrokAccounts),
+			CursorAuthConfigured:       s.credentialConfiguredLocked(ProviderCursorAccounts),
+			CopilotAuthConfigured:      s.credentialConfiguredLocked(ProviderCopilotAccounts),
+			ZcodePlanAPIKeyConfigured:  s.credentialConfiguredLocked(ProviderZcodePlan),
+			DeepSeekAPIKeyConfigured:   s.credentialConfiguredLocked(ProviderDeepSeek),
+			ClaudeTarget:               hostTarget,
+			CodexTarget:                hostTarget,
+			AntigravityTarget:          hostTarget,
+			InactiveClaudeAccounts:     make([]any, 0),
+			InactiveCodexAccounts:      make([]any, 0),
+			AntigravityAccounts:        make([]any, 0),
+		},
+	}
 }

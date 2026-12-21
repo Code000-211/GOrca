@@ -33,6 +33,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/Code000-211/GORCA/internal/agent/approvals"
 	"github.com/Code000-211/GORCA/internal/agent/orchestration"
@@ -174,6 +176,13 @@ type Daemon struct {
 	ptyStreamBySession map[string]uint32
 	ptySessionByStream map[uint32]string
 	nextPTYStreamID    uint32
+	termMuxConns       map[string]*termMuxConn
+	termMuxBySession   map[string]map[*termMuxStream]struct{}
+	termScrollback     map[string][]byte
+	termScrollbackInc  map[string]uint64
+	termInputLedgerID  string
+	termMuxGenSeq      uint64
+	termUIState        *terminalUIState
 
 	// T-07: Option-C CDP browser pool.
 	browserPool     *browserpool.Pool
@@ -262,6 +271,10 @@ func New(cfg Config) (*Daemon, error) {
 		gitCaches:          make(map[string]*gitcache.WorktreeCache),
 		ptyStreamBySession: make(map[string]uint32),
 		ptySessionByStream: make(map[uint32]string),
+		termMuxConns:       make(map[string]*termMuxConn),
+		termMuxBySession:   make(map[string]map[*termMuxStream]struct{}),
+		termScrollback:     make(map[string][]byte),
+		termScrollbackInc:  make(map[string]uint64),
 		wsDevices:          make(map[string]int),
 		ptyIDs:             make(map[string]uint64),
 		clientCaps:         make(map[string][]string),
@@ -880,11 +893,31 @@ func (d *Daemon) stopInternalLocked(ctx context.Context) error {
 	clear(d.wsDevices)
 	d.wsDevicesMu.Unlock()
 
+	var unregs []func()
 	d.ptyStreamsMu.Lock()
 	clear(d.ptyStreamBySession)
 	clear(d.ptySessionByStream)
 	d.nextPTYStreamID = 0
+	for _, conn := range d.termMuxConns {
+		if conn.unregCtrl != nil {
+			unregs = append(unregs, conn.unregCtrl)
+			conn.unregCtrl = nil
+		}
+		for _, stream := range conn.streams {
+			if stream.unregister != nil {
+				unregs = append(unregs, stream.unregister)
+				stream.unregister = nil
+			}
+		}
+	}
+	clear(d.termMuxConns)
+	clear(d.termMuxBySession)
+	clear(d.termScrollback)
+	clear(d.termScrollbackInc)
 	d.ptyStreamsMu.Unlock()
+	for _, fn := range unregs {
+		fn()
+	}
 
 	d.mu.Lock()
 	fsw := d.fsWatcher
@@ -1129,40 +1162,11 @@ func (d *Daemon) onWSConnectionReady(connID string, dev rpc.DeviceIdentity) {
 	}
 
 	_, _ = d.RegisterScreencastConnection(connID)
-
-	// Bind currently active PTY sessions to inbound 0x74 terminal frames on connID.
-	type streamBinding struct {
-		sessionID string
-		streamID  uint32
-	}
-	seen := make(map[string]struct{})
-	var bindings []streamBinding
-
-	d.ptyStreamsMu.Lock()
-	for sid, streamID := range d.ptyStreamBySession {
-		bindings = append(bindings, streamBinding{sessionID: sid, streamID: streamID})
-		seen[sid] = struct{}{}
-	}
-	d.ptyStreamsMu.Unlock()
-
-	d.ptyIDsMu.Lock()
-	var missing []string
-	for sid := range d.ptyIDs {
-		if _, ok := seen[sid]; !ok {
-			missing = append(missing, sid)
-		}
-	}
-	d.ptyIDsMu.Unlock()
-
-	for _, sid := range missing {
-		bindings = append(bindings, streamBinding{sessionID: sid, streamID: d.TerminalStreamID(sid)})
-	}
-	for _, b := range bindings {
-		_, _ = d.RegisterTerminalStream(connID, b.sessionID, b.streamID)
-	}
+	d.ensureTerminalMultiplexConn(connID, dev.DeviceID, nil, nil)
 }
 
-func (d *Daemon) onWSConnectionClose(_ string, dev rpc.DeviceIdentity, _ bool) {
+func (d *Daemon) onWSConnectionClose(connID string, dev rpc.DeviceIdentity, _ bool) {
+	d.cleanupTerminalMultiplexConn(connID)
 	if dev.DeviceID == "" {
 		return
 	}
@@ -1175,24 +1179,934 @@ func (d *Daemon) onWSConnectionClose(_ string, dev rpc.DeviceIdentity, _ bool) {
 	d.wsDevicesMu.Unlock()
 }
 
+const (
+	terminalControlStreamID          = uint32(0)
+	terminalStreamSnapshotChunkBytes = 48 * 1024
+	terminalMultiplexMaxStreams      = 128
+)
+
+type termMuxStream struct {
+	connID                string
+	deviceID              string
+	streamID              uint32
+	sessionID             string
+	terminal              string
+	incarnationID         uint64
+	clientID              string
+	clientType            string
+	streamGeneration      string
+	supportsAckRanges     bool
+	supportsOutputPause   bool
+	supportsDropNotice    bool
+	supportsInputAck      bool
+	supportsOutputCadence bool
+	inputSessionID        string
+	outputCadence         string
+	outputPaused          bool
+	dropNoticeSent        bool
+	outputSeq             uint64
+	lastAppliedInputSeq   uint64
+	sendBinary            func([]byte) bool
+	unregister            func()
+}
+
+type termMuxConn struct {
+	ctrlMu     sync.Mutex // Serializes subscribe/unsubscribe/cleanup outside ptyStreamsMu.
+	connID     string
+	deviceID   string
+	sendBinary func([]byte) bool
+	emit       func(result any) bool
+	unregCtrl  func()
+	streams    map[uint32]*termMuxStream
+}
+
+func (d *Daemon) setTerminalUIState(st *terminalUIState) {
+	d.ptyStreamsMu.Lock()
+	d.termUIState = st
+	d.ptyStreamsMu.Unlock()
+}
+
+func (d *Daemon) terminalInputLedgerID() string {
+	d.ptyStreamsMu.Lock()
+	defer d.ptyStreamsMu.Unlock()
+	if d.termInputLedgerID == "" {
+		var b [16]byte
+		_, _ = rand.Read(b[:])
+		d.termInputLedgerID = hex.EncodeToString(b[:])
+	}
+	return d.termInputLedgerID
+}
+
+func (d *Daemon) clearTerminalScrollback(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	d.ptyStreamsMu.Lock()
+	delete(d.termScrollback, sessionID)
+	d.ptyStreamsMu.Unlock()
+}
+
+func utf16LenBytes(b []byte) uint64 {
+	var n uint64
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		n += uint64(utf16.RuneLen(r))
+		b = b[size:]
+	}
+	return n
+}
+
+func splitUTF8Chunks(data []byte, maxBytes int) [][]byte {
+	if len(data) == 0 || maxBytes <= 0 {
+		return nil
+	}
+	var chunks [][]byte
+	for start := 0; start < len(data); {
+		end := min(start+maxBytes, len(data))
+		if end < len(data) {
+			orig := end
+			for end > start && !utf8.RuneStart(data[end]) {
+				end--
+			}
+			if end == start {
+				end = orig
+			}
+		}
+		chunks = append(chunks, data[start:end])
+		start = end
+	}
+	return chunks
+}
+
+func (d *Daemon) ensureTerminalMultiplexConn(connID, deviceID string, sendBinary func([]byte) bool, emit func(result any) bool) *termMuxConn {
+	if connID == "" {
+		return nil
+	}
+	d.ptyStreamsMu.Lock()
+	if d.termMuxConns == nil {
+		d.termMuxConns = make(map[string]*termMuxConn)
+	}
+	if d.termMuxBySession == nil {
+		d.termMuxBySession = make(map[string]map[*termMuxStream]struct{})
+	}
+	conn, ok := d.termMuxConns[connID]
+	if !ok {
+		conn = &termMuxConn{
+			connID:   connID,
+			deviceID: deviceID,
+			streams:  make(map[uint32]*termMuxStream),
+		}
+		d.termMuxConns[connID] = conn
+	}
+	if deviceID != "" {
+		conn.deviceID = deviceID
+	}
+	if sendBinary != nil {
+		conn.sendBinary = sendBinary
+		for _, stream := range conn.streams {
+			stream.sendBinary = sendBinary
+		}
+	}
+	if emit != nil {
+		conn.emit = emit
+	}
+	needCtrl := conn.unregCtrl == nil && d.binaryRouter != nil
+	d.ptyStreamsMu.Unlock()
+
+	if needCtrl {
+		conn.ctrlMu.Lock()
+		d.ptyStreamsMu.Lock()
+		stillNeed := d.termMuxConns[connID] == conn && conn.unregCtrl == nil && d.binaryRouter != nil
+		d.ptyStreamsMu.Unlock()
+		if stillNeed {
+			unreg, err := d.binaryRouter.RegisterTerminalStream(connID, terminalControlStreamID, func(frame rpc.TerminalStreamFrame) {
+				d.handleTerminalControlFrame(connID, frame)
+			})
+			if err == nil {
+				d.ptyStreamsMu.Lock()
+				if d.termMuxConns[connID] == conn && conn.unregCtrl == nil {
+					conn.unregCtrl = unreg
+					unreg = nil
+				}
+				d.ptyStreamsMu.Unlock()
+				if unreg != nil {
+					unreg()
+				}
+			}
+		}
+		conn.ctrlMu.Unlock()
+	}
+	return conn
+}
+
+func (d *Daemon) cleanupTerminalMultiplexConn(connID string) {
+	if connID == "" {
+		return
+	}
+	d.ptyStreamsMu.Lock()
+	conn := d.termMuxConns[connID]
+	if conn == nil {
+		d.ptyStreamsMu.Unlock()
+		return
+	}
+	d.ptyStreamsMu.Unlock()
+
+	conn.ctrlMu.Lock()
+	defer conn.ctrlMu.Unlock()
+
+	var unregs []func()
+	d.ptyStreamsMu.Lock()
+	if d.termMuxConns[connID] != conn {
+		d.ptyStreamsMu.Unlock()
+		return
+	}
+	delete(d.termMuxConns, connID)
+	if conn.unregCtrl != nil {
+		unregs = append(unregs, conn.unregCtrl)
+		conn.unregCtrl = nil
+	}
+	for id, stream := range conn.streams {
+		delete(conn.streams, id)
+		if subs := d.termMuxBySession[stream.sessionID]; subs != nil {
+			delete(subs, stream)
+			if len(subs) == 0 {
+				delete(d.termMuxBySession, stream.sessionID)
+			}
+		}
+		if stream.unregister != nil {
+			unregs = append(unregs, stream.unregister)
+			stream.unregister = nil
+		}
+	}
+	d.ptyStreamsMu.Unlock()
+
+	for _, fn := range unregs {
+		fn()
+	}
+}
+
+func (d *Daemon) emitMultiplexEvent(connID, deviceID string, ev map[string]any) {
+	if connID != "" {
+		d.ptyStreamsMu.Lock()
+		var emitFn func(result any) bool
+		if conn := d.termMuxConns[connID]; conn != nil {
+			emitFn = conn.emit
+		}
+		d.ptyStreamsMu.Unlock()
+		if emitFn != nil && emitFn(ev) {
+			return
+		}
+	}
+	if deviceID == "" {
+		return
+	}
+	ws := d.getWSServer()
+	if ws == nil {
+		return
+	}
+	rawPayload, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	d.mu.Lock()
+	runtimeID := d.runtimeID
+	d.mu.Unlock()
+	ws.PushEvent(deviceID, contracts.RPCEvent{
+		Event:     "terminal.multiplex",
+		Payload:   rawPayload,
+		RuntimeID: runtimeID,
+		Timestamp: time.Now().UnixMilli(),
+	})
+}
+
+func (d *Daemon) sendStreamFrame(sendFn func([]byte) bool, frame rpc.TerminalStreamFrame) bool {
+	if sendFn == nil {
+		return false
+	}
+	return sendFn(rpc.EncodeTerminalFrame(frame))
+}
+
+func (d *Daemon) sendMultiplexError(sendFn func([]byte) bool, connID, deviceID string, streamID uint32, message string) {
+	d.sendStreamFrame(sendFn, rpc.TerminalStreamFrame{
+		Opcode:   rpc.TerminalOpcodeError,
+		StreamID: streamID,
+		Payload:  []byte(message),
+	})
+	d.emitMultiplexEvent(connID, deviceID, map[string]any{
+		"type":     "error",
+		"streamId": streamID,
+		"message":  message,
+	})
+}
+
+func (d *Daemon) resolveMultiplexTerminalRef(raw json.RawMessage, fallbackSessionID, fallbackPtyID string) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed != "" && trimmed != "null" {
+		var s string
+		if json.Unmarshal(raw, &s) == nil && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+		var obj struct {
+			PtyID     string `json:"ptyId"`
+			Handle    string `json:"handle"`
+			SessionID string `json:"sessionId"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			if ref := firstNonEmptyTUI(obj.PtyID, obj.Handle, obj.SessionID); ref != "" {
+				return ref
+			}
+		}
+	}
+	return firstNonEmptyTUI(fallbackPtyID, fallbackSessionID)
+}
+
+func (d *Daemon) resolveMultiplexSession(ref string) (sessionID string, inc uint64, cols uint16, rows uint16, ok bool) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", 0, 0, 0, false
+	}
+	mux := d.getPTYMux()
+	if mux == nil {
+		return "", 0, 0, 0, false
+	}
+	sid := ref
+	d.ptyStreamsMu.Lock()
+	st := d.termUIState
+	d.ptyStreamsMu.Unlock()
+	if st != nil {
+		st.mu.RLock()
+		if _, exists := st.terminals[ref]; exists {
+			sid = ref
+		} else if mapped, exists := st.paneToTerm[ref]; exists {
+			sid = mapped
+		} else if lst := st.tabToTerms[ref]; len(lst) > 0 {
+			sid = lst[len(lst)-1]
+		}
+		st.mu.RUnlock()
+	}
+	sess, found := mux.Session(sid)
+	if !found {
+		if sid != ref {
+			sess, found = mux.Session(ref)
+			if found {
+				sid = ref
+			}
+		}
+		if !found {
+			return "", 0, 0, 0, false
+		}
+	}
+	snap := sess.Snapshot()
+	return sid, snap.IncarnationID, uint16(snap.Cols), uint16(snap.Rows), true
+}
+
+func (d *Daemon) streamSizeClientID(stream *termMuxStream) string {
+	if stream.clientID != "" {
+		return stream.clientID
+	}
+	return fmt.Sprintf("multiplex:%s:%d", stream.connID, stream.streamID)
+}
+
+func (d *Daemon) updateTerminalDims(sessionID string, cols, rows uint16) {
+	if cols == 0 || rows == 0 {
+		return
+	}
+	d.ptyStreamsMu.Lock()
+	st := d.termUIState
+	d.ptyStreamsMu.Unlock()
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	if m, ok := st.terminals[sessionID]; ok {
+		m.Cols = cols
+		m.Rows = rows
+		m.UpdatedAt = time.Now().UnixMilli()
+	}
+	st.mu.Unlock()
+}
+
+func (d *Daemon) detachMultiplexStreamLocked(conn *termMuxConn, streamID uint32) *termMuxStream {
+	old := conn.streams[streamID]
+	if old == nil {
+		return nil
+	}
+	delete(conn.streams, streamID)
+	if subs := d.termMuxBySession[old.sessionID]; subs != nil {
+		delete(subs, old)
+		if len(subs) == 0 {
+			delete(d.termMuxBySession, old.sessionID)
+		}
+	}
+	return old
+}
+
+func (d *Daemon) sendSnapshotFrames(sendFn func([]byte) bool, streamID uint32, cols, rows uint16, requestID uint64, data []byte) uint64 {
+	seq := utf16LenBytes(data)
+	meta := map[string]any{
+		"kind":                  "scrollback",
+		"cols":                  cols,
+		"rows":                  rows,
+		"displayMode":           "auto",
+		"seq":                   seq,
+		"source":                "headless",
+		"truncated":             false,
+		"truncatedByByteBudget": false,
+		"scrollbackRows":        0,
+	}
+	if requestID > 0 {
+		meta["requestId"] = requestID
+	}
+	metaBytes, err := json.Marshal(meta)
+	if err != nil {
+		return seq
+	}
+	if !d.sendStreamFrame(sendFn, rpc.TerminalStreamFrame{
+		Opcode:   rpc.TerminalOpcodeSnapshotStart,
+		StreamID: streamID,
+		Seq:      seq,
+		Payload:  metaBytes,
+	}) {
+		return seq
+	}
+	for _, chunk := range splitUTF8Chunks(data, terminalStreamSnapshotChunkBytes) {
+		if !d.sendStreamFrame(sendFn, rpc.TerminalStreamFrame{
+			Opcode:   rpc.TerminalOpcodeSnapshotChunk,
+			StreamID: streamID,
+			Seq:      seq,
+			Payload:  chunk,
+		}) {
+			return seq
+		}
+	}
+	d.sendStreamFrame(sendFn, rpc.TerminalStreamFrame{
+		Opcode:   rpc.TerminalOpcodeSnapshotEnd,
+		StreamID: streamID,
+		Seq:      seq,
+	})
+	return seq
+}
+
+func (d *Daemon) handleTerminalControlFrame(connID string, frame rpc.TerminalStreamFrame) {
+	d.ptyStreamsMu.Lock()
+	conn := d.termMuxConns[connID]
+	d.ptyStreamsMu.Unlock()
+	if conn == nil {
+		return
+	}
+
+	if frame.Opcode != rpc.TerminalOpcodeSubscribe {
+		var ctrl struct {
+			StreamID uint32 `json:"streamId"`
+		}
+		if len(frame.Payload) == 0 || json.Unmarshal(frame.Payload, &ctrl) != nil || ctrl.StreamID == 0 {
+			return
+		}
+		d.ptyStreamsMu.Lock()
+		stream := conn.streams[ctrl.StreamID]
+		d.ptyStreamsMu.Unlock()
+		if stream != nil {
+			d.handleMultiplexSlotFrame(stream, frame)
+		}
+		return
+	}
+
+	var req struct {
+		StreamID  uint32          `json:"streamId"`
+		Terminal  json.RawMessage `json:"terminal"`
+		SessionID string          `json:"sessionId"`
+		PtyID     string          `json:"ptyId"`
+		Client    *struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		} `json:"client"`
+		Viewport *struct {
+			Cols uint16 `json:"cols"`
+			Rows uint16 `json:"rows"`
+		} `json:"viewport"`
+		Capabilities *struct {
+			AckOutput             int `json:"ackOutput"`
+			AckOutputSourceRanges int `json:"ackOutputSourceRanges"`
+			OutputPause           int `json:"outputPause"`
+			OutputPauseDropNotice int `json:"outputPauseDropNotice"`
+			InputAck              int `json:"inputAck"`
+			OutputCadence         int `json:"outputCadence"`
+		} `json:"capabilities"`
+		InputSessionID string `json:"inputSessionId"`
+		OutputCadence  string `json:"outputCadence"`
+	}
+	if len(frame.Payload) == 0 || json.Unmarshal(frame.Payload, &req) != nil || req.StreamID == 0 {
+		return
+	}
+
+	termRef := d.resolveMultiplexTerminalRef(req.Terminal, req.SessionID, req.PtyID)
+	d.ptyStreamsMu.Lock()
+	sendFn := conn.sendBinary
+	deviceID := conn.deviceID
+	d.ptyStreamsMu.Unlock()
+
+	sid, inc, cols, rows, ok := d.resolveMultiplexSession(termRef)
+	if !ok {
+		d.sendMultiplexError(sendFn, connID, deviceID, req.StreamID, "no_connected_pty")
+		return
+	}
+
+	clientID := ""
+	clientType := "desktop"
+	if req.Client != nil {
+		clientID = req.Client.ID
+		if req.Client.Type == "mobile" || req.Client.Type == "desktop" {
+			clientType = req.Client.Type
+		}
+	}
+	cadence := "focused"
+	if req.OutputCadence == "background" {
+		cadence = "background"
+	}
+
+	// Claim focus and resize before taking the initial snapshot if viewport was provided.
+	if req.Viewport != nil && req.Viewport.Cols > 0 && req.Viewport.Rows > 0 {
+		sizeClientID := clientID
+		if sizeClientID == "" {
+			sizeClientID = fmt.Sprintf("multiplex:%s:%d", connID, req.StreamID)
+		}
+		if mux := d.getPTYMux(); mux != nil {
+			if err := mux.ClaimFocus(sid, inc, sizeClientID, contracts.PtyRoleInteractive); err == nil {
+				if err := mux.Resize(sid, inc, sizeClientID, req.Viewport.Cols, req.Viewport.Rows); err == nil {
+					cols, rows = req.Viewport.Cols, req.Viewport.Rows
+					d.updateTerminalDims(sid, cols, rows)
+				}
+			}
+		}
+	}
+
+	ledgerID := d.terminalInputLedgerID()
+	conn.ctrlMu.Lock()
+	d.ptyStreamsMu.Lock()
+	if d.termMuxConns[connID] != conn {
+		d.ptyStreamsMu.Unlock()
+		conn.ctrlMu.Unlock()
+		return
+	}
+	old := d.detachMultiplexStreamLocked(conn, req.StreamID)
+	if len(conn.streams) >= terminalMultiplexMaxStreams {
+		d.ptyStreamsMu.Unlock()
+		conn.ctrlMu.Unlock()
+		if old != nil && old.unregister != nil {
+			old.unregister()
+		}
+		d.sendMultiplexError(sendFn, connID, deviceID, req.StreamID, "terminal_stream_limit_exceeded")
+		return
+	}
+	d.termMuxGenSeq++
+	gen := fmt.Sprintf("gen-%d", d.termMuxGenSeq)
+	supportsPause := req.Capabilities != nil && req.Capabilities.OutputPause == 1
+	supportsDrop := supportsPause && req.Capabilities != nil && req.Capabilities.OutputPauseDropNotice == 1
+	supportsInputAck := req.Capabilities != nil && req.Capabilities.InputAck == 1 && req.InputSessionID != ""
+	supportsCadence := req.Capabilities != nil && req.Capabilities.OutputCadence == 1
+	supportsAckRanges := req.Capabilities != nil && req.Capabilities.AckOutputSourceRanges == 1
+
+	stream := &termMuxStream{
+		connID:                connID,
+		deviceID:              deviceID,
+		streamID:              req.StreamID,
+		sessionID:             sid,
+		terminal:              termRef,
+		incarnationID:         inc,
+		clientID:              clientID,
+		clientType:            clientType,
+		streamGeneration:      gen,
+		supportsAckRanges:     supportsAckRanges,
+		supportsOutputPause:   supportsPause,
+		supportsDropNotice:    supportsDrop,
+		supportsInputAck:      supportsInputAck,
+		supportsOutputCadence: supportsCadence,
+		inputSessionID:        req.InputSessionID,
+		outputCadence:         cadence,
+		sendBinary:            conn.sendBinary,
+	}
+
+	// Copy scrollback snapshot and attach stream atomically so no output chunk is lost or duplicated.
+	var snapshotBytes []byte
+	if d.termScrollbackInc[sid] == inc && len(d.termScrollback[sid]) > 0 {
+		snapshotBytes = make([]byte, len(d.termScrollback[sid]))
+		copy(snapshotBytes, d.termScrollback[sid])
+	}
+	stream.outputSeq = utf16LenBytes(snapshotBytes)
+	conn.streams[req.StreamID] = stream
+	if d.termMuxBySession == nil {
+		d.termMuxBySession = make(map[string]map[*termMuxStream]struct{})
+	}
+	subs := d.termMuxBySession[sid]
+	if subs == nil {
+		subs = make(map[*termMuxStream]struct{})
+		d.termMuxBySession[sid] = subs
+	}
+	subs[stream] = struct{}{}
+	sendFn = stream.sendBinary
+	d.ptyStreamsMu.Unlock()
+
+	// Unregister any superseded slot handler strictly before installing the successor.
+	if old != nil && old.unregister != nil {
+		old.unregister()
+	}
+	if d.binaryRouter != nil {
+		unreg, err := d.binaryRouter.RegisterTerminalStream(connID, req.StreamID, func(f rpc.TerminalStreamFrame) {
+			d.handleMultiplexSlotFrame(stream, f)
+		})
+		if err == nil {
+			d.ptyStreamsMu.Lock()
+			if d.termMuxConns[connID] == conn && conn.streams[req.StreamID] == stream {
+				stream.unregister = unreg
+				unreg = nil
+			}
+			d.ptyStreamsMu.Unlock()
+			if unreg != nil {
+				unreg()
+			}
+		}
+	}
+	conn.ctrlMu.Unlock()
+
+	caps := map[string]any{}
+	if stream.supportsAckRanges && stream.streamGeneration != "" {
+		caps["ackOutputSourceRanges"] = 1
+	}
+	if stream.supportsOutputPause {
+		caps["outputPause"] = 1
+	}
+	if stream.supportsDropNotice {
+		caps["outputPauseDropNotice"] = 1
+	}
+	if stream.supportsInputAck {
+		caps["inputAck"] = 1
+	}
+	if stream.supportsOutputCadence {
+		caps["outputCadence"] = 1
+	}
+	subEv := map[string]any{
+		"type":             "subscribed",
+		"streamId":         stream.streamID,
+		"terminal":         stream.terminal,
+		"cols":             cols,
+		"rows":             rows,
+		"displayMode":      "auto",
+		"streamGeneration": stream.streamGeneration,
+		"truncated":        false,
+	}
+	if len(caps) > 0 {
+		subEv["capabilities"] = caps
+	}
+	if stream.supportsInputAck {
+		subEv["inputLedgerId"] = ledgerID
+	}
+	if stream.incarnationID > 0 {
+		subEv["launchResult"] = map[string]any{
+			"ptyId":         stream.sessionID,
+			"incarnationId": fmt.Sprintf("%d", stream.incarnationID),
+		}
+	}
+	d.emitMultiplexEvent(stream.connID, stream.deviceID, subEv)
+	d.sendSnapshotFrames(sendFn, stream.streamID, cols, rows, 0, snapshotBytes)
+}
+
+func (d *Daemon) handleMultiplexSlotFrame(stream *termMuxStream, frame rpc.TerminalStreamFrame) {
+	d.ptyStreamsMu.Lock()
+	conn := d.termMuxConns[stream.connID]
+	if conn == nil || conn.streams[stream.streamID] != stream {
+		d.ptyStreamsMu.Unlock()
+		return
+	}
+	sendFn := stream.sendBinary
+	sessionID := stream.sessionID
+	streamID := stream.streamID
+	inc := stream.incarnationID
+	d.ptyStreamsMu.Unlock()
+
+	if mux := d.getPTYMux(); mux != nil {
+		if sess, ok := mux.Session(sessionID); ok {
+			inc = sess.Snapshot().IncarnationID
+		}
+	}
+
+	switch frame.Opcode {
+	case rpc.TerminalOpcodeUnsubscribe:
+		conn.ctrlMu.Lock()
+		var unreg func()
+		d.ptyStreamsMu.Lock()
+		if d.termMuxConns[stream.connID] == conn && conn.streams[streamID] == stream {
+			d.detachMultiplexStreamLocked(conn, streamID)
+			unreg = stream.unregister
+			stream.unregister = nil
+		}
+		d.ptyStreamsMu.Unlock()
+		if unreg != nil {
+			unreg()
+		}
+		conn.ctrlMu.Unlock()
+
+	case rpc.TerminalOpcodeInput:
+		mux := d.getPTYMux()
+		if mux == nil || inc == 0 {
+			return
+		}
+		sequenced := stream.supportsInputAck && stream.inputSessionID != "" && frame.Seq > 0
+		if sequenced {
+			d.ptyStreamsMu.Lock()
+			dup := frame.Seq <= stream.lastAppliedInputSeq
+			if !dup {
+				stream.lastAppliedInputSeq = frame.Seq
+			}
+			appliedSeq := stream.lastAppliedInputSeq
+			d.ptyStreamsMu.Unlock()
+			if dup {
+				d.sendStreamFrame(sendFn, rpc.TerminalStreamFrame{
+					Opcode:   rpc.TerminalOpcodeInputAck,
+					StreamID: streamID,
+					Seq:      appliedSeq,
+				})
+				return
+			}
+		}
+		var err error
+		if len(frame.Payload) > 0 {
+			err = mux.Write(sessionID, inc, frame.Payload)
+		}
+		if sequenced {
+			var ackPayload []byte
+			if err != nil {
+				// delivery-unknown (flag byte 1): avoid replaying bytes that may have reached stdin.
+				ackPayload = []byte{1}
+			}
+			d.sendStreamFrame(sendFn, rpc.TerminalStreamFrame{
+				Opcode:   rpc.TerminalOpcodeInputAck,
+				StreamID: streamID,
+				Seq:      frame.Seq,
+				Payload:  ackPayload,
+			})
+		}
+
+	case rpc.TerminalOpcodeClaimViewport:
+		var dim struct {
+			Cols uint16 `json:"cols"`
+			Rows uint16 `json:"rows"`
+		}
+		if len(frame.Payload) == 0 || json.Unmarshal(frame.Payload, &dim) != nil || dim.Cols == 0 || dim.Rows == 0 {
+			return
+		}
+		mux := d.getPTYMux()
+		if mux == nil || inc == 0 {
+			return
+		}
+		sizeClientID := d.streamSizeClientID(stream)
+		if err := mux.ClaimFocus(sessionID, inc, sizeClientID, contracts.PtyRoleInteractive); err != nil {
+			return
+		}
+		if err := mux.Resize(sessionID, inc, sizeClientID, dim.Cols, dim.Rows); err == nil {
+			d.updateTerminalDims(sessionID, dim.Cols, dim.Rows)
+			resizedPayload, _ := json.Marshal(map[string]any{
+				"cols":        dim.Cols,
+				"rows":        dim.Rows,
+				"displayMode": "auto",
+				"reason":      "apply-layout",
+			})
+			d.sendStreamFrame(sendFn, rpc.TerminalStreamFrame{
+				Opcode:   rpc.TerminalOpcodeResized,
+				StreamID: streamID,
+				Payload:  resizedPayload,
+			})
+		}
+
+	case rpc.TerminalOpcodeResize:
+		var dim struct {
+			Cols uint16 `json:"cols"`
+			Rows uint16 `json:"rows"`
+		}
+		if len(frame.Payload) == 0 || json.Unmarshal(frame.Payload, &dim) != nil || dim.Cols == 0 || dim.Rows == 0 {
+			return
+		}
+		mux := d.getPTYMux()
+		if mux == nil || inc == 0 {
+			return
+		}
+		sizeClientID := d.streamSizeClientID(stream)
+		err := mux.Resize(sessionID, inc, sizeClientID, dim.Cols, dim.Rows)
+		if errors.Is(err, pty.ErrNotSizeOwner) {
+			if cErr := mux.ClaimFocus(sessionID, inc, sizeClientID, contracts.PtyRoleInteractive); cErr == nil {
+				err = mux.Resize(sessionID, inc, sizeClientID, dim.Cols, dim.Rows)
+			}
+		}
+		if err == nil {
+			d.updateTerminalDims(sessionID, dim.Cols, dim.Rows)
+			resizedPayload, _ := json.Marshal(map[string]any{
+				"cols":        dim.Cols,
+				"rows":        dim.Rows,
+				"displayMode": "auto",
+				"reason":      "apply-layout",
+			})
+			d.sendStreamFrame(sendFn, rpc.TerminalStreamFrame{
+				Opcode:   rpc.TerminalOpcodeResized,
+				StreamID: streamID,
+				Payload:  resizedPayload,
+			})
+		}
+
+	case rpc.TerminalOpcodeSnapshotRequest:
+		var req struct {
+			RequestID      uint64 `json:"requestId"`
+			ScrollbackRows int    `json:"scrollbackRows"`
+		}
+		if len(frame.Payload) > 0 {
+			_ = json.Unmarshal(frame.Payload, &req)
+		}
+		cols, rows := uint16(80), uint16(24)
+		if mux := d.getPTYMux(); mux != nil {
+			if sess, ok := mux.Session(sessionID); ok {
+				snap := sess.Snapshot()
+				inc = snap.IncarnationID
+				if snap.Cols > 0 {
+					cols = uint16(snap.Cols)
+				}
+				if snap.Rows > 0 {
+					rows = uint16(snap.Rows)
+				}
+			}
+		}
+		d.ptyStreamsMu.Lock()
+		var snapshotBytes []byte
+		if d.termScrollbackInc[sessionID] == inc && len(d.termScrollback[sessionID]) > 0 {
+			snapshotBytes = make([]byte, len(d.termScrollback[sessionID]))
+			copy(snapshotBytes, d.termScrollback[sessionID])
+		}
+		if req.RequestID == 0 && conn.streams[streamID] == stream {
+			// Untagged recovery snapshot resets live output high-water; tagged side requests leave it intact.
+			stream.outputSeq = utf16LenBytes(snapshotBytes)
+		}
+		d.ptyStreamsMu.Unlock()
+		d.sendSnapshotFrames(sendFn, streamID, cols, rows, req.RequestID, snapshotBytes)
+
+	case rpc.TerminalOpcodeAck:
+		// Flow-control credit acknowledgement accepted (no unbounded drop behavior).
+
+	case rpc.TerminalOpcodeSetOutputPaused:
+		var req struct {
+			Paused *bool `json:"paused"`
+		}
+		if len(frame.Payload) == 0 || json.Unmarshal(frame.Payload, &req) != nil || req.Paused == nil {
+			return
+		}
+		d.ptyStreamsMu.Lock()
+		if d.termMuxConns[stream.connID] == conn && conn.streams[streamID] == stream {
+			if stream.outputPaused != *req.Paused {
+				stream.outputPaused = *req.Paused
+				if *req.Paused {
+					stream.dropNoticeSent = false
+				}
+			}
+		}
+		d.ptyStreamsMu.Unlock()
+
+	case rpc.TerminalOpcodeSetOutputCadence:
+		var req struct {
+			Cadence string `json:"cadence"`
+		}
+		if len(frame.Payload) == 0 || json.Unmarshal(frame.Payload, &req) != nil {
+			return
+		}
+		if req.Cadence != "focused" && req.Cadence != "background" {
+			return
+		}
+		d.ptyStreamsMu.Lock()
+		if d.termMuxConns[stream.connID] == conn && conn.streams[streamID] == stream {
+			stream.outputCadence = req.Cadence
+		}
+		d.ptyStreamsMu.Unlock()
+	}
+}
+
 func (d *Daemon) handlePTYOutput(sessionID string, incarnationID uint64, seq uint64, data []byte) {
 	if len(data) == 0 {
 		return
 	}
 	payload := make([]byte, len(data))
 	copy(payload, data)
+	utf16Delta := utf16LenBytes(payload)
+
+	type outputTarget struct {
+		sendBinary func([]byte) bool
+		streamID   uint32
+		seq        uint64
+		sendDrop   bool
+	}
+	var targets []outputTarget
+
+	d.ptyStreamsMu.Lock()
+	if d.termScrollback == nil {
+		d.termScrollback = make(map[string][]byte)
+		d.termScrollbackInc = make(map[string]uint64)
+	}
+	if d.termScrollbackInc[sessionID] != incarnationID {
+		d.termScrollback[sessionID] = nil
+		d.termScrollbackInc[sessionID] = incarnationID
+	}
+	buf := append(d.termScrollback[sessionID], payload...)
+	if len(buf) > maxTerminalScrollbackBytes {
+		excess := len(buf) - maxTerminalScrollbackBytes
+		for excess < len(buf) && !utf8.RuneStart(buf[excess]) {
+			excess++
+		}
+		buf = append([]byte(nil), buf[excess:]...)
+	}
+	d.termScrollback[sessionID] = buf
+
+	for stream := range d.termMuxBySession[sessionID] {
+		if stream.sendBinary == nil {
+			continue
+		}
+		if stream.outputPaused {
+			if stream.supportsDropNotice && !stream.dropNoticeSent {
+				stream.dropNoticeSent = true
+				targets = append(targets, outputTarget{
+					sendBinary: stream.sendBinary,
+					streamID:   stream.streamID,
+					sendDrop:   true,
+				})
+			}
+			continue
+		}
+		stream.outputSeq += utf16Delta
+		targets = append(targets, outputTarget{
+			sendBinary: stream.sendBinary,
+			streamID:   stream.streamID,
+			seq:        stream.outputSeq,
+		})
+	}
+	d.ptyStreamsMu.Unlock()
+
 	streamID := d.TerminalStreamID(sessionID)
-	frame := rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
-		Opcode:   rpc.TerminalOpcodeOutput,
-		StreamID: streamID,
-		Seq:      seq,
-		Payload:  payload,
-	})
 	if u := d.getUnixServer(); u != nil {
+		frame := rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+			Opcode:   rpc.TerminalOpcodeOutput,
+			StreamID: streamID,
+			Seq:      seq,
+			Payload:  payload,
+		})
 		u.PushBinary(contracts.BinaryTagTerminal, frame)
 	}
-	if ws := d.getWSServer(); ws != nil {
-		ws.BroadcastBinary(contracts.BinaryTagTerminal, frame)
+	for _, t := range targets {
+		if t.sendDrop {
+			d.sendStreamFrame(t.sendBinary, rpc.TerminalStreamFrame{
+				Opcode:   rpc.TerminalOpcodePausedOutputDropped,
+				StreamID: t.streamID,
+			})
+			continue
+		}
+		d.sendStreamFrame(t.sendBinary, rpc.TerminalStreamFrame{
+			Opcode:   rpc.TerminalOpcodeOutput,
+			StreamID: t.streamID,
+			Seq:      t.seq,
+			Payload:  payload,
+		})
 	}
 	if ev := d.getEvents(); ev != nil {
 		ev.Publish("terminal.data", map[string]any{

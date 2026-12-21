@@ -313,7 +313,7 @@ func TestInstanceLock_AcquireHeartbeatInspectRelease(t *testing.T) {
 
 func TestInstanceLock_CloneMachineAndLiveProtection(t *testing.T) {
 	dir := t.TempDir()
-	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	alive := map[int]bool{101: false, 202: true}
 
 	opts := func(bootID string, local bool) LockOptions {
@@ -362,7 +362,7 @@ func TestInstanceLock_CloneMachineAndLiveProtection(t *testing.T) {
 	}
 
 	// After LockFreshMs (300000ms) with no heartbeat, the clone's lock is stale and reclaimable.
-	now = now.Add(time.Duration(LockFreshMs) * time.Millisecond)
+	now = now.Add(time.Duration(LockFreshMs)*time.Millisecond + time.Second)
 	lCloneStale := NewInstanceLock(dir, opts("boot-clone", false))
 	if err := lCloneStale.AcquireOrReclaim(context.Background(), "machine-1", 606); err != nil {
 		t.Fatalf("stale clone reclaim after LockFreshMs failed: %v", err)

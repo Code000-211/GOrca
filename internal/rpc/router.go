@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -19,16 +22,101 @@ import (
 // Staged-reply and capability constants matching upstream runtime-rpc-staged-reply.ts
 // and protocol-version.ts.
 const (
-	StagedReplyCapability              = "rpc.staged-reply.v1"
-	E2EEV2AES256GCMCapability          = "e2ee.v2.aes-256-gcm.v1"
-	E2EEV2TokenCapsCapability          = "e2ee.v2.token-capabilities.v1"
-	DeviceKeyCapability                = "device-key.v1"
-	PairingDeviceKeyCapability         = "pairing.device-key.v1"
-	PairingDeviceKeyEphemeralCap       = "pairing.device-key-ephemeral.v1"
-	PairingDeviceLabelRefreshCap       = "pairing.device-label-refresh.v1"
-	PairingE2EEV2TokenCapsCapability   = "pairing.e2ee-v2-token-capabilities.v1"
-	PairingE2EEV2AES256GCMCapability   = "pairing.e2ee-v2-aes256gcm.v1"
-	RuntimeClientRelayCap              = "runtime.client-relay.v1"
+	StagedReplyCapability            = "rpc.staged-reply.v1"
+	E2EEV2AES256GCMCapability        = "e2ee.v2.aes-256-gcm.v1"
+	E2EEV2TokenCapsCapability        = "e2ee.v2.token-capabilities.v1"
+	DeviceKeyCapability              = "device-key.v1"
+	PairingDeviceKeyCapability       = "pairing.device-key.v1"
+	PairingDeviceKeyEphemeralCap     = "pairing.device-key-ephemeral.v1"
+	PairingDeviceLabelRefreshCap     = "pairing.device-label-refresh.v1"
+	PairingE2EEV2TokenCapsCapability = "pairing.e2ee-v2-token-capabilities.v1"
+	PairingE2EEV2AES256GCMCapability = "pairing.e2ee-v2-aes256gcm.v1"
+	RuntimeClientRelayCap            = "runtime.client-relay.v1"
+
+	// Core host/runtime capabilities matching upstream host-runtime-capabilities.ts,
+	// worktree-runtime-capabilities.ts, task-source-runtime-capabilities.ts, and remote-server-update.ts.
+	RuntimeStatusCompatCapability  = "runtime.status.compat.v1"
+	RuntimeEnvironmentsCapability  = "runtime.environments.v1"
+	RuntimeAutomaticWorkCapability = "runtime.automatic-work.v1"
+	RuntimeSourceFenceCapability   = "runtime-source-fence.v1"
+	ProjectHostSetupCapability     = "project-host-setup.v1"
+	TaskSourceContextCapability    = "task-source-context.v1"
+	WorkspaceRunContextCapability  = "workspace-run-context.v1"
+	ManagedServerCapability        = "managedServer.v1"
+	RemoteServerUpdateCapability   = "updater.remote-control.v1"
+
+	// Skill capabilities matching upstream skill-install-capability.ts.
+	SkillInstallCapability               = "skills.install.v1"
+	SkillBundleInstallCapability         = "skills.install.bundle.v1"
+	SkillInstallCancelCapability         = "skills.install-cancel.v1"
+	SkillInstallProgressCapability       = "skills.install-progress.v1"
+	SkillInstallResultV2Capability       = "skills.install-result.v2"
+	SkillUploadCapability                = "skills.upload.v1"
+	SkillManagementCapability            = "skills.manage.v1"
+	SkillInstallProvidersCapability      = "skills.install-providers.v1"
+	SkillDeleteCapability                = "skills.delete.v1"
+	BundledOrcaSkillCapability           = "skills.bundled-orca.v1"
+	BundledOrcaSkillRenamesCapability    = "skills.bundled-orca-renames.v1"
+	BundledOrcaSkillAutoUpdateCapability = "skills.bundled-orca-auto-update.v1"
+
+	// MCP servers capability matching upstream mcp-servers-capability.ts.
+	MCPServersRuntimeCapability = "mcp-servers.v1"
+
+	// Bot capabilities matching upstream bot-runtime-capabilities.ts
+	// (only those backed by handlers in internal/app/daemon/facade_bots_auto.go).
+	BotsMobileCapability           = "bots.mobile.v1"
+	BotsCreateCapability           = "bots.create.v1"
+	BotsGroupsCapability           = "bots.groups.v1"
+	BotsToolsOwnedSignInCapability = "bots.tools.owned-sign-in.v1"
+	BotsConnectorsCapability       = "bots.connectors.v1"
+	BotsItemsCapability            = "bots.items.v1"
+	BotsItemReassignCapability     = "bots.item-reassign.v1"
+	BotsAvatarColorCapability      = "bots.avatar-color.v1"
+	BotsAvatarOutfitCapability     = "bots.avatar-outfit.v1"
+	BotsProjectBindingCapability   = "bots.project-binding.v1"
+
+	// Automations capabilities matching upstream automation-runtime-capabilities.ts.
+	AutomationListHostScopeCapability     = "automation.list-host-scope.v1"
+	AutomationOwnerFencingCapability      = "automation.owner-fencing.v1"
+	AutomationCreateIdempotencyCapability = "automation.create-idempotency.v1"
+	AutomationExtraAgentArgsCapability    = "automations.extra-agent-args.v1"
+	AutomationSetupChoiceCapability       = "automations.setup-choice.v1"
+	AutomationSurfaceCapability           = "automations.surface.v1"
+	AutomationLaunchSetupCapability       = "automations.launch-setup.v1"
+
+	// Verified file runtime capabilities matching upstream files-runtime-capabilities.ts
+	// (only those backed by matching wire handlers in internal/app/daemon/facade_workspace.go).
+	// Intentionally omitting files.resolve-terminal-path.*, files.upload.staged.v1,
+	// and files.replace-with-upload.v1 pending full daemon wire compatibility.
+	FilePathsExistCapability              = "files.pathsExist"
+	FileHostPathsExistCapability          = "files.hostPathsExist"
+	FileDocPreviewCapability              = "files.readDocPreview"
+	FileReadDirPagedCapability            = "files.readDir.paged.v1"
+	FileWriteDiskPreconditionCapability   = "files.write.disk-precondition.v1"
+	FileWriteIdenticalCapability          = "files.write.identical-noop.v1"
+	FileMutationOwnershipCapability       = "files.mutation-ownership.v1"
+	StagedFileSaveCapability              = "files.write.staged.v1"
+	TerminalArtifactChunkCapability       = "files.readTerminalArtifactChunk.v1"
+	MobileFileWriteCapability             = "files.mobile-write-if-unchanged.v1"
+	MobileFileContentSearchCapability     = "files.mobile-content-search.v1"
+	FileMobileExplorerMutationsCapability = "files.mobile-explorer-mutations.v1"
+
+	// Verified browser capabilities matching upstream browser-runtime-capabilities.ts
+	// (only those backed by handlers in internal/app/daemon/facade_browser_computer.go).
+	// Intentionally omitting browser.screencast.v1, browser.headless.v1,
+	// browser.tab-create-known-id.v1, browser.expect-url.v1, and
+	// browser.mouse-click-expect-url.v1 pending full daemon wire compatibility.
+	BrowserTabHistoryStateCapability    = "browser.tab-history-state.v1"
+	BrowserGoogleCookieClearCapability  = "browser.google-cookie-clear.v1"
+	BrowserProfileCookieClearCapability = "browser.profile-cookie-clear.v1"
+	BrowserStopHardReloadCapability     = "browser.stop-hard-reload.v1"
+	BrowserMobileStopCapability         = "browser.mobile-stop.v1"
+	BrowserPageZoomCapability           = "browser.page-zoom.v1"
+	BrowserSiteDisplayCapability        = "browser.site-display.v1"
+	BrowserSiteFitWidthCapability       = "browser.site-fit-width.v1"
+	BrowserFindInPageCapability         = "browser.find-in-page.v1"
+	BrowserAudioMuteCapability          = "browser.audio-mute.v1"
+	BrowserPagePromptsCapability        = "browser.page-prompts.v1"
 
 	MethodCallInParts     = "rpc.callInParts"
 	MethodReadStagedReply = "rpc.readStagedReply"
@@ -60,6 +148,68 @@ var DefaultServerCapabilities = []string{
 	PairingE2EEV2TokenCapsCapability,
 	PairingE2EEV2AES256GCMCapability,
 	RuntimeClientRelayCap,
+	RuntimeStatusCompatCapability,
+	RuntimeEnvironmentsCapability,
+	RuntimeAutomaticWorkCapability,
+	RuntimeSourceFenceCapability,
+	ProjectHostSetupCapability,
+	TaskSourceContextCapability,
+	WorkspaceRunContextCapability,
+	ManagedServerCapability,
+	RemoteServerUpdateCapability,
+	SkillInstallCapability,
+	SkillBundleInstallCapability,
+	SkillInstallCancelCapability,
+	SkillInstallProgressCapability,
+	SkillInstallResultV2Capability,
+	SkillUploadCapability,
+	SkillManagementCapability,
+	SkillInstallProvidersCapability,
+	SkillDeleteCapability,
+	BundledOrcaSkillCapability,
+	BundledOrcaSkillRenamesCapability,
+	BundledOrcaSkillAutoUpdateCapability,
+	MCPServersRuntimeCapability,
+	BotsMobileCapability,
+	BotsCreateCapability,
+	BotsGroupsCapability,
+	BotsToolsOwnedSignInCapability,
+	BotsConnectorsCapability,
+	BotsItemsCapability,
+	BotsItemReassignCapability,
+	BotsAvatarColorCapability,
+	BotsAvatarOutfitCapability,
+	BotsProjectBindingCapability,
+	AutomationListHostScopeCapability,
+	AutomationOwnerFencingCapability,
+	AutomationCreateIdempotencyCapability,
+	AutomationExtraAgentArgsCapability,
+	AutomationSetupChoiceCapability,
+	AutomationSurfaceCapability,
+	AutomationLaunchSetupCapability,
+	FilePathsExistCapability,
+	FileHostPathsExistCapability,
+	FileDocPreviewCapability,
+	FileReadDirPagedCapability,
+	FileWriteDiskPreconditionCapability,
+	FileWriteIdenticalCapability,
+	FileMutationOwnershipCapability,
+	StagedFileSaveCapability,
+	TerminalArtifactChunkCapability,
+	MobileFileWriteCapability,
+	MobileFileContentSearchCapability,
+	FileMobileExplorerMutationsCapability,
+	BrowserTabHistoryStateCapability,
+	BrowserGoogleCookieClearCapability,
+	BrowserProfileCookieClearCapability,
+	BrowserStopHardReloadCapability,
+	BrowserMobileStopCapability,
+	BrowserPageZoomCapability,
+	BrowserSiteDisplayCapability,
+	BrowserSiteFitWidthCapability,
+	BrowserFindInPageCapability,
+	BrowserAudioMuteCapability,
+	BrowserPagePromptsCapability,
 }
 
 // NegotiateCapabilities returns client capabilities supported by server (sorted/preserved order, deduplicated).
@@ -88,12 +238,14 @@ func NegotiateCapabilities(server, client []string) []string {
 
 // CallContext carries authenticated transport metadata into RPC handlers.
 type CallContext struct {
+	RequestID       string
 	Scope           CallerScope
 	DeviceID        string
 	SocketID        string
 	Capabilities    []string
 	DelegatedMobile bool
 	SendBinary      func(payload []byte) bool
+	Emit            func(result any) bool
 }
 
 // MethodHandler handles one decoded RPC request.
@@ -106,18 +258,36 @@ type StatusGetParams struct {
 	ClientCapabilities    []string `json:"clientCapabilities,omitempty"`
 }
 
+// RemoteServerUpdateSupport mirrors upstream RemoteServerUpdateSupport in
+// shared/remote-runtime/host-catalog/remote-server-update.ts.
+type RemoteServerUpdateSupport struct {
+	InstallMode string `json:"installMode"`
+	Automatic   bool   `json:"automatic"`
+	Reason      string `json:"reason"`
+	ManualOnly  bool   `json:"manualOnly,omitempty"`
+}
+
 // StatusResponse is returned by the built-in status.get handler.
 type StatusResponse struct {
-	RuntimeID              string   `json:"runtimeId"`
-	GraphStatus            string   `json:"graphStatus"`
-	ProtocolVersion        int      `json:"protocolVersion,omitempty"`
-	MinProtocolVersion     int      `json:"minProtocolVersion,omitempty"`
-	MinClientVersion       int      `json:"minClientVersion,omitempty"`
-	MinServerVersion       int      `json:"minServerVersion,omitempty"`
-	Capabilities           []string `json:"capabilities,omitempty"`
-	NegotiatedCapabilities []string `json:"negotiatedCapabilities,omitempty"`
-	AppVersion             string   `json:"appVersion,omitempty"`
-	PairedDeviceID         string   `json:"pairedDeviceId,omitempty"`
+	RuntimeID              string                     `json:"runtimeId"`
+	GraphStatus            string                     `json:"graphStatus"`
+	ProtocolVersion        int                        `json:"protocolVersion,omitempty"`
+	MinProtocolVersion     int                        `json:"minProtocolVersion,omitempty"`
+	MinClientVersion       int                        `json:"minClientVersion,omitempty"`
+	MinServerVersion       int                        `json:"minServerVersion,omitempty"`
+	Capabilities           []string                   `json:"capabilities,omitempty"`
+	NegotiatedCapabilities []string                   `json:"negotiatedCapabilities,omitempty"`
+	AppVersion             string                     `json:"appVersion,omitempty"`
+	PairedDeviceID         string                     `json:"pairedDeviceId,omitempty"`
+	HostPlatform           string                     `json:"hostPlatform,omitempty"`
+	RemoteUpdateSupport    *RemoteServerUpdateSupport `json:"remoteUpdateSupport,omitempty"`
+}
+
+func currentHostPlatform() string {
+	if runtime.GOOS == "windows" {
+		return "win32"
+	}
+	return runtime.GOOS
 }
 
 // StagedReplyHandle is returned inside reply_staged / reply_in_parts error data.
@@ -411,7 +581,30 @@ func (r *Router) HandleRPC(ctx context.Context, req contracts.RPCRequest) contra
 }
 
 // Dispatch executes one RPC request under the supplied CallContext.
-func (r *Router) Dispatch(ctx context.Context, call CallContext, req contracts.RPCRequest) contracts.RPCResponse {
+func (r *Router) Dispatch(ctx context.Context, call CallContext, req contracts.RPCRequest) (resp contracts.RPCResponse) {
+	if dbg := os.Getenv("ORCA_DEBUG_RPC"); dbg != "" {
+		origMethod := req.Method
+		origParams := string(req.Params)
+		if len(origParams) > 300 {
+			origParams = origParams[:300] + "..."
+		}
+		defer func() {
+			ok := resp.OK != nil && *resp.OK
+			if !ok {
+				code, msg := "", ""
+				if resp.Error != nil {
+					code, msg = resp.Error.Code, resp.Error.Message
+				}
+				slog.Warn("rpc_trace", "method", origMethod, "ok", false, "code", code, "message", msg, "params", origParams)
+			} else if dbg == "2" || dbg == "all" {
+				resStr := string(resp.Result)
+				if len(resStr) > 300 {
+					resStr = resStr[:300] + "..."
+				}
+				slog.Info("rpc_trace", "method", origMethod, "ok", true, "params", origParams, "result", resStr)
+			}
+		}()
+	}
 	if req.ID == "" {
 		return contracts.NewRPCFailure("unknown", r.opts.RuntimeID,
 			contracts.NewCodedError("bad_request", "Missing request id", nil, contracts.ErrInvalidParams))
@@ -496,11 +689,11 @@ func (r *Router) Dispatch(ctx context.Context, call CallContext, req contracts.R
 		return contracts.NewRPCFailure(req.ID, r.opts.RuntimeID, err)
 	}
 
-	resp, err := contracts.NewRPCSuccess(req.ID, r.opts.RuntimeID, result)
+	outResp, err := contracts.NewRPCSuccess(req.ID, r.opts.RuntimeID, result)
 	if err != nil {
 		return contracts.NewRPCFailure(req.ID, r.opts.RuntimeID, err)
 	}
-	return r.maybeStageOversized(req.ID, call, wrappedInParts, resp)
+	return r.maybeStageOversized(req.ID, call, wrappedInParts, outResp)
 }
 
 func (r *Router) maybeStageOversized(reqID string, call CallContext, wrappedInParts bool, resp contracts.RPCResponse) contracts.RPCResponse {
@@ -585,6 +778,12 @@ func (r *Router) handleStatusGet(_ context.Context, call CallContext, params jso
 		Capabilities:       slices.Clone(r.caps),
 		AppVersion:         r.opts.AppVersion,
 		PairedDeviceID:     call.DeviceID,
+		HostPlatform:       currentHostPlatform(),
+		RemoteUpdateSupport: &RemoteServerUpdateSupport{
+			InstallMode: "unsupported-headless-serve",
+			Automatic:   false,
+			Reason:      "updater-unavailable",
+		},
 	}
 	if len(p.ClientCapabilities) > 0 {
 		resp.NegotiatedCapabilities = NegotiateCapabilities(r.caps, p.ClientCapabilities)

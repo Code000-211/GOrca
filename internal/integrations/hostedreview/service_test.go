@@ -2,6 +2,7 @@ package hostedreview_test
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -195,5 +196,71 @@ func TestService_EligibilityAndStackedReviews(t *testing.T) {
 	}
 	if stack[2].BaseBranch != "feat/2" || stack[2].StackParent != stack[1].Number {
 		t.Fatalf("unexpected stack[2]: %+v", stack[2])
+	}
+}
+
+func TestDTOJSONTags_CamelCase(t *testing.T) {
+	// Ineligible with reason: eligible=false must remain present; omitted optionals absent.
+	b, err := json.Marshal(hostedreview.CreationEligibility{
+		Eligible: false,
+		Reason:   "dirty_worktree",
+	})
+	if err != nil {
+		t.Fatalf("marshal CreationEligibility: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("unmarshal CreationEligibility: %v", err)
+	}
+	if len(m) != 2 || m["eligible"] != false || m["reason"] != "dirty_worktree" {
+		t.Fatalf("expected only {eligible:false, reason:dirty_worktree}, got %s", string(b))
+	}
+
+	// Populated fields serialize with exact camelCase keys.
+	b, err = json.Marshal(hostedreview.CreationEligibility{
+		Eligible:    false,
+		Reason:      "pr_already_exists",
+		ExistingPR:  &integrations.PullRequest{Number: 42},
+		DefaultBase: "main",
+	})
+	if err != nil {
+		t.Fatalf("marshal populated CreationEligibility: %v", err)
+	}
+	m = nil
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatalf("unmarshal populated CreationEligibility: %v", err)
+	}
+	for _, want := range []string{"eligible", "reason", "existingPR", "defaultBase"} {
+		if _, ok := m[want]; !ok {
+			t.Fatalf("missing camelCase key %q in %s", want, string(b))
+		}
+	}
+	for _, forbid := range []string{"Eligible", "Reason", "ExistingPR", "DefaultBase"} {
+		if _, ok := m[forbid]; ok {
+			t.Fatalf("unexpected PascalCase key %q in %s", forbid, string(b))
+		}
+	}
+
+	// StackSpec uses camelCase keys on marshal and unmarshal.
+	sb, err := json.Marshal(hostedreview.StackSpec{
+		HeadBranch: "feat/1",
+		Title:      "part 1",
+		Body:       "desc",
+		Draft:      true,
+	})
+	if err != nil {
+		t.Fatalf("marshal StackSpec: %v", err)
+	}
+	var sm map[string]any
+	if err := json.Unmarshal(sb, &sm); err != nil {
+		t.Fatalf("unmarshal StackSpec: %v", err)
+	}
+	if sm["headBranch"] != "feat/1" || sm["title"] != "part 1" || sm["body"] != "desc" || sm["draft"] != true {
+		t.Fatalf("unexpected StackSpec JSON: %s", string(sb))
+	}
+	for _, forbid := range []string{"HeadBranch", "Title", "Body", "Draft"} {
+		if _, ok := sm[forbid]; ok {
+			t.Fatalf("unexpected PascalCase key %q in %s", forbid, string(sb))
+		}
 	}
 }

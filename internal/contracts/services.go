@@ -101,16 +101,16 @@ type WorktreeDeleteRequest struct {
 
 // WorktreeRecord is a snapshot of a managed worktree.
 type WorktreeRecord struct {
-	ID                     string
-	Path                   string
-	Branch                 string
-	ArchivedBranch         string
-	Status                 WorktreeStatus
-	IsPinned               bool
-	IsMainWorktree         bool
-	LivePtys               int
-	LiveBrowsers           int
-	StructuredSessionsLive int
+	ID                     string         `json:"id"`
+	Path                   string         `json:"path"`
+	Branch                 string         `json:"branch"`
+	ArchivedBranch         string         `json:"archivedBranch,omitempty"`
+	Status                 WorktreeStatus `json:"status"`
+	IsPinned               bool           `json:"isPinned"`
+	IsMainWorktree         bool           `json:"isMainWorktree"`
+	LivePtys               int            `json:"livePtys"`
+	LiveBrowsers           int            `json:"liveBrowsers"`
+	StructuredSessionsLive int            `json:"structuredSessionsLive"`
 }
 
 // WorktreeManager is the lifecycle contract implemented by internal/workspace/worktree.

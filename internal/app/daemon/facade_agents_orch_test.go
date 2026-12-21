@@ -250,7 +250,15 @@ func TestFacadeAgentsOrchAgentsHooksTeamsCliPreflight(t *testing.T) {
 		t.Fatalf("expected unauthorized on denied consent, got %s", code)
 	}
 	aoCallOK(t, ctx, r, "agentCliUpdate.consentSet", map[string]any{"mode": "allow"})
-	aoCallOK(t, ctx, r, "agentCliUpdate.check", map[string]any{"agents": []string{"claude", "gemini"}})
+	upd := aoCallOK(t, ctx, r, "agentCliUpdate.check", map[string]any{"agents": []string{"claude", "gemini"}})
+	if _, hasAgents := upd["agents"]; hasAgents {
+		t.Fatalf("agentCliUpdate.check must not return legacy 'agents' key: %+v", upd)
+	}
+	for _, key := range []string{"updates", "current", "channelLags"} {
+		if _, ok := upd[key].([]any); !ok {
+			t.Fatalf("agentCliUpdate.check expected non-nil array for %q, got %T (%+v)", key, upd[key], upd)
+		}
+	}
 	aoCallOK(t, ctx, r, "agentCliUpdate.autoPlan", nil)
 	aoCallOK(t, ctx, r, "agentCliUpdate.autoRun", map[string]any{"agents": []string{"claude"}})
 	if res := aoCallOK(t, ctx, r, "agentCliUpdate.autoResult", nil); res["result"] == nil {
@@ -266,7 +274,14 @@ func TestFacadeAgentsOrchAgentsHooksTeamsCliPreflight(t *testing.T) {
 	if int(pf["acpDialectCount"].(float64)) != 22 {
 		t.Fatalf("expected acpDialectCount=22, got %v", pf["acpDialectCount"])
 	}
-	aoCallOK(t, ctx, r, "preflight.detectAgents", nil)
+	detectResp := aoCall(ctx, r, "preflight.detectAgents", nil)
+	if detectResp.OK == nil || !*detectResp.OK {
+		t.Fatalf("rpc preflight.detectAgents failed unexpectedly: %+v", detectResp.Error)
+	}
+	var detectedIDs []string
+	if err := json.Unmarshal(detectResp.Result, &detectedIDs); err != nil || detectedIDs == nil {
+		t.Fatalf("preflight.detectAgents must return non-nil JSON string array, got %s (err=%v)", string(detectResp.Result), err)
+	}
 	aoCallOK(t, ctx, r, "preflight.installedAgents", nil)
 	aoCallOK(t, ctx, r, "preflight.refreshAgents", nil)
 	models := aoCallOK(t, ctx, r, "preflight.agentModels", nil)
@@ -369,6 +384,10 @@ func TestFacadeAgentsOrchSessionAndAttachments(t *testing.T) {
 	aoCallOK(t, ctx, r, "agentSession.restartResume", map[string]any{"sessionId": "s1"})
 	aoCallOK(t, ctx, r, "agentSession.restartContinue", map[string]any{"sessionId": "s1"})
 	aoCallOK(t, ctx, r, "agentSession.restartLaunchSettled", map[string]any{"sessionId": "s1"})
+	taken := aoCallOK(t, ctx, r, "agentSession.restartLaunchSettled", map[string]any{"until": "taken"})
+	if sessions, ok := taken["sessions"].([]any); !ok || len(sessions) != 0 {
+		t.Fatalf("expected restartLaunchSettled(taken) to return empty non-nil sessions array, got %+v", taken)
+	}
 	aoCallOK(t, ctx, r, "agentSession.sleepWorkspace", map[string]any{"worktreeId": "wt-1"})
 	sub := aoCallOK(t, ctx, r, "agentSession.subscribe", map[string]any{"sessionId": "s1"})
 	aoCallOK(t, ctx, r, "agentSession.subscribeAvailability", nil)
@@ -1035,4 +1054,107 @@ func TestFacadeAgentsOrchRestartHydrationAndDelete(t *testing.T) {
 			t.Fatalf("task %s: expected replayed state %v, got (%v, %v)", id, want, got, ok)
 		}
 	}
+}
+
+func TestFacadeAgentsOrchQARegressionFixes(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+
+	// BUG-1: preflight.detectAgents returns non-nil JSON array [] even with empty PATH.
+	t.Run("preflight.detectAgents_empty_array", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		resp := aoCall(ctx, r, "preflight.detectAgents", nil)
+		if resp.OK == nil || !*resp.OK {
+			t.Fatalf("preflight.detectAgents failed: %+v", resp.Error)
+		}
+		if got := strings.TrimSpace(string(resp.Result)); got != "[]" {
+			t.Fatalf("expected JSON [], got %s", got)
+		}
+	})
+
+	// BUG-2: agentSession.restartLaunchSettled accepts {until: "taken"|"settled"} and {} without sessionId.
+	t.Run("restartLaunchSettled_without_sessionId", func(t *testing.T) {
+		taken := aoCallOK(t, ctx, r, "agentSession.restartLaunchSettled", map[string]any{"until": "taken"})
+		if sessions, ok := taken["sessions"].([]any); !ok || len(sessions) != 0 {
+			t.Fatalf("expected sessions:[], got %+v", taken)
+		}
+		settled := aoCallOK(t, ctx, r, "agentSession.restartLaunchSettled", map[string]any{"until": "settled"})
+		if _, ok := settled["continuedSessionIds"].([]any); !ok {
+			t.Fatalf("expected non-nil continuedSessionIds array, got %+v", settled)
+		}
+		if _, ok := settled["sessions"].([]any); !ok {
+			t.Fatalf("expected non-nil sessions array, got %+v", settled)
+		}
+		omitted := aoCallOK(t, ctx, r, "agentSession.restartLaunchSettled", map[string]any{})
+		if _, ok := omitted["sessions"].([]any); !ok {
+			t.Fatalf("expected non-nil sessions array for empty params, got %+v", omitted)
+		}
+		if code := aoCallErrCode(t, ctx, r, "agentSession.restartLaunchSettled", map[string]any{"until": "bogus"}); code != contracts.ErrInvalidParams.Error() {
+			t.Fatalf("expected invalid params for bogus until, got %s", code)
+		}
+	})
+
+	// BUG-3: agentCliUpdate.check returns upstream shape {updates:[], current:[], channelLags:[]}.
+	t.Run("agentCliUpdate.check_shape", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
+		res := aoCallOK(t, ctx, r, "agentCliUpdate.check", map[string]any{"agents": []string{"claude", "codex"}})
+		if _, hasLegacy := res["agents"]; hasLegacy {
+			t.Fatalf("unexpected legacy 'agents' field in %+v", res)
+		}
+		updates, ok := res["updates"].([]any)
+		if !ok || len(updates) != 0 {
+			t.Fatalf("expected empty non-nil updates slice, got %+v", res["updates"])
+		}
+		current, ok := res["current"].([]any)
+		if !ok || len(current) != 0 {
+			t.Fatalf("expected empty non-nil current slice with empty PATH, got %+v", res["current"])
+		}
+		lags, ok := res["channelLags"].([]any)
+		if !ok || len(lags) != 0 {
+			t.Fatalf("expected empty non-nil channelLags slice, got %+v", res["channelLags"])
+		}
+	})
+
+	// BUG-4: agentSession.delete purges the session from d.vault search index and counts.
+	t.Run("agentSession.delete_purges_vault", func(t *testing.T) {
+		if d.vault == nil {
+			t.Fatal("expected daemon vault to be initialized")
+		}
+		aoCallOK(t, ctx, r, "agentSession.create", map[string]any{
+			"sessionId":  "s-vault-del",
+			"agent":      "claude",
+			"title":      "Vault Purge Target",
+			"worktreeId": "wt-v",
+		})
+		aoCallOK(t, ctx, r, "agentSession.send", map[string]any{
+			"sessionId": "s-vault-del",
+			"text":      "uniquevaultpurgekeyword42",
+		})
+		before, err := d.vault.Search(ctx, chat.VaultSearchRequest{Query: "uniquevaultpurgekeyword42"})
+		if err != nil {
+			t.Fatalf("vault.Search before delete: %v", err)
+		}
+		if len(before.Hits) == 0 {
+			t.Fatalf("expected vault hit before delete, got %+v", before)
+		}
+
+		aoCallOK(t, ctx, r, "agentSession.delete", map[string]any{"sessionId": "s-vault-del"})
+
+		after, err := d.vault.Search(ctx, chat.VaultSearchRequest{Query: "uniquevaultpurgekeyword42"})
+		if err != nil {
+			t.Fatalf("vault.Search after delete: %v", err)
+		}
+		if len(after.Hits) != 0 {
+			t.Fatalf("expected 0 vault hits after delete, got %+v", after)
+		}
+		var sessionCount, messageCount int
+		if err := d.store.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM chat_vault_sessions WHERE session_id = ?", "s-vault-del").Scan(&sessionCount); err != nil {
+			t.Fatalf("count vault sessions: %v", err)
+		}
+		if err := d.store.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM chat_vault_messages WHERE session_id = ?", "s-vault-del").Scan(&messageCount); err != nil {
+			t.Fatalf("count vault messages: %v", err)
+		}
+		if sessionCount != 0 || messageCount != 0 {
+			t.Fatalf("expected vault rows purged, got sessions=%d messages=%d", sessionCount, messageCount)
+		}
+	})
 }
