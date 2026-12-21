@@ -60,9 +60,10 @@ type Config struct {
 	MaxPluginCrashes       int
 	MaxPluginSlots         int
 	EventBusBuffer         int
-	CheckLockOrder         bool
-	UseMemoryKeyring       bool
-	LockOptions            daemonpkg.LockOptions
+	CheckLockOrder          bool
+	UseMemoryKeyring        bool
+	DisableCLITokenFallback bool
+	LockOptions             daemonpkg.LockOptions
 }
 
 // DefaultDataRoot returns the canonical per-user data root for orcad.

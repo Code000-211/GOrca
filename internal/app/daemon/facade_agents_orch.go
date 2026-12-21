@@ -3625,15 +3625,34 @@ func (d *Daemon) registerAgentCliUpdateNamespace(r *rpc.Router, st *agentsOrchSt
 // ============================================================================
 
 func (d *Daemon) registerPreflightNamespace(r *rpc.Router, st *agentsOrchState) {
-	r.Register("preflight.check", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("preflight.check", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Force bool `json:"force"`
+		}
+		if len(params) > 0 {
+			_ = decodeParams(params, &p)
+		}
 		allAgents := st.detectAllAgents()
 		_, gitErr := registry.LookPathUser("git")
-		_, ghErr := registry.LookPathUser("gh")
-		_, glabErr := registry.LookPathUser("glab")
+
+		var ghStatus map[string]any
+		var glabStatus map[string]any
+		if d.cfg.DisableCLITokenFallback {
+			_, ghErr := registry.LookPathUser("gh")
+			_, glabErr := registry.LookPathUser("glab")
+			ghStatus = map[string]any{"installed": ghErr == nil, "authenticated": false}
+			glabStatus = map[string]any{"installed": glabErr == nil, "authenticated": false}
+		} else {
+			ghRes := probeGHCLIAuth(ctx, p.Force)
+			glabRes := probeGlabCLIAuth(ctx, p.Force)
+			ghStatus = map[string]any{"installed": ghRes.Installed, "authenticated": ghRes.Authenticated}
+			glabStatus = map[string]any{"installed": glabRes.Installed, "authenticated": glabRes.Authenticated}
+		}
+
 		return map[string]any{
 			"git":                  map[string]any{"installed": gitErr == nil},
-			"gh":                   map[string]any{"installed": ghErr == nil, "authenticated": false},
-			"glab":                 map[string]any{"installed": glabErr == nil, "authenticated": false},
+			"gh":                   ghStatus,
+			"glab":                 glabStatus,
 			"bitbucket":            map[string]any{"configured": false, "authenticated": false, "account": nil},
 			"azureDevOps":          map[string]any{"configured": false, "authenticated": false, "account": nil, "baseUrl": nil, "tokenConfigured": false},
 			"gitea":                map[string]any{"configured": false, "authenticated": false, "account": nil, "baseUrl": nil, "tokenConfigured": false},

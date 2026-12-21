@@ -47,6 +47,7 @@ func newTestIntegrationsDaemon(t *testing.T) (context.Context, *Daemon) {
 	cfg.DisableWS = true
 	cfg.DisableRelay = true
 	cfg.UseMemoryKeyring = true
+	cfg.DisableCLITokenFallback = true
 	cfg.CheckLockOrder = true
 	cfg.MachineID = "test-integrations-machine"
 

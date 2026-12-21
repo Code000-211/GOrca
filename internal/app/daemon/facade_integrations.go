@@ -12,13 +12,16 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Code000-211/GORCA/internal/agent/registry"
 	"github.com/Code000-211/GORCA/internal/auth"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/integrations"
@@ -256,7 +259,7 @@ func newIntegrationsFacade(d *Daemon) *integrationsFacade {
 		st = d.store
 	}
 	var cliFallback func(context.Context) (string, error)
-	if !d.cfg.UseMemoryKeyring {
+	if !d.cfg.DisableCLITokenFallback {
 		cliFallback = ghCLITokenFallback
 	}
 	f := &integrationsFacade{
@@ -306,17 +309,17 @@ func (f *integrationsFacade) close() {
 }
 
 func ghCLITokenFallback(ctx context.Context) (string, error) {
-	bin, err := exec.LookPath("gh")
+	if _, envTok := activeGHEnvToken(); envTok != "" {
+		return envTok, nil
+	}
+	bin, err := registry.LookPathUser("gh")
 	if err != nil {
 		return "", err
 	}
-	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	out, err := exec.CommandContext(tctx, bin, "auth", "token").Output()
+	tok, err := readGHStoredToken(ctx, bin)
 	if err != nil {
 		return "", err
 	}
-	tok := strings.TrimSpace(string(out))
 	if tok == "" {
 		return "", errors.New("gh auth token returned empty output")
 	}
@@ -629,6 +632,11 @@ func (f *integrationsFacade) newGoogleServiceClient(ctx context.Context, default
 
 func (f *integrationsFacade) newHostedReviewService(ctx context.Context) *hostedreview.Service {
 	ghTok, _ := f.getSecret("github:token")
+	if strings.TrimSpace(ghTok) == "" && f.ghCLITokenFallback != nil {
+		if fbTok, fbErr := f.ghCLITokenFallback(ctx); fbErr == nil && strings.TrimSpace(fbTok) != "" {
+			ghTok = strings.TrimSpace(fbTok)
+		}
+	}
 	glTok, _ := f.getSecret("gitlab:token")
 	bbTok, _ := f.getSecret("bitbucket:token")
 	gtTok, _ := f.getSecret("gitea:token")
@@ -773,6 +781,203 @@ func parseRepoRefParams(raw json.RawMessage) (integrations.RepoRef, error) {
 	return integrations.RepoRef{Host: p.Host, Owner: p.Owner, Repo: p.Repo, Project: p.Project}, nil
 }
 
+// resolveRepoRefParams extends parseRepoRefParams by resolving Orca web/desktop local repo selectors
+// (`repo: "id:<uuid>"`, `repoId`, `repoPath`, or local path) to the repository's git `origin` remote.
+func (f *integrationsFacade) resolveRepoRefParams(ctx context.Context, raw json.RawMessage) (integrations.RepoRef, error) {
+	ref, err := parseRepoRefParams(raw)
+	if err != nil {
+		return integrations.RepoRef{}, err
+	}
+	if strings.TrimSpace(ref.Host) != "" || strings.TrimSpace(ref.Owner) != "" {
+		return ref, nil
+	}
+	var p struct {
+		RepoID   string `json:"repoId"`
+		RepoPath string `json:"repoPath"`
+		Repo     string `json:"repo"`
+	}
+	if err := decodeParams(raw, &p); err != nil {
+		return ref, nil
+	}
+	localPath := ""
+	lookupRepoID := func(id string) string {
+		id = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(id), "id:"))
+		if id == "" || f.d == nil || f.d.store == nil {
+			return ""
+		}
+		if rec, ok, err := f.d.store.GetRepo(ctx, id); err == nil && ok && strings.TrimSpace(rec.Path) != "" {
+			return rec.Path
+		}
+		return ""
+	}
+	if p.RepoID != "" {
+		localPath = lookupRepoID(p.RepoID)
+	}
+	if localPath == "" && strings.HasPrefix(strings.TrimSpace(p.Repo), "id:") {
+		localPath = lookupRepoID(p.Repo)
+	}
+	if localPath == "" && strings.HasPrefix(strings.TrimSpace(p.Repo), "path:") {
+		localPath = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(p.Repo), "path:"))
+	}
+	if localPath == "" && strings.TrimSpace(p.RepoPath) != "" {
+		localPath = strings.TrimSpace(p.RepoPath)
+	}
+	if localPath == "" && strings.TrimSpace(p.Repo) != "" {
+		if path := lookupRepoID(p.Repo); path != "" {
+			localPath = path
+		} else if filepath.IsAbs(strings.TrimSpace(p.Repo)) {
+			localPath = strings.TrimSpace(p.Repo)
+		}
+	}
+	if localPath == "" {
+		return ref, nil
+	}
+	if st, statErr := os.Stat(localPath); statErr != nil || !st.IsDir() {
+		return integrations.RepoRef{}, nil
+	}
+	gitBin, gitErr := registry.LookPathUser("git")
+	if gitErr != nil {
+		return integrations.RepoRef{}, nil
+	}
+	tctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, gitBin, "-C", localPath, "remote", "get-url", "origin")
+	out, cmdErr := cmd.Output()
+	if cmdErr != nil {
+		return integrations.RepoRef{}, nil
+	}
+	remoteURL := strings.TrimSpace(string(out))
+	if remoteURL == "" {
+		return integrations.RepoRef{}, nil
+	}
+	parsed, parseErr := hostedreview.ParseRemoteURL(remoteURL)
+	if parseErr != nil {
+		return integrations.RepoRef{}, nil
+	}
+	return parsed, nil
+}
+
+func formatGitHubWorkItemFromREST(raw map[string]any, host string) map[string]any {
+	num := 0
+	if n, ok := raw["number"].(float64); ok {
+		num = int(n)
+	}
+	title, _ := raw["title"].(string)
+	htmlURL, _ := raw["html_url"].(string)
+	state, _ := raw["state"].(string)
+	updatedAt, _ := raw["updated_at"].(string)
+	createdAt, _ := raw["created_at"].(string)
+	isPR := raw["pull_request"] != nil
+	itemType := "issue"
+	if isPR {
+		itemType = "pr"
+		if draft, ok := raw["draft"].(bool); ok && draft && state == "open" {
+			state = "draft"
+		}
+	}
+	labels := make([]string, 0)
+	labelColors := make(map[string]string)
+	if rawLabels, ok := raw["labels"].([]any); ok {
+		for _, rl := range rawLabels {
+			lm, ok := rl.(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := lm["name"].(string)
+			if name == "" {
+				continue
+			}
+			labels = append(labels, name)
+			if color, ok := lm["color"].(string); ok && color != "" {
+				labelColors[name] = color
+			}
+		}
+	}
+	var author any
+	authorAvatar := ""
+	if user, ok := raw["user"].(map[string]any); ok {
+		if login, ok := user["login"].(string); ok && login != "" {
+			author = login
+		}
+		authorAvatar, _ = user["avatar_url"].(string)
+	}
+	assignees := make([]map[string]any, 0)
+	if rawAssignees, ok := raw["assignees"].([]any); ok {
+		for _, ra := range rawAssignees {
+			am, ok := ra.(map[string]any)
+			if !ok {
+				continue
+			}
+			login, _ := am["login"].(string)
+			avatar, _ := am["avatar_url"].(string)
+			if login != "" {
+				assignees = append(assignees, map[string]any{
+					"login":     login,
+					"name":      nil,
+					"avatarUrl": avatar,
+				})
+			}
+		}
+	}
+	commentCount := 0
+	if c, ok := raw["comments"].(float64); ok {
+		commentCount = int(c)
+	}
+	item := map[string]any{
+		"id":           fmt.Sprintf("%s#%d", itemType, num),
+		"type":         itemType,
+		"number":       num,
+		"title":        title,
+		"state":        state,
+		"url":          htmlURL,
+		"labels":       labels,
+		"labelColors":  labelColors,
+		"updatedAt":    updatedAt,
+		"createdAt":    createdAt,
+		"author":       author,
+		"assignees":    assignees,
+		"commentCount": commentCount,
+	}
+	if authorAvatar != "" {
+		item["authorAvatarUrl"] = authorAvatar
+	}
+	if host != "" && host != "github.com" {
+		item["apiHost"] = host
+	}
+	return item
+}
+
+func formatGitHubPRInfo(pr *integrations.PullRequest) map[string]any {
+	state := pr.State
+	if pr.Draft && state == "open" {
+		state = "draft"
+	}
+	mergeable := "UNKNOWN"
+	if pr.Mergeable != nil {
+		if *pr.Mergeable {
+			mergeable = "MERGEABLE"
+		} else {
+			mergeable = "CONFLICTING"
+		}
+	}
+	updatedAt := ""
+	if !pr.UpdatedAt.IsZero() {
+		updatedAt = pr.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	return map[string]any{
+		"number":       pr.Number,
+		"title":        pr.Title,
+		"state":        state,
+		"url":          pr.WebURL,
+		"checksStatus": "neutral",
+		"updatedAt":    updatedAt,
+		"mergeable":    mergeable,
+		"headRefName":  pr.HeadBranch,
+		"baseRefName":  pr.BaseBranch,
+		"headSha":      pr.HeadSHA,
+	}
+}
+
 func ghRepoPath(ref integrations.RepoRef, suffix string) string {
 	return fmt.Sprintf("/repos/%s/%s%s", url.PathEscape(ref.Owner), url.PathEscape(ref.Repo), suffix)
 }
@@ -866,11 +1071,56 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 	}
 
 	r.Register("github.rateLimit", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		return ghREST(ctx, http.MethodGet, "/rate_limit", nil)
+		_, raw, err := f.newGitHubClient(ctx)
+		if err != nil {
+			return map[string]any{"ok": false, "error": err.Error()}, nil
+		}
+		var payload struct {
+			Resources struct {
+				Core struct {
+					Limit     int   `json:"limit"`
+					Remaining int   `json:"remaining"`
+					Reset     int64 `json:"reset"`
+				} `json:"core"`
+				Search struct {
+					Limit     int   `json:"limit"`
+					Remaining int   `json:"remaining"`
+					Reset     int64 `json:"reset"`
+				} `json:"search"`
+				GraphQL struct {
+					Limit     int   `json:"limit"`
+					Remaining int   `json:"remaining"`
+					Reset     int64 `json:"reset"`
+				} `json:"graphql"`
+			} `json:"resources"`
+		}
+		if _, err := raw.DoJSON(ctx, http.MethodGet, "/rate_limit", nil, &payload); err != nil {
+			return map[string]any{"ok": false, "error": mapIntegrationErr(err).Error()}, nil
+		}
+		nowSec := time.Now().Unix()
+		bucket := func(limit, remaining int, reset int64) map[string]any {
+			if reset == 0 {
+				reset = nowSec
+			}
+			return map[string]any{
+				"limit":     limit,
+				"remaining": remaining,
+				"resetAt":   reset,
+			}
+		}
+		return map[string]any{
+			"ok": true,
+			"snapshot": map[string]any{
+				"core":      bucket(payload.Resources.Core.Limit, payload.Resources.Core.Remaining, payload.Resources.Core.Reset),
+				"search":    bucket(payload.Resources.Search.Limit, payload.Resources.Search.Remaining, payload.Resources.Search.Reset),
+				"graphql":   bucket(payload.Resources.GraphQL.Limit, payload.Resources.GraphQL.Remaining, payload.Resources.GraphQL.Reset),
+				"fetchedAt": time.Now().UnixMilli(),
+			},
+		}, nil
 	})
 
-	r.Register("github.repoSlug", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		ref, err := parseRepoRefParams(params)
+	r.Register("github.repoSlug", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -941,16 +1191,75 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		return src, nil
 	})
 
-	r.Register("github.listBindableAccounts", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("github.listBindableAccounts", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			RefreshCapability bool `json:"refreshCapability"`
+		}
+		if len(params) > 0 {
+			_ = decodeParams(params, &p)
+		}
 		bindings := []githubAccountBinding{}
 		_, _ = f.loadJSONSetting(ctx, settingKeyGitHubBindings, &bindings)
 		tok, _ := f.getSecret("github:token")
-		accounts := make([]map[string]any, 0, len(bindings)+1)
-		if tok != "" {
-			accounts = append(accounts, map[string]any{"id": "github:default", "provider": "github", "hasToken": true})
+
+		accounts := make([]map[string]any, 0, len(bindings)+2)
+		seen := make(map[string]struct{})
+		capability := "unknown"
+		configured := tok != ""
+
+		if !f.d.cfg.DisableCLITokenFallback {
+			ghProbe := probeGHCLIAuth(ctx, p.RefreshCapability)
+			capability = probeGHMultiAccountCapability(ctx, p.RefreshCapability)
+			if ghProbe.Authenticated {
+				configured = true
+			}
+			for _, acc := range ghProbe.Accounts {
+				key := strings.ToLower(acc.Host + "\x00" + acc.User)
+				seen[key] = struct{}{}
+				var envTok any
+				if acc.EnvToken != nil {
+					envTok = *acc.EnvToken
+				}
+				accounts = append(accounts, map[string]any{
+					"host":     acc.Host,
+					"user":     acc.User,
+					"active":   acc.Active,
+					"envToken": envTok,
+					"source":   acc.Source,
+					"scopes":   acc.Scopes,
+					"id":       acc.Host + ":" + acc.User,
+					"login":    acc.User,
+					"provider": "github",
+					"hasToken": true,
+				})
+			}
+		}
+
+		if tok != "" && len(accounts) == 0 {
+			accounts = append(accounts, map[string]any{
+				"host":     "github.com",
+				"user":     "default",
+				"active":   true,
+				"envToken": nil,
+				"source":   "keyring",
+				"scopes":   []string{},
+				"id":       "github:default",
+				"provider": "github",
+				"hasToken": true,
+			})
 		}
 		for _, b := range bindings {
+			key := strings.ToLower("github.com\x00" + b.Login)
+			if _, ok := seen[key]; ok {
+				continue
+			}
 			accounts = append(accounts, map[string]any{
+				"host":      "github.com",
+				"user":      b.Login,
+				"active":    false,
+				"envToken":  nil,
+				"source":    "keyring",
+				"scopes":    []string{},
 				"id":        b.AccountID,
 				"login":     b.Login,
 				"repoSlug":  b.RepoSlug,
@@ -962,6 +1271,12 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 			if recs, err := f.d.accounts.List(auth.ProviderCopilotAccounts); err == nil {
 				for _, rec := range recs {
 					accounts = append(accounts, map[string]any{
+						"host":     "github.com",
+						"user":     rec.DisplayName,
+						"active":   false,
+						"envToken": nil,
+						"source":   "keyring",
+						"scopes":   []string{},
 						"id":       rec.ID,
 						"login":    rec.DisplayName,
 						"email":    rec.Email,
@@ -971,18 +1286,51 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 				}
 			}
 		}
-		return map[string]any{"accounts": accounts, "configured": tok != ""}, nil
+		return map[string]any{
+			"capability": capability,
+			"accounts":   accounts,
+			"configured": configured,
+		}, nil
 	})
 
 	r.Register("github.validateAccountBinding", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			RepoSlug  string `json:"repoSlug"`
+			Repo      string `json:"repo"`
+			RepoID    string `json:"repoId"`
+			RepoPath  string `json:"repoPath"`
 			AccountID string `json:"accountId"`
 			Login     string `json:"login"`
+			Host      string `json:"host"`
+			User      string `json:"user"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+
+		// Upstream flow: `{ repo, host, user }` -> `GhAccountBindingValidationResult`.
+		if strings.TrimSpace(p.Host) != "" && strings.TrimSpace(p.User) != "" {
+			host := strings.TrimSpace(p.Host)
+			user := strings.TrimSpace(p.User)
+			if !f.d.cfg.DisableCLITokenFallback {
+				capVal := probeGHMultiAccountCapability(ctx, false)
+				if capVal == "unsupported" {
+					return map[string]any{"ok": false, "valid": false, "error": "gh_multi_account_unsupported", "reason": "gh_multi_account_unsupported"}, nil
+				}
+				ghProbe := probeGHCLIAuth(ctx, false)
+				for _, acc := range ghProbe.Accounts {
+					if strings.EqualFold(acc.Host, host) && strings.EqualFold(acc.User, user) {
+						if acc.Source != "keyring" {
+							return map[string]any{"ok": false, "valid": false, "error": "gh_bound_account_not_keyring", "reason": "gh_bound_account_not_keyring"}, nil
+						}
+						binding := map[string]any{"host": acc.Host, "user": acc.User}
+						return map[string]any{"ok": true, "valid": true, "binding": binding}, nil
+					}
+				}
+			}
+			return map[string]any{"ok": false, "valid": false, "error": "gh_bound_account_unavailable", "reason": "auth_required"}, nil
+		}
+
 		if err := requireParam("repoSlug", p.RepoSlug); err != nil {
 			return nil, err
 		}
@@ -990,8 +1338,13 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
+		if tok == "" && f.ghCLITokenFallback != nil {
+			if fbTok, fbErr := f.ghCLITokenFallback(ctx); fbErr == nil && strings.TrimSpace(fbTok) != "" {
+				tok = strings.TrimSpace(fbTok)
+			}
+		}
 		if tok == "" {
-			return map[string]any{"valid": false, "reason": "auth_required", "repoSlug": p.RepoSlug, "accountId": p.AccountID}, nil
+			return map[string]any{"ok": false, "valid": false, "error": "gh_bound_account_unavailable", "reason": "auth_required", "repoSlug": p.RepoSlug, "accountId": p.AccountID}, nil
 		}
 		if p.AccountID != "" {
 			bindings := []githubAccountBinding{}
@@ -1015,7 +1368,13 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 			}
 			_ = f.saveJSONSetting(ctx, settingKeyGitHubBindings, bindings)
 		}
-		return map[string]any{"valid": true, "repoSlug": p.RepoSlug, "accountId": p.AccountID}, nil
+		return map[string]any{
+			"ok":        true,
+			"valid":     true,
+			"repoSlug":  p.RepoSlug,
+			"accountId": p.AccountID,
+			"binding":   map[string]any{"host": "github.com", "user": p.Login},
+		}, nil
 	})
 
 	r.Register("github.listIssues", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1026,7 +1385,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1051,7 +1410,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1071,7 +1430,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1103,7 +1462,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1137,7 +1496,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1151,7 +1510,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 	})
 
 	r.Register("github.listLabels", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1162,7 +1521,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 	})
 
 	r.Register("github.listAssignableUsers", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1177,6 +1536,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 			Query    string `json:"query"`
 			State    string `json:"state"`
 			Page     int    `json:"page"`
+			Limit    int    `json:"limit"`
 			RepoID   string `json:"repoId"`
 			RepoPath string `json:"repoPath"`
 			Repo     string `json:"repo"`
@@ -1184,7 +1544,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1192,7 +1552,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if hasNoRemoteRef(ref) && (hasLocalRepo || p.Query == "") {
 			return emptyWorkItemsResponse(), nil
 		}
-		if p.Query != "" {
+		if p.Query != "" && !hasLocalRepo {
 			q := url.Values{}
 			q.Set("q", p.Query)
 			if p.Page > 0 {
@@ -1210,32 +1570,98 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if p.Page > 0 {
 			q.Set("page", strconv.Itoa(p.Page))
 		}
-		path := ghRepoPath(ref, "/issues")
-		if enc := q.Encode(); enc != "" {
-			path += "?" + enc
+		if p.Limit > 0 && p.Limit <= 100 {
+			q.Set("per_page", strconv.Itoa(p.Limit))
 		}
-		return ghREST(ctx, http.MethodGet, path, nil)
+		var rawItems []map[string]any
+		if p.Query != "" {
+			sq := url.Values{}
+			sq.Set("q", fmt.Sprintf("repo:%s/%s %s", ref.Owner, ref.Repo, p.Query))
+			if p.Page > 0 {
+				sq.Set("page", strconv.Itoa(p.Page))
+			}
+			_, raw, err := f.newGitHubClient(ctx)
+			if err != nil {
+				return nil, err
+			}
+			var searchOut struct {
+				Items []map[string]any `json:"items"`
+			}
+			if _, err := raw.DoJSON(ctx, http.MethodGet, "/search/issues?"+sq.Encode(), nil, &searchOut); err != nil {
+				return nil, mapIntegrationErr(err)
+			}
+			rawItems = searchOut.Items
+		} else {
+			path := ghRepoPath(ref, "/issues")
+			if enc := q.Encode(); enc != "" {
+				path += "?" + enc
+			}
+			_, raw, err := f.newGitHubClient(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := raw.DoJSON(ctx, http.MethodGet, path, nil, &rawItems); err != nil {
+				return nil, mapIntegrationErr(err)
+			}
+		}
+		host := ref.Host
+		if host == "" {
+			host = "github.com"
+		}
+		items := make([]map[string]any, 0, len(rawItems))
+		for _, ri := range rawItems {
+			items = append(items, formatGitHubWorkItemFromREST(ri, host))
+		}
+		repoIdentity := map[string]any{"owner": ref.Owner, "repo": ref.Repo, "host": host}
+		return map[string]any{
+			"items": items,
+			"sources": map[string]any{
+				"issues":            repoIdentity,
+				"prs":               repoIdentity,
+				"originCandidate":   repoIdentity,
+				"upstreamCandidate": nil,
+			},
+		}, nil
 	})
 
 	r.Register("github.countWorkItems", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Query string `json:"query"`
+			Query    string `json:"query"`
+			RepoID   string `json:"repoId"`
+			RepoPath string `json:"repoPath"`
+			Repo     string `json:"repo"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		ref, err := f.resolveRepoRefParams(ctx, params)
+		if err != nil {
+			return nil, err
+		}
+		hasLocalRepo := strings.TrimSpace(p.RepoID) != "" || strings.TrimSpace(p.RepoPath) != "" || strings.TrimSpace(p.Repo) != ""
+		if hasNoRemoteRef(ref) && hasLocalRepo {
+			return 0, nil
+		}
 		q := p.Query
 		if q == "" {
-			ref, err := parseRepoRefParams(params)
-			if err != nil {
-				return nil, err
-			}
 			if err := requireOwnerRepo(ref); err != nil {
 				return nil, err
 			}
 			q = "repo:" + ref.Owner + "/" + ref.Repo + " is:open"
+		} else if !hasNoRemoteRef(ref) && ref.Owner != "" && ref.Repo != "" {
+			q = fmt.Sprintf("repo:%s/%s %s", ref.Owner, ref.Repo, q)
 		}
-		return ghREST(ctx, http.MethodGet, "/search/issues?per_page=1&q="+url.QueryEscape(q), nil)
+		_, raw, err := f.newGitHubClient(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var out struct {
+			TotalCount int `json:"total_count"`
+		}
+		if _, err := raw.DoJSON(ctx, http.MethodGet, "/search/issues?per_page=1&q="+url.QueryEscape(q), nil, &out); err != nil {
+			return nil, mapIntegrationErr(err)
+		}
+		return out.TotalCount, nil
 	})
 
 	for _, name := range []string{"github.workItem", "github.workItemByOwnerRepo", "github.workItemDetails"} {
@@ -1246,7 +1672,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 			if err := decodeParams(params, &p); err != nil {
 				return nil, err
 			}
-			ref, err := parseRepoRefParams(params)
+			ref, err := f.resolveRepoRefParams(ctx, params)
 			if err != nil {
 				return nil, err
 			}
@@ -1264,7 +1690,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1285,17 +1711,22 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if pr == nil {
 			return nil, nil
 		}
-		return map[string]any{"pullRequest": pr}, nil
+		return formatGitHubPRInfo(pr), nil
 	})
 
 	r.Register("github.prChecks", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Number int `json:"number"`
+			Number   int `json:"number"`
+			PRNumber int `json:"prNumber"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		num := p.Number
+		if num == 0 {
+			num = p.PRNumber
+		}
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, err
 		}
@@ -1306,7 +1737,7 @@ func (f *integrationsFacade) registerGitHub(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
-		checks, err := gc.ListCheckRuns(ctx, ref, p.Number)
+		checks, err := gc.ListCheckRuns(ctx, ref, num)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
@@ -2345,9 +2776,26 @@ func (f *integrationsFacade) registerBitbucket(r *rpc.Router) {
 // hostedReview (5 methods)
 // ============================================================================
 
+func (f *integrationsFacade) requireProviderToken(ctx context.Context, kind integrations.ForgeKind) (string, error) {
+	pn, tk := f.providerTokenKey(kind)
+	tok, err := f.getSecret(tk)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(tok) == "" && kind == integrations.ForgeGitHub && f.ghCLITokenFallback != nil {
+		if fbTok, fbErr := f.ghCLITokenFallback(ctx); fbErr == nil && strings.TrimSpace(fbTok) != "" {
+			tok = strings.TrimSpace(fbTok)
+		}
+	}
+	if strings.TrimSpace(tok) == "" {
+		return "", authRequiredError(pn, "no access token stored in keyring")
+	}
+	return tok, nil
+}
+
 func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 	r.Register("hostedReview.detectProvider", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
@@ -2378,7 +2826,7 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
@@ -2399,8 +2847,7 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
-		pn, tk := f.providerTokenKey(prov.Kind())
-		if _, err := f.requireToken(pn, tk); err != nil {
+		if _, err := f.requireProviderToken(ctx, prov.Kind()); err != nil {
 			return nil, err
 		}
 		scope := hostedreview.RepoScope(p.RepoPath, f.d.cfg.HostID)
@@ -2410,6 +2857,9 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		}
 		if pr == nil {
 			return emptyReply(), nil
+		}
+		if p.ReportReadOutcome {
+			return map[string]any{"review": formatGitHubPRInfo(pr), "readOutcome": "fetched"}, nil
 		}
 		return map[string]any{"provider": string(prov.Kind()), "pullRequest": pr}, nil
 	})
@@ -2432,7 +2882,7 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 			}
 			return elig, nil
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
@@ -2444,8 +2894,7 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
-		pn, tk := f.providerTokenKey(prov.Kind())
-		if _, err := f.requireToken(pn, tk); err != nil {
+		if _, err := f.requireProviderToken(ctx, prov.Kind()); err != nil {
 			return nil, err
 		}
 		scope := hostedreview.RepoScope(p.RepoPath, f.d.cfg.HostID)
@@ -2469,7 +2918,7 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
@@ -2484,8 +2933,7 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
-		pn, tk := f.providerTokenKey(prov.Kind())
-		if _, err := f.requireToken(pn, tk); err != nil {
+		if _, err := f.requireProviderToken(ctx, prov.Kind()); err != nil {
 			return nil, err
 		}
 		scope := hostedreview.RepoScope(p.RepoPath, f.d.cfg.HostID)
@@ -2509,7 +2957,7 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		ref, err := parseRepoRefParams(params)
+		ref, err := f.resolveRepoRefParams(ctx, params)
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
@@ -2518,8 +2966,7 @@ func (f *integrationsFacade) registerHostedReview(r *rpc.Router) {
 		if err != nil {
 			return nil, mapIntegrationErr(err)
 		}
-		pn, tk := f.providerTokenKey(prov.Kind())
-		if _, err := f.requireToken(pn, tk); err != nil {
+		if _, err := f.requireProviderToken(ctx, prov.Kind()); err != nil {
 			return nil, err
 		}
 		scope := hostedreview.RepoScope(p.RepoPath, f.d.cfg.HostID)
