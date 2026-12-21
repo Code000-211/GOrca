@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -61,6 +62,9 @@ func parseGlobalFlags(args []string, cfg *ClientConfig, out *OutputWriter) ([]st
 			case "--profile":
 				v, err := consumeVal()
 				if err != nil {
+					return nil, err
+				}
+				if err := validateProfileName(v); err != nil {
 					return nil, err
 				}
 				cfg.Profile = v
@@ -310,53 +314,173 @@ func runGroup(group CommandGroup, args []string, cfg ClientConfig, stdin io.Read
 			extra["branch"] = v
 		}
 	case "terminal.create":
-		m, rem, err := extractFlags(subArgs, []string{"id", "cwd", "shell", "worktree-id"})
+		m, rem, err := extractFlags(subArgs, []string{"id", "session-id", "cwd", "shell", "command", "cols", "rows", "worktree-id"})
 		if err != nil {
 			return out.WriteError(err)
 		}
 		subArgs = rem
 		extra = map[string]any{}
-		for k, v := range m {
-			if v != "" {
-				if k == "worktree-id" {
-					extra["worktreeId"] = v
-				} else {
-					extra[k] = v
-				}
+		if sid := firstNonEmpty(m["session-id"], m["id"]); sid != "" {
+			extra["sessionId"] = sid
+			extra["id"] = sid
+		}
+		if v := m["cwd"]; v != "" {
+			extra["cwd"] = v
+		}
+		if v := m["shell"]; v != "" {
+			extra["shell"] = v
+		}
+		if v := m["command"]; v != "" {
+			extra["command"] = v
+		}
+		if v := m["worktree-id"]; v != "" {
+			extra["worktreeId"] = v
+		}
+		if v := m["cols"]; v != "" {
+			n, pErr := strconv.ParseUint(v, 10, 16)
+			if pErr != nil || n == 0 {
+				return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --cols %q: expected positive uint16", v), ExitUsage, contracts.ErrInvalidParams))
 			}
+			extra["cols"] = uint16(n)
+		}
+		if v := m["rows"]; v != "" {
+			n, pErr := strconv.ParseUint(v, 10, 16)
+			if pErr != nil || n == 0 {
+				return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --rows %q: expected positive uint16", v), ExitUsage, contracts.ErrInvalidParams))
+			}
+			extra["rows"] = uint16(n)
 		}
 	case "terminal.send":
-		m, rem, err := extractFlags(subArgs, []string{"id", "text", "data"})
+		m, rem, err := extractFlags(subArgs, []string{"id", "session-id", "text", "data", "incarnation-id"})
 		if err != nil {
 			return out.WriteError(err)
 		}
 		subArgs = rem
 		extra = map[string]any{}
-		if v := m["id"]; v != "" {
-			extra["id"] = v
+		if sid := firstNonEmpty(m["session-id"], m["id"]); sid != "" {
+			extra["sessionId"] = sid
+			extra["id"] = sid
 		}
-		if v := m["text"]; v != "" {
-			extra["text"] = v
-		} else if v := m["data"]; v != "" {
-			extra["text"] = v
+		if v, ok := m["data"]; ok && v != "" {
+			extra["data"] = v
+		} else if v := m["text"]; v != "" {
+			extra["data"] = v
 		}
-	case "terminal.read", "terminal.stop", "terminal.close", "terminal.focus", "terminal.agent-status":
-		m, rem, err := extractFlags(subArgs, []string{"id"})
+		if v := m["incarnation-id"]; v != "" {
+			n, pErr := strconv.ParseUint(v, 10, 64)
+			if pErr != nil {
+				return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --incarnation-id %q: %v", v, pErr), ExitUsage, contracts.ErrInvalidParams))
+			}
+			extra["incarnationId"] = n
+		}
+	case "terminal.attach":
+		return runTerminalAttach(subArgs, cfg, out)
+	case "terminal.read", "terminal.stop", "terminal.close", "terminal.focus", "terminal.resize":
+		m, rem, err := extractFlags(subArgs, []string{"id", "session-id", "incarnation-id", "after-seq", "timeout-ms", "client-id", "role", "cols", "rows"})
 		if err != nil {
 			return out.WriteError(err)
 		}
 		subArgs = rem
-		if v := m["id"]; v != "" {
-			extra = map[string]any{"id": v}
+		extra = map[string]any{}
+		if sid := firstNonEmpty(m["session-id"], m["id"]); sid != "" {
+			extra["sessionId"] = sid
+			extra["id"] = sid
+		}
+		if v := m["incarnation-id"]; v != "" {
+			n, pErr := strconv.ParseUint(v, 10, 64)
+			if pErr != nil {
+				return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --incarnation-id %q: %v", v, pErr), ExitUsage, contracts.ErrInvalidParams))
+			}
+			extra["incarnationId"] = n
+		}
+		if sub.Name == "read" {
+			if v := m["after-seq"]; v != "" {
+				n, pErr := strconv.ParseUint(v, 10, 64)
+				if pErr != nil {
+					return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --after-seq %q: %v", v, pErr), ExitUsage, contracts.ErrInvalidParams))
+				}
+				extra["afterSeq"] = n
+			}
+			if v := m["timeout-ms"]; v != "" {
+				n, pErr := strconv.Atoi(v)
+				if pErr != nil || n < 0 {
+					return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --timeout-ms %q: expected non-negative int", v), ExitUsage, contracts.ErrInvalidParams))
+				}
+				extra["timeoutMs"] = n
+			}
+		}
+		if sub.Name == "focus" || sub.Name == "resize" {
+			if v := m["client-id"]; v != "" {
+				extra["clientId"] = v
+			}
+		}
+		if sub.Name == "focus" && m["role"] != "" {
+			extra["role"] = m["role"]
+		}
+		if sub.Name == "resize" {
+			if v := m["cols"]; v != "" {
+				n, pErr := strconv.ParseUint(v, 10, 16)
+				if pErr != nil || n == 0 {
+					return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --cols %q: expected positive uint16", v), ExitUsage, contracts.ErrInvalidParams))
+				}
+				extra["cols"] = uint16(n)
+			}
+			if v := m["rows"]; v != "" {
+				n, pErr := strconv.ParseUint(v, 10, 16)
+				if pErr != nil || n == 0 {
+					return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --rows %q: expected positive uint16", v), ExitUsage, contracts.ErrInvalidParams))
+				}
+				extra["rows"] = uint16(n)
+			}
+		}
+	case "terminal.agent-status":
+		m, rem, err := extractFlags(subArgs, []string{"pane-key", "id", "session-id"})
+		if err != nil {
+			return out.WriteError(err)
+		}
+		subArgs = rem
+		if pk := firstNonEmpty(m["pane-key"], m["session-id"], m["id"]); pk != "" {
+			extra = map[string]any{"paneKey": pk}
 		}
 	case "file.read", "file.stat", "file.list":
-		m, rem, err := extractFlags(subArgs, []string{"path"})
+		m, rem, err := extractFlags(subArgs, []string{"root", "path", "rel-path"})
 		if err != nil {
 			return out.WriteError(err)
 		}
 		subArgs = rem
-		if v := m["path"]; v != "" {
-			extra = map[string]any{"path": v}
+		root := m["root"]
+		target := firstNonEmpty(m["rel-path"], m["path"])
+		if root == "" {
+			if target != "" && filepath.IsAbs(target) {
+				abs := filepath.Clean(target)
+				if sub.Name == "list" {
+					root = abs
+					target = "."
+				} else {
+					root = filepath.Dir(abs)
+					target = filepath.Base(abs)
+				}
+			} else if target != "" || sub.Name == "list" {
+				cwd, cwdErr := os.Getwd()
+				if cwdErr != nil {
+					return out.WriteError(newCLIError("io_error", fmt.Sprintf("resolve cwd: %v", cwdErr), ExitError, cwdErr))
+				}
+				root = cwd
+				if target == "" && sub.Name == "list" {
+					target = "."
+				}
+			}
+		} else if target == "" && sub.Name == "list" {
+			target = "."
+		}
+		if root != "" || target != "" {
+			extra = map[string]any{}
+			if root != "" {
+				extra["root"] = root
+			}
+			if target != "" {
+				extra["path"] = target
+			}
 		}
 	case "server.stop", "server.cancel-stop":
 		m, rem, err := extractFlags(subArgs, []string{"receipt-id", "receipt"})
@@ -503,6 +627,131 @@ func parseCommonParams(args []string, stdin io.Reader, extra map[string]any) (js
 	return nil, nil
 }
 
+func validateProfileName(v string) error {
+	if v == "" || v == "." || strings.Contains(v, "..") || strings.ContainsAny(v, "/\\\x00") {
+		return newCLIError(
+			"invalid_params",
+			fmt.Sprintf("invalid --profile %q: path traversal is not allowed", v),
+			ExitUsage,
+			contracts.ErrInvalidParams,
+		)
+	}
+	return nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func runTerminalAttach(args []string, cfg ClientConfig, out OutputWriter) int {
+	m, rem, err := extractFlags(args, []string{"id", "session-id", "incarnation-id", "after-seq", "poll-ms"})
+	if err != nil {
+		return out.WriteError(err)
+	}
+	if len(rem) > 0 {
+		return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("unexpected argument %q", rem[0]), ExitUsage, contracts.ErrInvalidParams))
+	}
+	sid := firstNonEmpty(m["session-id"], m["id"])
+	if sid == "" {
+		return out.WriteError(newCLIError("invalid_params", "terminal attach requires --id <sessionId>", ExitUsage, contracts.ErrInvalidParams))
+	}
+	var (
+		incID    uint64
+		afterSeq uint64
+		pollDur  = 50 * time.Millisecond
+	)
+	if v := m["incarnation-id"]; v != "" {
+		n, pErr := strconv.ParseUint(v, 10, 64)
+		if pErr != nil {
+			return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --incarnation-id %q: %v", v, pErr), ExitUsage, contracts.ErrInvalidParams))
+		}
+		incID = n
+	}
+	if v := m["after-seq"]; v != "" {
+		n, pErr := strconv.ParseUint(v, 10, 64)
+		if pErr != nil {
+			return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --after-seq %q: %v", v, pErr), ExitUsage, contracts.ErrInvalidParams))
+		}
+		afterSeq = n
+	}
+	if v := m["poll-ms"]; v != "" {
+		n, pErr := strconv.Atoi(v)
+		if pErr != nil || n <= 0 {
+			return out.WriteError(newCLIError("invalid_params", fmt.Sprintf("invalid --poll-ms %q: expected positive int", v), ExitUsage, contracts.ErrInvalidParams))
+		}
+		pollDur = time.Duration(n) * time.Millisecond
+	}
+
+	client := NewClient(cfg)
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	for {
+		if ctx.Err() != nil {
+			return ExitOK
+		}
+		req := map[string]any{
+			"sessionId": sid,
+			"id":        sid,
+			"afterSeq":  afterSeq,
+			"wait":      false,
+		}
+		if incID > 0 {
+			req["incarnationId"] = incID
+		}
+		res, err := client.Call(ctx, "terminal.read", req)
+		if err != nil {
+			if ctx.Err() != nil || strings.Contains(err.Error(), io.EOF.Error()) {
+				return ExitOK
+			}
+			return out.WriteError(err)
+		}
+		var frame struct {
+			Seq           uint64 `json:"seq"`
+			IncarnationID uint64 `json:"incarnationId"`
+			Data          string `json:"data"`
+			Resync        bool   `json:"resync"`
+			Exited        bool   `json:"exited"`
+			ExitCode      int    `json:"exitCode"`
+		}
+		if err := json.Unmarshal(res, &frame); err != nil {
+			return out.WriteError(newCLIError("invalid_response", fmt.Sprintf("decode terminal.read frame: %v", err), ExitError, err))
+		}
+		if incID == 0 && frame.IncarnationID > 0 {
+			incID = frame.IncarnationID
+		}
+		if frame.Data != "" {
+			if out.JSON {
+				_, _ = fmt.Fprintf(out.Stdout, "%s\n", res)
+			} else {
+				_, _ = io.WriteString(out.Stdout, frame.Data)
+			}
+		} else if out.JSON && (frame.Resync || frame.Exited) {
+			_, _ = fmt.Fprintf(out.Stdout, "%s\n", res)
+		}
+		if frame.Seq > afterSeq {
+			afterSeq = frame.Seq
+		}
+		if frame.Exited {
+			return ExitOK
+		}
+		if frame.Data == "" && !frame.Resync {
+			timer := time.NewTimer(pollDur)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ExitOK
+			case <-timer.C:
+			}
+		}
+	}
+}
+
 func runServe(args []string, baseCfg ClientConfig, out OutputWriter) int {
 	if len(args) > 0 && args[0] == "reset-identity" {
 		dataRoot := baseCfg.DataRoot
@@ -525,6 +774,14 @@ func runServe(args []string, baseCfg ClientConfig, out OutputWriter) int {
 			return out.WriteError(err)
 		}
 		return ExitOK
+	}
+	if len(args) > 0 {
+		switch args[0] {
+		case "status":
+			args = append([]string{"--status"}, args[1:]...)
+		case "stop":
+			args = append([]string{"--stop"}, args[1:]...)
+		}
 	}
 
 	fs := flag.NewFlagSet("orca serve", flag.ContinueOnError)

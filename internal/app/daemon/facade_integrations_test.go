@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/integrations"
 	"github.com/Code000-211/GORCA/internal/integrations/webhooks"
 )
 
@@ -389,4 +391,214 @@ func TestFacadeIntegrationsGoogleWebhooksLinkPreviewAndConnector(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestFacadeIntegrationsGoogleServiceHostsAndOverride(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+	f := newIntegrationsFacade(d)
+	if err := f.setSecret("google:token", "gtok-test"); err != nil {
+		t.Fatalf("setSecret: %v", err)
+	}
+
+	// Default production hosts when no custom BaseURL is configured.
+	docsClient, err := f.newGoogleServiceClient(ctx, googleDocsBaseURL)
+	if err != nil {
+		t.Fatalf("newGoogleServiceClient(docs): %v", err)
+	}
+	if docsClient.BaseURL() != "https://docs.googleapis.com" {
+		t.Fatalf("docs base URL = %q, want https://docs.googleapis.com", docsClient.BaseURL())
+	}
+	sheetsClient, err := f.newGoogleServiceClient(ctx, googleSheetsBaseURL)
+	if err != nil {
+		t.Fatalf("newGoogleServiceClient(sheets): %v", err)
+	}
+	if sheetsClient.BaseURL() != "https://sheets.googleapis.com" {
+		t.Fatalf("sheets base URL = %q, want https://sheets.googleapis.com", sheetsClient.BaseURL())
+	}
+	contactsClient, err := f.newGoogleServiceClient(ctx, googleContactsBaseURL)
+	if err != nil {
+		t.Fatalf("newGoogleServiceClient(contacts): %v", err)
+	}
+	if contactsClient.BaseURL() != "https://people.googleapis.com" {
+		t.Fatalf("contacts base URL = %q, want https://people.googleapis.com", contactsClient.BaseURL())
+	}
+	_, coreClient, err := f.newGoogleClient(ctx)
+	if err != nil {
+		t.Fatalf("newGoogleClient: %v", err)
+	}
+	if coreClient.BaseURL() != "https://www.googleapis.com" {
+		t.Fatalf("core google base URL = %q, want https://www.googleapis.com", coreClient.BaseURL())
+	}
+
+	// Mock httptest.Server override is honored across contacts, docs, sheets, and docs.comment.
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	if err := f.saveJSONSetting(ctx, settingKeyGoogle, googleConfig{Connected: true, BaseURL: srv.URL}); err != nil {
+		t.Fatalf("saveJSONSetting: %v", err)
+	}
+	si := mustIntegrationOK(t, ctx, d, "google.signIn.start", map[string]any{"scopes": []string{"drive"}})
+	mustIntegrationOK(t, ctx, d, "google.finishSignIn", map[string]any{
+		"token":   "gtok-test",
+		"state":   si["state"].(string),
+		"account": "alice@example.com",
+	})
+
+	mustIntegrationOK(t, ctx, d, "google.contacts.find", map[string]any{"query": "alice"})
+	mustIntegrationOK(t, ctx, d, "google.docs.create", map[string]any{"title": "Spec"})
+	mustIntegrationOK(t, ctx, d, "google.docs.read", map[string]any{"documentId": "doc1"})
+	mustIntegrationOK(t, ctx, d, "google.docs.comment", map[string]any{"documentId": "doc1", "content": "LGTM"})
+	mustIntegrationOK(t, ctx, d, "google.sheets.create", map[string]any{"title": "Budget"})
+	mustIntegrationOK(t, ctx, d, "google.sheets.read", map[string]any{"spreadsheetId": "sh1", "range": "A1:B2"})
+
+	wantPaths := map[string]bool{
+		"GET /v1/people:searchContacts":         true,
+		"POST /v1/documents":                    true,
+		"GET /v1/documents/doc1":                true,
+		"POST /drive/v3/files/doc1/comments":    true,
+		"POST /v4/spreadsheets":                 true,
+		"GET /v4/spreadsheets/sh1/values/A1:B2": true,
+	}
+	mu.Lock()
+	gotPaths := make(map[string]bool, len(paths))
+	for _, p := range paths {
+		gotPaths[p] = true
+	}
+	mu.Unlock()
+	for wp := range wantPaths {
+		if !gotPaths[wp] {
+			t.Fatalf("expected request %q, got %v", wp, paths)
+		}
+	}
+}
+
+func TestFacadeIntegrationsJiraBasicAuthVsBearerJWT(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+
+	var mu sync.Mutex
+	var gotAuth []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotAuth = append(gotAuth, r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"accountId":"a1","displayName":"Bob"}`))
+	}))
+	defer srv.Close()
+
+	// 1. Email + API token -> Basic auth.
+	mustIntegrationOK(t, ctx, d, "jira.connect", map[string]any{
+		"token":   "ATATT3x_api_token_123",
+		"baseUrl": srv.URL,
+		"email":   "bob@example.com",
+	})
+	mustIntegrationOK(t, ctx, d, "jira.testConnection", nil)
+
+	wantBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("bob@example.com:ATATT3x_api_token_123"))
+	mu.Lock()
+	if len(gotAuth) == 0 || gotAuth[0] != wantBasic {
+		mu.Unlock()
+		t.Fatalf("expected Jira Basic auth %q, got %v", wantBasic, gotAuth)
+	}
+	gotAuth = nil
+	mu.Unlock()
+
+	// 2. Email + OAuth JWT -> stays Bearer.
+	fakeJWT := "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1MSJ9.sig123"
+	mustIntegrationOK(t, ctx, d, "jira.connect", map[string]any{
+		"token":   fakeJWT,
+		"baseUrl": srv.URL,
+		"email":   "bob@example.com",
+	})
+	mustIntegrationOK(t, ctx, d, "jira.testConnection", nil)
+
+	wantBearer := "Bearer " + fakeJWT
+	mu.Lock()
+	if len(gotAuth) == 0 || gotAuth[0] != wantBearer {
+		mu.Unlock()
+		t.Fatalf("expected Jira OAuth JWT Bearer auth %q, got %v", wantBearer, gotAuth)
+	}
+	mu.Unlock()
+}
+
+func TestFacadeIntegrationsGitHubCLIFallbackAndHostedReviewBaseURLs(t *testing.T) {
+	ctx, d := newTestIntegrationsDaemon(t)
+
+	// Fake `gh` binary on PATH verifies ghCLITokenFallback works.
+	binDir := t.TempDir()
+	fakeGH := filepath.Join(binDir, "gh")
+	if err := os.WriteFile(fakeGH, []byte("#!/bin/sh\necho gho_fake_cli_token_xyz\n"), 0o755); err != nil {
+		t.Fatalf("write fake gh: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	tok, err := ghCLITokenFallback(ctx)
+	if err != nil {
+		t.Fatalf("ghCLITokenFallback: %v", err)
+	}
+	if tok != "gho_fake_cli_token_xyz" {
+		t.Fatalf("got token %q, want gho_fake_cli_token_xyz", tok)
+	}
+
+	// Verify newGitHubClient uses ghCLITokenFallback when configured and keyring is empty.
+	f := newIntegrationsFacade(d)
+	f.ghCLITokenFallback = ghCLITokenFallback
+	gc, _, err := f.newGitHubClient(ctx)
+	if err != nil {
+		t.Fatalf("newGitHubClient with CLI fallback: %v", err)
+	}
+	if gc == nil {
+		t.Fatal("expected non-nil GitHub client from CLI fallback")
+	}
+
+	// Verify hostedReview respects configured gitea/azuredevops base URLs.
+	var gtHit, azHit bool
+	gtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gtHit = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer gtSrv.Close()
+	azSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		azHit = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"value":[]}`))
+	}))
+	defer azSrv.Close()
+
+	if err := f.saveJSONSetting(ctx, settingKeyGiteaBaseURL, gtSrv.URL); err != nil {
+		t.Fatalf("save gitea baseUrl: %v", err)
+	}
+	if err := f.saveJSONSetting(ctx, settingKeyAzureDevOpsBaseURL, azSrv.URL); err != nil {
+		t.Fatalf("save azuredevops baseUrl: %v", err)
+	}
+	svc := f.newHostedReviewService(ctx)
+	_, _ = svc.LookupBranchPR(ctx, "gitea-scope", integrations.RepoRef{Host: "gitea.com", Owner: "org", Repo: "repo"}, "feat/a", true)
+	_, _ = svc.LookupBranchPR(ctx, "az-scope", integrations.RepoRef{Host: "dev.azure.com", Owner: "org", Project: "proj", Repo: "repo"}, "feat/a", true)
+	if !gtHit {
+		t.Fatal("expected hostedReview gitea call to hit configured base URL")
+	}
+	if !azHit {
+		t.Fatal("expected hostedReview azuredevops call to hit configured base URL")
+	}
+
+	// Verify cleanup runs cleanly without panic.
+	f.mu.Lock()
+	f.jiraSummaries["ENG-1"] = "cached"
+	f.mu.Unlock()
+	f.close()
+	f.mu.Lock()
+	if len(f.jiraSummaries) != 0 {
+		f.mu.Unlock()
+		t.Fatal("expected f.close() to clear cached jiraSummaries")
+	}
+	f.mu.Unlock()
 }

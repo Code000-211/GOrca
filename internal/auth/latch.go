@@ -305,3 +305,16 @@ func (l *HostLatch) AcceptRxCounter(peerID string, seq uint64) error {
 	l.mu.Unlock()
 	return sess.AcceptRxSeq(seq)
 }
+
+// RemoveRxPeer removes the ephemeral per-session inbound replay tracker for
+// peerKey. It is a safe no-op when peerKey is empty or absent, and never
+// modifies the persistent monotonic E2EE v2 latch set (preserving
+// v2_latch_monotonic).
+func (l *HostLatch) RemoveRxPeer(peerKey string) {
+	if l == nil || peerKey == "" {
+		return
+	}
+	l.mu.Lock()
+	delete(l.rxPeers, peerKey)
+	l.mu.Unlock()
+}

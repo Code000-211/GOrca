@@ -32,6 +32,7 @@ const (
 	providerSessionCookieAct = "session-cookie"
 	orcaAccountLoginID       = "orca-account"
 	vaultEnabledSettingKey   = "aiVault.searchEnabled"
+	chatAuthStateSettingKey  = "chat_auth.state"
 	defaultOfferTTL          = 5 * time.Minute
 )
 
@@ -39,6 +40,18 @@ var (
 	chatAuthStatesMu sync.Mutex
 	chatAuthStates   = make(map[*Daemon]*chatAuthFacadeState)
 )
+
+type chatAuthPersistedState struct {
+	Orca             chatAuthOrcaAccountState           `json:"orca"`
+	AccountNames     map[string]string                  `json:"accountNames,omitempty"`
+	ArtifactOverlays map[string]chatAuthArtifactOverlay `json:"artifactOverlays,omitempty"`
+}
+
+func deleteChatAuthState(d *Daemon) {
+	chatAuthStatesMu.Lock()
+	delete(chatAuthStates, d)
+	chatAuthStatesMu.Unlock()
+}
 
 type chatAuthSignInFlow struct {
 	ID         string    `json:"flowId"`
@@ -126,7 +139,8 @@ type chatAuthSubRecord struct {
 // held while calling d.mu, d.accounts, d.authManager, d.store, d.vault,
 // d.journal, d.artifacts, d.wsServer, or d.events.
 type chatAuthFacadeState struct {
-	mu sync.Mutex
+	mu       sync.Mutex
+	hydrated bool
 
 	// nativeChat & subscriptions
 	subs map[string]chatAuthSubRecord
@@ -167,8 +181,8 @@ type chatAuthFacadeState struct {
 
 func (d *Daemon) chatAuthState() *chatAuthFacadeState {
 	chatAuthStatesMu.Lock()
-	defer chatAuthStatesMu.Unlock()
 	st, ok := chatAuthStates[d]
+	created := false
 	if !ok {
 		var kr auth.Keyring
 		if d.cfg.UseMemoryKeyring {
@@ -196,8 +210,93 @@ func (d *Daemon) chatAuthState() *chatAuthFacadeState {
 			devices:            make(map[string]*chatAuthPairedDeviceRecord),
 		}
 		chatAuthStates[d] = st
+		created = true
 	}
+	chatAuthStatesMu.Unlock()
+	if created {
+		d.AddCleanup(func() { deleteChatAuthState(d) })
+	}
+	d.hydrateChatAuthState(st)
 	return st
+}
+
+func (d *Daemon) hydrateChatAuthState(st *chatAuthFacadeState) {
+	st.mu.Lock()
+	already := st.hydrated
+	st.mu.Unlock()
+	if already {
+		return
+	}
+	stStore := d.getStore()
+	if stStore == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	rec, ok, err := stStore.GetSetting(rctx, chatAuthStateSettingKey)
+	cancel()
+	if err != nil {
+		return
+	}
+	var saved chatAuthPersistedState
+	if ok && strings.TrimSpace(rec.ValueJSON) != "" {
+		_ = json.Unmarshal([]byte(rec.ValueJSON), &saved)
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.hydrated {
+		return
+	}
+	st.hydrated = true
+	if !st.orca.SignedIn && st.orca.Generation == 0 && st.orca.PendingFlowID == "" {
+		if saved.Orca.SignedIn || saved.Orca.Generation > 0 || saved.Orca.PendingFlowID != "" || saved.Orca.OrgID != "" {
+			cp := saved.Orca
+			cp.Orgs = slices.Clone(saved.Orca.Orgs)
+			st.orca = cp
+		}
+	}
+	for k, v := range saved.AccountNames {
+		if _, exists := st.accountNames[k]; !exists {
+			st.accountNames[k] = v
+		}
+	}
+	for k, v := range saved.ArtifactOverlays {
+		if _, exists := st.artifactOverlays[k]; !exists {
+			st.artifactOverlays[k] = v
+		}
+	}
+}
+
+func (d *Daemon) persistChatAuthState(ctx context.Context) error {
+	stStore := d.getStore()
+	if stStore == nil {
+		return nil
+	}
+	st := d.chatAuthState()
+	st.mu.Lock()
+	snap := chatAuthPersistedState{
+		Orca:             st.orca,
+		AccountNames:     make(map[string]string, len(st.accountNames)),
+		ArtifactOverlays: make(map[string]chatAuthArtifactOverlay, len(st.artifactOverlays)),
+	}
+	snap.Orca.Orgs = slices.Clone(st.orca.Orgs)
+	for k, v := range st.accountNames {
+		snap.AccountNames[k] = v
+	}
+	for k, v := range st.artifactOverlays {
+		snap.ArtifactOverlays[k] = v
+	}
+	st.mu.Unlock()
+
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return stStore.SetSetting(wctx, chatAuthStateSettingKey, string(data))
 }
 
 func (d *Daemon) getSpeechModelCache() (*chat.SpeechModelCache, error) {
@@ -360,7 +459,7 @@ func (d *Daemon) registerChatAuthDomainFacades(r *rpc.Router) {
 // ---------------------------------------------------------------------------
 
 func (d *Daemon) registerNativeChatFacades(r *rpc.Router) {
-	r.Register("nativeChat.readSession", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("nativeChat.readSession", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID  string `json:"sessionId"`
 			AfterSeq   uint64 `json:"afterSeq"`
@@ -388,6 +487,28 @@ func (d *Daemon) registerNativeChatFacades(r *rpc.Router) {
 		})
 		if err != nil {
 			return nil, err
+		}
+		if d.vault != nil {
+			_ = d.vault.UpsertSession(ctx, chat.VaultSessionDoc{
+				SessionID:  sess.ID,
+				Title:      sess.Title,
+				WorktreeID: sess.WorktreeID,
+				Agent:      sess.Agent,
+				UpdatedAt:  sess.UpdatedAt,
+			})
+			for _, ev := range events {
+				if ev.Kind == chat.EventMessage && strings.TrimSpace(ev.Content) != "" {
+					_, _ = d.vault.IndexMessage(ctx, chat.VaultMessageDoc{
+						SessionID:  sess.ID,
+						Seq:        ev.Seq,
+						Role:       string(ev.Role),
+						Content:    ev.Content,
+						WorktreeID: sess.WorktreeID,
+						Agent:      sess.Agent,
+						Timestamp:  ev.Timestamp,
+					})
+				}
+			}
 		}
 		return map[string]any{"session": sess, "events": events}, nil
 	})
@@ -908,7 +1029,45 @@ func (d *Daemon) persistArtifactOverlay(ctx context.Context, id string, ov chatA
 	st.mu.Lock()
 	st.artifactOverlays[id] = ov
 	st.mu.Unlock()
+	_ = d.persistChatAuthState(ctx)
 	return nil
+}
+
+func (d *Daemon) indexArtifactInVault(ctx context.Context, rec chat.ArtifactShareRecord, content []byte) {
+	if d.vault == nil {
+		return
+	}
+	if d.store != nil && d.store.NeedsReconciliation() {
+		return
+	}
+	mime := strings.ToLower(strings.TrimSpace(rec.MimeType))
+	textLike := mime == "" || strings.HasPrefix(mime, "text/") || strings.Contains(mime, "json") || strings.Contains(mime, "markdown") || strings.Contains(mime, "xml")
+	body := ""
+	if textLike && len(content) > 0 {
+		const maxIndexedBytes = 64 << 10
+		if len(content) > maxIndexedBytes {
+			content = content[:maxIndexedBytes]
+		}
+		body = string(content)
+	}
+	combined := strings.TrimSpace(strings.Join([]string{rec.Title, rec.Filename, body}, "\n"))
+	sessionID := "artifact:" + rec.ID
+	_ = d.vault.UpsertSession(ctx, chat.VaultSessionDoc{
+		SessionID: sessionID,
+		Title:     chatAuthFirstNonEmpty(rec.Title, rec.Filename, rec.ID),
+		Agent:     "artifact",
+		UpdatedAt: time.Now().UTC(),
+	})
+	if combined != "" {
+		_, _ = d.vault.IndexMessage(ctx, chat.VaultMessageDoc{
+			SessionID: sessionID,
+			Seq:       1,
+			Role:      "artifact",
+			Content:   combined,
+			Agent:     "artifact",
+			Timestamp: time.Now().UTC(),
+		})
+	}
 }
 
 func (d *Daemon) registerArtifactsFacades(r *rpc.Router) {
@@ -966,6 +1125,7 @@ func (d *Daemon) registerArtifactsFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
+		d.indexArtifactInVault(ctx, rec, data)
 		return rec, nil
 	})
 
@@ -1032,10 +1192,10 @@ func (d *Daemon) registerArtifactsFacades(r *rpc.Router) {
 
 	r.Register("artifacts.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID       string `json:"id"`
-			Title    string `json:"title"`
-			Filename string `json:"filename"`
-			MimeType string `json:"mimeType"`
+			ID       string  `json:"id"`
+			Title    string  `json:"title"`
+			Filename string  `json:"filename"`
+			MimeType string  `json:"mimeType"`
 			Content  *string `json:"content"`
 		}
 		if err := decodeParams(params, &p); err != nil {
@@ -1080,7 +1240,11 @@ func (d *Daemon) registerArtifactsFacades(r *rpc.Router) {
 		if err := d.persistArtifactOverlay(ctx, p.ID, ov); err != nil {
 			return nil, err
 		}
-		return d.applyArtifactOverlay(rec, ov), nil
+		updated := d.applyArtifactOverlay(rec, ov)
+		if p.Content != nil {
+			d.indexArtifactInVault(ctx, updated, []byte(*p.Content))
+		}
+		return updated, nil
 	})
 
 	r.Register("artifacts.delete", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1112,6 +1276,9 @@ func (d *Daemon) registerArtifactsFacades(r *rpc.Router) {
 		if err := d.persistArtifactOverlay(ctx, p.ID, ov); err != nil {
 			return nil, err
 		}
+		if d.vault != nil {
+			_ = d.vault.DeleteSession(ctx, "artifact:"+p.ID)
+		}
 		return map[string]any{"ok": true, "id": p.ID, "deleted": true}, nil
 	})
 
@@ -1142,7 +1309,8 @@ func (d *Daemon) registerArtifactsFacades(r *rpc.Router) {
 		return map[string]any{
 			"available":       true,
 			"wsPort":          d.WSPort(),
-			"relayConfigured": d.cloudRelay != nil,
+			"relayConfigured": d.cfg.RelayBaseURL != "" && !d.cfg.DisableRelay,
+			"relayConnected":  d.RelayConnected(),
 			"count":           len(active),
 		}, nil
 	})
@@ -1562,6 +1730,7 @@ func (d *Daemon) renameAccount(provider auth.AccountProvider, accountID, display
 	st.mu.Lock()
 	st.accountNames[chatAuthAcctMetaKey(provider, accountID)] = displayName
 	st.mu.Unlock()
+	_ = d.persistChatAuthState(context.Background())
 	recs[idx].DisplayName = displayName
 	return recs[idx], nil
 }
@@ -2765,6 +2934,7 @@ func (d *Daemon) registerOrcaAccountFacades(r *rpc.Router) {
 			st.orca.Orgs = append(st.orca.Orgs, p.OrgID)
 		}
 		st.mu.Unlock()
+		_ = d.persistChatAuthState(context.Background())
 		d.chatAuthPublishEvent("orcaAccount.changed", map[string]any{"orgId": p.OrgID})
 		return map[string]any{"ok": true, "orgId": p.OrgID}, nil
 	})
@@ -2779,6 +2949,7 @@ func (d *Daemon) registerOrcaAccountFacades(r *rpc.Router) {
 		st.orca.PendingFlowID = flow.ID
 		st.orca.Generation = flow.Generation
 		st.mu.Unlock()
+		_ = d.persistChatAuthState(ctx)
 		return flow, nil
 	})
 
@@ -2825,6 +2996,7 @@ func (d *Daemon) registerOrcaAccountFacades(r *rpc.Router) {
 		}
 		snap := st.orca
 		st.mu.Unlock()
+		_ = d.persistChatAuthState(context.Background())
 		d.chatAuthPublishEvent("orcaAccount.changed", map[string]any{"signedIn": snap.SignedIn, "orgId": snap.OrgID})
 		return map[string]any{
 			"flowId":     flow.ID,
@@ -2870,6 +3042,7 @@ func (d *Daemon) registerOrcaAccountFacades(r *rpc.Router) {
 		}
 		st.orca.PendingFlowID = ""
 		st.mu.Unlock()
+		_ = d.persistChatAuthState(context.Background())
 		if flowID != "" {
 			if err := d.cancelSignInFlow(flowID, orcaAccountLoginID); err != nil {
 				return nil, err
@@ -2886,6 +3059,7 @@ func (d *Daemon) registerOrcaAccountFacades(r *rpc.Router) {
 		st.mu.Lock()
 		st.orca = chatAuthOrcaAccountState{Generation: st.orca.Generation + 1}
 		st.mu.Unlock()
+		_ = d.persistChatAuthState(context.Background())
 		d.chatAuthPublishEvent("orcaAccount.changed", map[string]any{"signedIn": false})
 		return map[string]any{"ok": true, "signedIn": false}, nil
 	})
@@ -2987,6 +3161,7 @@ func (d *Daemon) createPairingOffer(kind, desktopID string, delegated bool, ttlS
 	q := url.Values{}
 	q.Set("offer", offerID)
 	q.Set("code", code)
+	q.Set("ticket", ticket)
 	q.Set("host", d.cfg.BindHost)
 	port := d.WSPort()
 	if port == 0 {
@@ -3044,11 +3219,64 @@ func (d *Daemon) createPairingOffer(kind, desktopID string, delegated bool, ttlS
 	}, nil
 }
 
+func (d *Daemon) mergedPairedDevices() []chatAuthPairedDeviceRecord {
+	st := d.chatAuthState()
+	st.mu.Lock()
+	byID := make(map[string]chatAuthPairedDeviceRecord, len(st.devices))
+	for id, dev := range st.devices {
+		byID[id] = *dev
+	}
+	st.mu.Unlock()
+
+	for _, rec := range d.ListPairedDevices() {
+		if existing, ok := byID[rec.DeviceID]; ok {
+			if existing.Scope == "" {
+				existing.Scope = string(rec.Scope)
+			}
+			if rec.Scope == rpc.CallerScopeMobile {
+				existing.DelegatedMobile = true
+			}
+			if rec.Revoked {
+				existing.Revoked = true
+			}
+			byID[rec.DeviceID] = existing
+			continue
+		}
+		kind := "desktop"
+		delegated := false
+		if rec.Scope == rpc.CallerScopeMobile {
+			kind = "mobile"
+			delegated = true
+		}
+		createdAt := time.UnixMilli(rec.CreatedAt).UTC()
+		byID[rec.DeviceID] = chatAuthPairedDeviceRecord{
+			DeviceID:        rec.DeviceID,
+			Name:            rec.DeviceID,
+			Kind:            kind,
+			Scope:           string(rec.Scope),
+			DelegatedMobile: delegated,
+			Revoked:         rec.Revoked,
+			CreatedAt:       createdAt,
+			LastSeenAt:      createdAt,
+		}
+	}
+
+	out := make([]chatAuthPairedDeviceRecord, 0, len(byID))
+	for _, dev := range byID {
+		if d.authManager != nil && d.authManager.IsPairingRevoked(dev.DeviceID) {
+			dev.Revoked = true
+		}
+		out = append(out, dev)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DeviceID < out[j].DeviceID })
+	return out
+}
+
 func (d *Daemon) revokeDeviceByID(deviceID string) (int, error) {
 	if strings.TrimSpace(deviceID) == "" {
 		return 0, fmt.Errorf("%w: deviceId is required", contracts.ErrInvalidParams)
 	}
-	if err := d.authManager.RevokePairing(deviceID); err != nil {
+	if err := d.RevokePairedDeviceToken(deviceID); err != nil {
 		return 0, err
 	}
 	st := d.chatAuthState()
@@ -3058,9 +3286,6 @@ func (d *Daemon) revokeDeviceByID(deviceID string) (int, error) {
 	}
 	st.mu.Unlock()
 	closed := 0
-	if d.wsServer != nil {
-		closed = d.wsServer.RevokeDevice(deviceID)
-	}
 	d.chatAuthPublishEvent("pairing.revoked", map[string]any{"deviceId": deviceID, "socketsClosed": closed})
 	return closed, nil
 }
@@ -3124,6 +3349,13 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
+		scope := rpc.CallerScopePaired
+		if delegated || kind == "mobile" || kind == "delegated-mobile" {
+			scope = rpc.CallerScopeMobile
+		}
+		if err := d.RegisterPairedDeviceToken(deviceID, tok, scope); err != nil {
+			return nil, err
+		}
 		now := time.Now().UTC()
 		name := p.Name
 		if name == "" {
@@ -3134,7 +3366,7 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 			DesktopID:       desktopID,
 			Name:            name,
 			Kind:            kind,
-			Scope:           string(rpc.CallerScopePaired),
+			Scope:           string(scope),
 			PublicKey:       p.PublicKey,
 			DelegatedMobile: delegated,
 			CreatedAt:       now,
@@ -3206,19 +3438,7 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 	})
 
 	r.Register("pairing.listDevices", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		st := d.chatAuthState()
-		st.mu.Lock()
-		out := make([]chatAuthPairedDeviceRecord, 0, len(st.devices))
-		for _, dev := range st.devices {
-			cp := *dev
-			if d.authManager.IsPairingRevoked(dev.DeviceID) {
-				cp.Revoked = true
-			}
-			out = append(out, cp)
-		}
-		st.mu.Unlock()
-		sort.Slice(out, func(i, j int) bool { return out[i].DeviceID < out[j].DeviceID })
-		return map[string]any{"devices": out}, nil
+		return map[string]any{"devices": d.mergedPairedDevices()}, nil
 	})
 
 	r.Register("pairing.revokeDevice", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3286,7 +3506,7 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 			"provisioned": true,
 			"hostId":      hostID,
 			"relayUrl":    relayURL,
-			"connected":   d.cloudRelay != nil,
+			"connected":   d.RelayConnected(),
 			"updatedAt":   now.Format(time.RFC3339Nano),
 		}, nil
 	})
@@ -3312,24 +3532,17 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		st := d.chatAuthState()
-		st.mu.Lock()
+		all := d.mergedPairedDevices()
 		out := make([]chatAuthPairedDeviceRecord, 0)
-		for _, dev := range st.devices {
+		for _, dev := range all {
 			if !dev.DelegatedMobile && dev.Kind != "mobile" && dev.Kind != "delegated-mobile" {
 				continue
 			}
 			if p.DesktopID != "" && dev.DesktopID != p.DesktopID {
 				continue
 			}
-			cp := *dev
-			if d.authManager.IsPairingRevoked(dev.DeviceID) {
-				cp.Revoked = true
-			}
-			out = append(out, cp)
+			out = append(out, dev)
 		}
-		st.mu.Unlock()
-		sort.Slice(out, func(i, j int) bool { return out[i].DeviceID < out[j].DeviceID })
 		return map[string]any{"devices": out}, nil
 	})
 
@@ -3370,22 +3583,17 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 		if checkID != "" && d.authManager.IsPairingRevoked(checkID) {
 			return nil, contracts.ErrPairingRevoked
 		}
-		st := d.chatAuthState()
-		st.mu.Lock()
+		all := d.mergedPairedDevices()
 		devices := make([]chatAuthPairedDeviceRecord, 0)
-		for _, dev := range st.devices {
+		for _, dev := range all {
 			if !dev.DelegatedMobile {
 				continue
 			}
 			if p.DesktopID != "" && dev.DesktopID != p.DesktopID {
 				continue
 			}
-			cp := *dev
-			cp.Revoked = cp.Revoked || d.authManager.IsPairingRevoked(dev.DeviceID)
-			devices = append(devices, cp)
+			devices = append(devices, dev)
 		}
-		st.mu.Unlock()
-		sort.Slice(devices, func(i, j int) bool { return devices[i].DeviceID < devices[j].DeviceID })
 		return map[string]any{
 			"synced":    true,
 			"devices":   devices,

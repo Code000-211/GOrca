@@ -142,3 +142,63 @@ func TestStaticAssetsServingTraversalGzipAndSPA(t *testing.T) {
 		t.Fatalf("expected 200 for proxy-prefixed asset, got %d", resp.StatusCode)
 	}
 }
+
+func TestStaticAssetsIndexFallbackAndExtraPages(t *testing.T) {
+	// Case 1: Only index.html (no web-index.html), plus popout.html and space.html.
+	root := t.TempDir()
+	indexBody := "<!doctype html><html><body>fallback-index</body></html>"
+	popoutBody := "<!doctype html><html><body>popout</body></html>"
+	spaceBody := "<!doctype html><html><body>space</body></html>"
+	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte(indexBody), 0o644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "popout.html"), []byte(popoutBody), 0o644); err != nil {
+		t.Fatalf("write popout.html: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "space.html"), []byte(spaceBody), 0o644); err != nil {
+		t.Fatalf("write space.html: %v", err)
+	}
+
+	srv := httptest.NewServer(rpc.NewStaticAssetsHandler(rpc.StaticAssetsOptions{RootDir: root}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{"/", indexBody},
+		{"/index.html", indexBody},
+		{"/workspace/beta/terminal", indexBody},
+		{"/popout.html", popoutBody},
+		{"/proxy/x/popout.html", popoutBody},
+		{"/space.html", spaceBody},
+		{"/proxy/x/space.html", spaceBody},
+	} {
+		resp, err := http.Get(srv.URL + tc.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", tc.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || string(body) != tc.want {
+			t.Fatalf("GET %s: status=%d body=%q want=%q", tc.path, resp.StatusCode, body, tc.want)
+		}
+	}
+
+	// Case 2: Adding web-index.html takes precedence over index.html for /, /index.html, and SPA routes.
+	webIndexBody := "<!doctype html><html><body>web-index</body></html>"
+	if err := os.WriteFile(filepath.Join(root, "web-index.html"), []byte(webIndexBody), 0o644); err != nil {
+		t.Fatalf("write web-index.html: %v", err)
+	}
+	for _, p := range []string{"/", "/index.html", "/workspace/beta"} {
+		resp, err := http.Get(srv.URL + p)
+		if err != nil {
+			t.Fatalf("GET %s: %v", p, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != 200 || string(body) != webIndexBody {
+			t.Fatalf("GET %s with web-index present: status=%d body=%q", p, resp.StatusCode, body)
+		}
+	}
+}

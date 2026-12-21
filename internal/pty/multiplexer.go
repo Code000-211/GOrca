@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/Code000-211/GORCA/internal/contracts"
 )
@@ -19,10 +20,13 @@ var ErrSessionNotFound = errors.New("session_not_found")
 type MultiplexerOption func(*muxConfig)
 
 type muxConfig struct {
-	defaultCapacity uint64
-	spawnerFactory  func(sessionID string) PTYSpawner
-	sink            contracts.EventSink[SessionEvent]
-	explicitAttach  bool
+	defaultCapacity   uint64
+	spawnerFactory    func(sessionID string) PTYSpawner
+	optSpawnerFactory func(sessionID string) OptionsPTYSpawner
+	termGrace         time.Duration
+	sink              contracts.EventSink[SessionEvent]
+	outputCB          func(sessionID string, incarnationID uint64, seq uint64, data []byte)
+	explicitAttach    bool
 }
 
 // WithDefaultCapacity sets the default ring-buffer capacity for spawned sessions.
@@ -41,10 +45,35 @@ func WithSpawnerFactory(fn func(sessionID string) PTYSpawner) MultiplexerOption 
 	}
 }
 
+// WithOptionsSpawnerFactory supplies an OptionsPTYSpawner per session ID.
+func WithOptionsSpawnerFactory(fn func(sessionID string) OptionsPTYSpawner) MultiplexerOption {
+	return func(c *muxConfig) {
+		c.optSpawnerFactory = fn
+	}
+}
+
+// WithMultiplexerTerminationGrace sets the default SIGTERM-to-SIGKILL grace window
+// passed to created sessions.
+func WithMultiplexerTerminationGrace(d time.Duration) MultiplexerOption {
+	return func(c *muxConfig) {
+		if d > 0 {
+			c.termGrace = d
+		}
+	}
+}
+
 // WithMultiplexerEventSink sets the non-blocking EventSink passed to created sessions.
 func WithMultiplexerEventSink(sink contracts.EventSink[SessionEvent]) MultiplexerOption {
 	return func(c *muxConfig) {
 		c.sink = sink
+	}
+}
+
+// WithOutputCallback installs an optional asynchronous callback invoked outside
+// locks whenever new bytes arrive from a real OS PTY or WriteOutput.
+func WithOutputCallback(cb func(sessionID string, incarnationID uint64, seq uint64, data []byte)) MultiplexerOption {
+	return func(c *muxConfig) {
+		c.outputCB = cb
 	}
 }
 
@@ -72,6 +101,7 @@ type Multiplexer struct {
 func NewMultiplexer(opts ...MultiplexerOption) *Multiplexer {
 	cfg := muxConfig{
 		defaultCapacity: DefaultInitialCapacity,
+		termGrace:       DefaultTerminationGrace,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -158,6 +188,18 @@ func parseTeardownRefusal(refusal string) (IdlePtyTeardownRefusal, error) {
 
 // Spawn creates sessionID (incarnation 1) or respawns an exited session (incarnation + 1).
 func (m *Multiplexer) Spawn(ctx context.Context, sessionID string, cols, rows uint16) (uint64, error) {
+	return m.spawnSession(ctx, sessionID, cols, rows, nil)
+}
+
+// SpawnWithOptions creates sessionID (incarnation 1) or respawns an exited session
+// using SpawnOptions. When neither WithOptionsSpawnerFactory nor WithSpawnerFactory
+// is configured, new sessions created via SpawnWithOptions default to NewDynamicExecSpawner().
+func (m *Multiplexer) SpawnWithOptions(ctx context.Context, sessionID string, opts SpawnOptions) (uint64, error) {
+	cp := opts.clone()
+	return m.spawnSession(ctx, sessionID, cp.Cols, cp.Rows, &cp)
+}
+
+func (m *Multiplexer) spawnSession(ctx context.Context, sessionID string, cols, rows uint16, opts *SpawnOptions) (uint64, error) {
 	if sessionID == "" {
 		return 0, fmt.Errorf("%w: empty sessionID", contracts.ErrInvalidParams)
 	}
@@ -168,20 +210,36 @@ func (m *Multiplexer) Spawn(ctx context.Context, sessionID string, cols, rows ui
 	m.mu.Lock()
 	sess, existed := m.sessions[sessionID]
 	if !existed {
-		opts := []SessionOption{
+		sessOpts := []SessionOption{
 			WithCapacity(m.cfg.defaultCapacity),
 			WithInitialSize(int(cols), int(rows)),
+			WithTerminationGrace(m.cfg.termGrace),
 			WithEventSink(m.cfg.sink),
+			WithSessionOutputCallback(m.cfg.outputCB),
+		}
+		if m.cfg.optSpawnerFactory != nil {
+			sessOpts = append(sessOpts, WithOptionsSpawner(m.cfg.optSpawnerFactory(sessionID)))
 		}
 		if m.cfg.spawnerFactory != nil {
-			opts = append(opts, WithSpawner(m.cfg.spawnerFactory(sessionID)))
+			sessOpts = append(sessOpts, WithSpawner(m.cfg.spawnerFactory(sessionID)))
 		}
-		sess = NewSession(sessionID, opts...)
+		if opts != nil && m.cfg.optSpawnerFactory == nil && m.cfg.spawnerFactory == nil {
+			sessOpts = append(sessOpts, WithOptionsSpawner(NewDynamicExecSpawner()))
+		}
+		sess = NewSession(sessionID, sessOpts...)
 		m.sessions[sessionID] = sess
 	}
 	m.mu.Unlock()
 
-	inc, err := sess.Spawn(ctx, cols, rows)
+	var (
+		inc uint64
+		err error
+	)
+	if opts != nil {
+		inc, err = sess.SpawnWithOptions(ctx, *opts)
+	} else {
+		inc, err = sess.Spawn(ctx, cols, rows)
+	}
 	if err != nil && !existed {
 		m.mu.Lock()
 		if m.sessions[sessionID] == sess {
@@ -216,6 +274,15 @@ func (m *Multiplexer) WriteOutput(sessionID string, incarnationID uint64, data [
 		return err
 	}
 	return sess.WriteOutput(incarnationID, data)
+}
+
+// ClearBuffer discards unread buffered output bytes cleanly for sessionID.
+func (m *Multiplexer) ClearBuffer(sessionID string, incarnationID uint64) error {
+	sess, err := m.lookupSession(sessionID)
+	if err != nil {
+		return err
+	}
+	return sess.ClearBuffer(incarnationID)
 }
 
 // AttachStream opens the client stream on sessionID.

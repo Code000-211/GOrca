@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Code000-211/GORCA/internal/auth"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/rpc"
 )
@@ -296,4 +297,149 @@ func TestFacadeBotsAutoConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestFacadeBotsAutoTelegramAndLarkRetentionAndCleanup(t *testing.T) {
+	d, _ := newFacadeBotsAutoTestDaemon(t)
+	ctx := context.Background()
+
+	st := newBotsAutoStateForDaemon(d)
+	d.registerBotsAutoCleanup(st)
+	r := rpc.NewRouter(rpc.RouterOptions{RuntimeID: "rt-ret", SourceID: "src-ret", AppVersion: "test"})
+	d.registerBotsMessagingConnectorMethods(r, st)
+
+	// Telegram connectToken retains live adapter and stores secret in keyring.
+	const tgToken = "123456:ABCDEF-live-telegram-token"
+	tgRes := mustCallBotsAutoOK(t, ctx, r, "bots.telegram.connectToken", map[string]any{
+		"botId":    "tg-main",
+		"botToken": tgToken,
+		"username": "orca_bot",
+	})
+	if strings.Contains(tgRes["tokenMasked"].(string), "ABCDEF-live") {
+		t.Fatalf("telegram response leaked token: %+v", tgRes)
+	}
+	st.mu.Lock()
+	tgAdapter := st.telegramAdapters["tg-main"]
+	st.mu.Unlock()
+	if tgAdapter == nil {
+		t.Fatal("expected live telegram adapter to be retained after connectToken")
+	}
+	gotTok, err := st.keyring.Get(botsKeyringService, "telegram:tg-main")
+	if err != nil || gotTok != tgToken {
+		t.Fatalf("expected telegram token in keyring, got %q err=%v", gotTok, err)
+	}
+
+	// Disconnect removes adapter and deletes token from keyring.
+	mustCallBotsAutoOK(t, ctx, r, "bots.telegram.disconnect", map[string]any{"botId": "tg-main"})
+	st.mu.Lock()
+	_, tgStillThere := st.telegramAdapters["tg-main"]
+	st.mu.Unlock()
+	if tgStillThere {
+		t.Fatal("expected telegram adapter removed after disconnect")
+	}
+	if _, err := st.keyring.Get(botsKeyringService, "telegram:tg-main"); err == nil {
+		t.Fatal("expected telegram token deleted from keyring after disconnect")
+	}
+
+	// Reconnect Telegram and connect Lark manual; both stay retained until Daemon.Stop cleanup.
+	mustCallBotsAutoOK(t, ctx, r, "bots.telegram.clearWebhookAndConnect", map[string]any{
+		"botId":    "tg-keep",
+		"botToken": "654321:XYZ-keep-telegram-token",
+	})
+	mustCallBotsAutoOK(t, ctx, r, "bots.lark.connectManual", map[string]any{
+		"botId":     "lark-keep",
+		"appId":     "cli_0123456789abcdef",
+		"appSecret": "lark-super-secret-value",
+		"region":    "lark",
+	})
+	st.mu.Lock()
+	tgCount := len(st.telegramAdapters)
+	larkCount := len(st.larkAdapters)
+	st.mu.Unlock()
+	if tgCount != 1 || larkCount != 1 {
+		t.Fatalf("expected 1 retained telegram and 1 retained lark adapter, got tg=%d lark=%d", tgCount, larkCount)
+	}
+	if sec, err := st.keyring.Get(botsKeyringService, "lark:lark-keep"); err != nil || sec != "lark-super-secret-value" {
+		t.Fatalf("expected lark secret in keyring, got %q err=%v", sec, err)
+	}
+
+	// Stop triggers AddCleanup which closes and clears both adapter maps.
+	if err := d.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	st.mu.Lock()
+	tgAfter := len(st.telegramAdapters)
+	larkAfter := len(st.larkAdapters)
+	st.mu.Unlock()
+	if tgAfter != 0 || larkAfter != 0 {
+		t.Fatalf("expected adapters cleared on Daemon.Stop, got tg=%d lark=%d", tgAfter, larkAfter)
+	}
+}
+
+func TestFacadeBotsAutoGoogleSetupImportHostKeyAndPersistence(t *testing.T) {
+	d, _ := newFacadeBotsAutoTestDaemon(t)
+	ctx := context.Background()
+
+	st1 := newBotsAutoStateForDaemon(d)
+	r1 := rpc.NewRouter(rpc.RouterOptions{RuntimeID: "rt-1", SourceID: "src-1", AppVersion: "test"})
+	d.registerBotsChatMethods(r1, st1)
+	d.registerBotsMemoryOfferShareMethods(r1, st1)
+	d.registerBotsIntegrationConnectorMethods(r1, st1)
+
+	const rawHostKey = "google-host-secret-key-987654"
+	impRes := mustCallBotsAutoOK(t, ctx, r1, "bots.googleSetup.importHostKey", map[string]any{
+		"key": rawHostKey,
+	})
+	if impRes["hasHostKey"] != true {
+		t.Fatalf("expected hasHostKey=true, got %+v", impRes)
+	}
+	impJSON, _ := json.Marshal(impRes)
+	if strings.Contains(string(impJSON), rawHostKey) {
+		t.Fatalf("importHostKey leaked raw key in response: %s", string(impJSON))
+	}
+	storedKey, err := st1.keyring.Get(botsKeyringService, "googleSetup:hostKey")
+	if err != nil || storedKey != rawHostKey {
+		t.Fatalf("expected imported host key in keyring, got %q err=%v", storedKey, err)
+	}
+
+	// Verify read never leaks the secret either.
+	readRes := mustCallBotsAutoOK(t, ctx, r1, "bots.googleSetup.read", nil)
+	readJSON, _ := json.Marshal(readRes)
+	if strings.Contains(string(readJSON), rawHostKey) {
+		t.Fatalf("googleSetup.read leaked raw key: %s", string(readJSON))
+	}
+
+	// Persist chat + offer metadata to SQLite and verify no raw secrets in DB JSON.
+	mustCallBotsAutoOK(t, ctx, r1, "bots.chat.open", map[string]any{"id": "chat-persist-1", "botId": "b1", "title": "Persisted Chat"})
+	mustCallBotsAutoOK(t, ctx, r1, "bots.offer.create", map[string]any{"id": "offer-persist-1", "botId": "b1", "kind": "approval"})
+
+	rec, ok, err := d.store.GetSetting(ctx, botsAutoStateKey)
+	if err != nil || !ok {
+		t.Fatalf("expected %s persisted in SQLite, ok=%v err=%v", botsAutoStateKey, ok, err)
+	}
+	if strings.Contains(rec.ValueJSON, rawHostKey) {
+		t.Fatalf("raw host key must NEVER be persisted in SQLite: %s", rec.ValueJSON)
+	}
+
+	// Simulate daemon restart by building a brand-new botsAutoState over the same store.
+	st2 := newBotsAutoStateForDaemon(d)
+	r2 := rpc.NewRouter(rpc.RouterOptions{RuntimeID: "rt-2", SourceID: "src-2", AppVersion: "test"})
+	d.registerBotsChatMethods(r2, st2)
+	d.registerBotsMemoryOfferShareMethods(r2, st2)
+	d.registerBotsIntegrationConnectorMethods(r2, st2)
+
+	chatsRes := mustCallBotsAutoOK(t, ctx, r2, "bots.chats", map[string]any{"botId": "b1"})
+	chatsList := chatsRes["chats"].([]any)
+	if len(chatsList) != 1 || chatsList[0].(map[string]any)["title"] != "Persisted Chat" {
+		t.Fatalf("expected persisted chat hydrated on fresh state, got %+v", chatsRes)
+	}
+	offerRes := mustCallBotsAutoOK(t, ctx, r2, "bots.offer.lookup", map[string]any{"id": "offer-persist-1"})
+	if offerRes["kind"] != "approval" {
+		t.Fatalf("expected persisted offer hydrated on fresh state, got %+v", offerRes)
+	}
+	gsRes := mustCallBotsAutoOK(t, ctx, r2, "bots.googleSetup.read", nil)
+	if gsRes["hasHostKey"] != true {
+		t.Fatalf("expected googleSetup.hasHostKey hydrated on fresh state, got %+v", gsRes)
+	}
+	_ = auth.ErrSecretNotFound
 }

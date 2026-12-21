@@ -17,13 +17,19 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Code000-211/GORCA/internal/agent/approvals"
@@ -82,20 +88,51 @@ type HealthReport struct {
 	DroppedEvents       uint64         `json:"droppedEvents"`
 }
 
+const (
+	pairedDevicesSettingKey       = "auth.paired_devices.v1"
+	instanceLockHeartbeatInterval = 60 * time.Second
+	botSchedulerTickInterval      = 15 * time.Second
+)
+
+// PairedDeviceRecord stores secret-free paired-device metadata persisted in SQLite.
+// TokenSHA256Hex holds only the hex-encoded SHA-256 digest of the device token.
+type PairedDeviceRecord struct {
+	DeviceID       string          `json:"deviceId"`
+	TokenSHA256Hex string          `json:"tokenSha256"`
+	Scope          rpc.CallerScope `json:"scope"`
+	CreatedAt      int64           `json:"createdAt"`
+	Revoked        bool            `json:"revoked,omitempty"`
+}
+
+type persistedPairedDevices struct {
+	Version int                  `json:"version"`
+	Devices []PairedDeviceRecord `json:"devices"`
+}
+
 // Daemon owns the full headless orcad process graph.
 //
-// Lock discipline: Daemon.mu sits at contracts.RankDaemon (10). It is NEVER
-// held across blocking network/disk/subprocess calls or subsystem Stop hooks.
+// Lock discipline: stopMu serializes full lifecycle teardown outside Daemon.mu.
+// Daemon.mu sits at contracts.RankDaemon (10) and is NEVER held across blocking
+// network/disk/subprocess calls or subsystem Stop hooks.
 type Daemon struct {
 	cfg       Config
 	lockOrder *LockOrderTracker
 
-	mu        sync.Mutex
-	state     LifecycleState
-	startedAt int64
-	runtimeID string
-	authToken string
-	meta      contracts.RuntimeMetadata
+	// stopMu serializes Stop, ManagedStop, and Start rollback teardown outside mu.
+	stopMu sync.Mutex
+
+	mu         sync.Mutex
+	state      LifecycleState
+	startedAt  int64
+	runtimeID  string
+	authToken  string
+	meta       contracts.RuntimeMetadata
+	liveCtx    context.Context
+	liveCancel context.CancelFunc
+	bgWG       sync.WaitGroup
+
+	cleanupsMu sync.Mutex
+	cleanups   []func()
 
 	// T-03: Instance lock & managed-stop hardlink arbiter.
 	instanceLock *daemonpkg.InstanceLock
@@ -106,9 +143,12 @@ type Daemon struct {
 	wtStore *worktreeStoreAdapter
 
 	// T-10: Auth, single-flight OAuth refresh, E2EE v2 latch & accounts/keyring.
-	authLatch   *auth.HostLatch
-	authManager *auth.Manager
-	accounts    *auth.AccountsService
+	authLatch       *auth.HostLatch
+	authManager     *auth.Manager
+	accounts        *auth.AccountsService
+	pairedPersistMu sync.Mutex
+	pairedMu        sync.Mutex
+	pairedDevices   map[string]PairedDeviceRecord
 
 	// T-12: Multi-window ownership & pane-move fence.
 	ownership         *ownership.OwnershipCore
@@ -126,7 +166,11 @@ type Daemon struct {
 	fsWatcher    *fs.Watcher
 
 	// T-06: PTY multiplexer & handover.
-	ptyMux *pty.Multiplexer
+	ptyMux             *pty.Multiplexer
+	ptyStreamsMu       sync.Mutex
+	ptyStreamBySession map[string]uint32
+	ptySessionByStream map[uint32]string
+	nextPTYStreamID    uint32
 
 	// T-07: Option-C CDP browser pool.
 	browserPool     *browserpool.Pool
@@ -140,17 +184,20 @@ type Daemon struct {
 	orchestrator *orchestration.Coordinator
 
 	// T-11 & T-23: Relay ack cursor, queue, epochs, SSH/VM/portforward & cloud relay.
-	relayCursor  *relay.AckCursor
-	relayQueue   *relay.AckQueue
-	relayEpochs  *relay.EpochTracker
-	hostMgr      *transport.HostManager
-	ephemeralVMs *transport.EphemeralVMManager
-	portForwards *transport.PortForwardManager
-	cloudRelay   *transport.CloudRelayClient
+	relayCursor    *relay.AckCursor
+	relayQueue     *relay.AckQueue
+	relayEpochs    *relay.EpochTracker
+	hostMgr        *transport.HostManager
+	ephemeralVMs   *transport.EphemeralVMManager
+	portForwards   *transport.PortForwardManager
+	cloudRelay     *transport.CloudRelayClient
+	relayConnected atomic.Bool
 
-	// T-16: Agent registry & revisioned pane status store.
+	// T-16: Agent registry, revisioned pane status store & loopback hook server.
 	agentRegistry *registry.Registry
 	agentStatus   *registry.AgentStatusStore
+	hookServer    *registry.HookServer
+	hookToken     string
 
 	// T-21: Consolidated usage/rateLimits, chat journal, artifacts & AI vault search.
 	usage      *chat.UsageService
@@ -174,11 +221,15 @@ type Daemon struct {
 	mcpHost          *mcp.Host
 
 	// T-14: Protocol v3 router, binary mux, Unix NDJSON socket & WS + E2EE v2 server.
-	router       *rpc.Router
-	binaryRouter *rpc.BinaryMuxRouter
-	unixServer   *rpc.UnixServer
-	wsServer     *rpc.WSServer
-	wsKeyPair    rpc.KeyPair
+	router            *rpc.Router
+	binaryRouter      *rpc.BinaryMuxRouter
+	unixServer        *rpc.UnixServer
+	wsServer          *rpc.WSServer
+	wsKeyPair         rpc.KeyPair
+	wsDevicesMu       sync.Mutex
+	wsDevices         map[string]int
+	screencastMu      sync.RWMutex
+	screencastHandler func(connID string, payload []byte) error
 
 	// Non-blocking cross-subsystem event fan-out.
 	events *EventBus
@@ -201,12 +252,16 @@ func New(cfg Config) (*Daemon, error) {
 		return nil, err
 	}
 	return &Daemon{
-		cfg:       cfg,
-		lockOrder: NewLockOrderTracker(cfg.CheckLockOrder),
-		state:     StateStopped,
-		gitCaches: make(map[string]*gitcache.WorktreeCache),
-		ptyIDs:    make(map[string]uint64),
-		clientCaps: make(map[string][]string),
+		cfg:                cfg,
+		lockOrder:          NewLockOrderTracker(cfg.CheckLockOrder),
+		state:              StateStopped,
+		pairedDevices:      make(map[string]PairedDeviceRecord),
+		gitCaches:          make(map[string]*gitcache.WorktreeCache),
+		ptyStreamBySession: make(map[string]uint32),
+		ptySessionByStream: make(map[uint32]string),
+		wsDevices:          make(map[string]int),
+		ptyIDs:             make(map[string]uint64),
+		clientCaps:         make(map[string][]string),
 	}, nil
 }
 
@@ -237,7 +292,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 		releaseDaemon()
 		return fmt.Errorf("%w: daemon cannot start from state %s", contracts.ErrInvalidState, st)
 	}
+	liveCtx, liveCancel := context.WithCancel(context.Background())
 	d.state = StateStarting
+	d.liveCtx = liveCtx
+	d.liveCancel = liveCancel
 	d.mu.Unlock()
 	releaseDaemon()
 
@@ -246,7 +304,12 @@ func (d *Daemon) Start(ctx context.Context) error {
 		if rollback {
 			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = d.stopInternal(stopCtx)
+			d.stopMu.Lock()
+			d.mu.Lock()
+			d.state = StateStopping
+			d.mu.Unlock()
+			_ = d.stopInternalLocked(stopCtx)
+			d.stopMu.Unlock()
 		}
 	}()
 
@@ -267,14 +330,17 @@ func (d *Daemon) Start(ctx context.Context) error {
 			lockOpts.Role = "orcad"
 		}
 	}
-	d.instanceLock = daemonpkg.NewInstanceLock(d.cfg.DataRoot, lockOpts)
-	if err := d.instanceLock.AcquireOrReclaim(ctx, d.cfg.MachineID, os.Getpid()); err != nil {
+	instLock := daemonpkg.NewInstanceLock(d.cfg.DataRoot, lockOpts)
+	if err := instLock.AcquireOrReclaim(ctx, d.cfg.MachineID, os.Getpid()); err != nil {
 		return fmt.Errorf("acquire instance lock: %w", err)
 	}
-	d.stopArbiter = daemonpkg.NewManagedStopArbiter(d.cfg.DataRoot)
-
-	// Event bus (strictly non-blocking reverse-notification boundary).
-	d.events = NewEventBus(d.cfg.EventBusBuffer)
+	arb := daemonpkg.NewManagedStopArbiter(d.cfg.DataRoot)
+	events := NewEventBus(d.cfg.EventBusBuffer)
+	d.mu.Lock()
+	d.instanceLock = instLock
+	d.stopArbiter = arb
+	d.events = events
+	d.mu.Unlock()
 
 	// 2. SQLite WAL store + 3.51.x WAL-reset guard + CutoverJournal + GroupCommitWriter (T-02).
 	dbPath := filepath.Join(d.cfg.DataRoot, "orca.db")
@@ -284,8 +350,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("open sqlite store: %w", err)
 	}
+	d.mu.Lock()
 	d.store = st
 	d.wtStore = newWorktreeStoreAdapter(st)
+	d.mu.Unlock()
 
 	// 3. Auth (T-10), Ownership (T-12), Worktree (T-04), Skill Journal (T-13).
 	latchPath := filepath.Join(d.cfg.DataRoot, "e2ee-v2-latch.json")
@@ -303,6 +371,39 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 	d.accounts = auth.NewAccountsService(kr)
 
+	getSetting := func(key string) (string, bool, error) {
+		cur := d.getStore()
+		if cur == nil {
+			return "", false, nil
+		}
+		rec, ok, err := cur.GetSetting(ctx, key)
+		if err != nil {
+			return "", false, err
+		}
+		if !ok {
+			return "", false, nil
+		}
+		return rec.ValueJSON, true, nil
+	}
+	setSetting := func(key, val string) error {
+		cur := d.getStore()
+		if cur == nil {
+			return nil
+		}
+		wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return cur.SetSetting(wctx, key, val)
+	}
+	if err := d.authManager.WithPersistence(getSetting, setSetting); err != nil {
+		return fmt.Errorf("init auth manager persistence: %w", err)
+	}
+	if err := d.accounts.WithPersistence(getSetting, setSetting); err != nil {
+		return fmt.Errorf("init accounts persistence: %w", err)
+	}
+	if err := d.loadPairedDevices(ctx); err != nil {
+		return fmt.Errorf("load paired devices: %w", err)
+	}
+
 	d.ownership = ownership.NewOwnershipCore()
 	d.ownershipContract = ownership.NewContractCore(d.ownership)
 	d.moveCoord = ownership.NewMoveCoordinator(d.ownership)
@@ -315,7 +416,10 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.reconciler = worktree.NewReconciler(d.worktrees, d.wtStore, worktree.DefaultDiskProbe)
 
 	skillJournalPath := filepath.Join(d.cfg.DataRoot, "skills-journal.json")
-	d.skillJournal = supervision.NewTransactionJournal(skillJournalPath)
+	sj := supervision.NewTransactionJournal(skillJournalPath)
+	d.mu.Lock()
+	d.skillJournal = sj
+	d.mu.Unlock()
 
 	// 4. Crash reconciliation strictly BEFORE opening any IPC or WS listener.
 	if err := d.reconciler.Run(ctx, d.wtStore); err != nil {
@@ -338,9 +442,14 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.gitScheduler = gitSched
 	d.fsWatcher = fs.NewWatcher()
 
-	d.ptyMux = pty.NewMultiplexer(
+	mux := pty.NewMultiplexer(
+		pty.WithDefaultCapacity(1<<20),
 		pty.WithMultiplexerEventSink(EventSink[pty.SessionEvent](d.events, "pty.event")),
+		pty.WithOutputCallback(d.handlePTYOutput),
 	)
+	d.mu.Lock()
+	d.ptyMux = mux
+	d.mu.Unlock()
 
 	d.browserPool = browserpool.NewPool(d.cfg.MaxBrowserPages)
 	d.browserContract = browserpool.NewContractAdapter(d.browserPool)
@@ -357,20 +466,32 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.hostMgr = transport.NewHostManager()
 	d.ephemeralVMs = transport.NewEphemeralVMManager(nil, transport.NewMemoryEphemeralVMStore(), d.authManager)
 	d.portForwards = transport.NewPortForwardManager(nil, transport.NewSavedForwardRegistry())
+	d.relayConnected.Store(false)
 	if !d.cfg.DisableRelay && d.cfg.RelayBaseURL != "" {
-		d.cloudRelay = transport.NewCloudRelayClient(transport.CloudRelayClientOptions{
+		cr := transport.NewCloudRelayClient(transport.CloudRelayClientOptions{
 			AuthManager:  d.authManager,
 			PinnedHostID: d.cfg.RelayHostID,
 			OnDrain: func(msg transport.RelayDrainMessage) {
-				d.events.Publish("relay.drain", msg)
+				d.relayConnected.Store(false)
+				if ev := d.getEvents(); ev != nil {
+					ev.Publish("relay.drain", msg)
+				}
 			},
 			OnIdleStop: func(code int, reason string) {
-				d.events.Publish("relay.idleStop", map[string]any{"code": code, "reason": reason})
+				d.relayConnected.Store(false)
+				if ev := d.getEvents(); ev != nil {
+					ev.Publish("relay.idleStop", map[string]any{"code": code, "reason": reason})
+				}
 			},
 			OnConnOpen: func(msg transport.RelayConnOpenMessage) {
-				d.events.Publish("relay.connOpen", msg)
+				if ev := d.getEvents(); ev != nil {
+					ev.Publish("relay.connOpen", msg)
+				}
 			},
 		})
+		d.mu.Lock()
+		d.cloudRelay = cr
+		d.mu.Unlock()
 	}
 
 	d.agentRegistry = registry.NewRegistry()
@@ -380,6 +501,15 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("init usage service: %w", err)
 	}
+	if err := usageSvc.RegisterScanner(chat.UsageClaude, chat.NewClaudeJSONLScanner("")); err != nil {
+		return fmt.Errorf("register claude usage scanner: %w", err)
+	}
+	if err := usageSvc.RegisterScanner(chat.UsageCodex, chat.NewCodexJSONLScanner("")); err != nil {
+		return fmt.Errorf("register codex usage scanner: %w", err)
+	}
+	if err := usageSvc.HydrateFromStore(ctx); err != nil {
+		return fmt.Errorf("hydrate usage service: %w", err)
+	}
 	d.usage = usageSvc
 	d.rateLimits = chat.NewRateLimitsService(&credentialLookupAdapter{accounts: d.accounts}, nil)
 
@@ -388,12 +518,18 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("init chat journal: %w", err)
 	}
+	if err := journal.HydrateFromStore(ctx); err != nil {
+		return fmt.Errorf("hydrate chat journal: %w", err)
+	}
 	d.journal = journal
 
 	artifactDir := filepath.Join(d.cfg.DataRoot, "artifacts")
 	artifacts, err := chat.NewArtifactService(d.store, artifactDir, nil)
 	if err != nil {
 		return fmt.Errorf("init artifact service: %w", err)
+	}
+	if err := artifacts.HydrateFromStore(ctx); err != nil {
+		return fmt.Errorf("hydrate artifact service: %w", err)
 	}
 	d.artifacts = artifacts
 
@@ -409,10 +545,63 @@ func (d *Daemon) Start(ctx context.Context) error {
 		botsengine.WithStore(d.store),
 		botsengine.WithCoordinator(d.orchestrator),
 		botsengine.WithChangeLedger(d.botChanges),
+		botsengine.WithExecutor(func(_ context.Context, bot botsengine.Bot, input string, tok contracts.DispatchToken) (string, error) {
+			out := fmt.Sprintf("executed bot %s (%s) task=%s epoch=%d", bot.ID, bot.Agent, tok.TaskID, tok.Epoch)
+			if input != "" {
+				out += ": " + input
+			}
+			if ev := d.getEvents(); ev != nil {
+				ev.Publish("bots.taskExecuted", map[string]any{
+					"botId":   bot.ID,
+					"agent":   bot.Agent,
+					"taskId":  tok.TaskID,
+					"epoch":   tok.Epoch,
+					"token":   tok.Token,
+					"input":   input,
+					"output":  out,
+					"ranAtMs": time.Now().UnixMilli(),
+				})
+			}
+			return out, nil
+		}),
 	)
-	d.botScheduler = botsscheduler.New(
+	sched := botsscheduler.New(
 		botsscheduler.WithStore(d.store),
+		botsscheduler.WithRunHandler(func(runCtx context.Context, auto botsscheduler.Automation, epoch uint64) error {
+			taskID := fmt.Sprintf("auto:%s:%d", auto.ID, epoch)
+			var (
+				output string
+				runErr error
+			)
+			if auto.BotID != "" && d.botEngine != nil {
+				if _, getErr := d.botEngine.Get(auto.BotID); getErr == nil {
+					output, runErr = d.botEngine.RunTask(runCtx, auto.BotID, taskID, epoch, auto.Prompt)
+				}
+			}
+			if ev := d.getEvents(); ev != nil {
+				evMsg := ""
+				if runErr != nil {
+					evMsg = runErr.Error()
+				}
+				ev.Publish("automation.run", map[string]any{
+					"automationId": auto.ID,
+					"name":         auto.Name,
+					"botId":        auto.BotID,
+					"trigger":      string(auto.Trigger),
+					"epoch":        epoch,
+					"taskId":       taskID,
+					"output":       output,
+					"success":      runErr == nil,
+					"error":        evMsg,
+					"ranAtMs":      time.Now().UnixMilli(),
+				})
+			}
+			return runErr
+		}),
 	)
+	d.mu.Lock()
+	d.botScheduler = sched
+	d.mu.Unlock()
 
 	d.pluginSupervisor = supervision.NewSupervisor(d.cfg.MaxPluginCrashes)
 	d.pluginSlotPool = supervision.NewWorkerSlotPool(d.cfg.MaxPluginSlots)
@@ -427,7 +616,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 		EventSink: EventSink[mcp.HostEvent](d.events, "mcp.event"),
 	})
 
-	// 6. Generate runtime identity + auth token, build RPC router & register all 1,367 catalog methods.
+	// 6. Generate runtime identity + auth token + hook token, build RPC router & register all 1,367 catalog methods.
 	runtimeID := d.cfg.RuntimeID
 	if runtimeID == "" {
 		runtimeID, err = rpc.GenerateRuntimeID()
@@ -442,9 +631,17 @@ func (d *Daemon) Start(ctx context.Context) error {
 			return fmt.Errorf("generate auth token: %w", err)
 		}
 	}
+	rawHookTok := make([]byte, registry.DefaultHookTokenBytes)
+	if _, err := rand.Read(rawHookTok); err != nil {
+		return fmt.Errorf("generate hook token: %w", err)
+	}
+	hookToken := hex.EncodeToString(rawHookTok)
+	d.mu.Lock()
 	d.runtimeID = runtimeID
 	d.authToken = authToken
+	d.hookToken = hookToken
 	d.startedAt = time.Now().UnixMilli()
+	d.mu.Unlock()
 
 	d.router = rpc.NewRouter(rpc.RouterOptions{
 		RuntimeID:  runtimeID,
@@ -457,18 +654,48 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.binaryRouter = rpc.NewBinaryMuxRouter()
 	d.registerFacades()
 
-	// 7. Start Unix NDJSON socket (0600), optional WebSocket + E2EE v2 listener,
-	//    and atomically write orca-runtime.json (0600).
-	d.unixServer = rpc.NewUnixServer(rpc.UnixServerOptions{
+	// 7. Start loopback agent hook server, Unix NDJSON socket (0600), optional
+	//    WebSocket + E2EE v2 listener, and atomically write orca-runtime.json (0600).
+	hs, err := registry.NewHookServer(registry.HookServerConfig{
+		Token:     hookToken,
+		Registry:  d.agentRegistry,
+		Store:     d.agentStatus,
+		Approvals: d.approvalBook,
+		OnPermission: func(hold *approvals.PermissionHold, payload registry.HookPayload) {
+			if ev := d.getEvents(); ev != nil {
+				ev.Publish("agent.permission", map[string]any{
+					"holdId":    hold.ID(),
+					"paneKey":   payload.PaneKey,
+					"agent":     payload.Agent,
+					"toolName":  payload.ToolName,
+					"sessionId": payload.SessionID,
+				})
+			}
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("init hook server: %w", err)
+	}
+	if err := hs.Start(ctx); err != nil {
+		return fmt.Errorf("start hook server: %w", err)
+	}
+	d.mu.Lock()
+	d.hookServer = hs
+	d.mu.Unlock()
+
+	unixSrv := rpc.NewUnixServer(rpc.UnixServerOptions{
 		SocketPath: d.cfg.SocketPath,
 		RuntimeID:  runtimeID,
 		SourceID:   d.cfg.SourceID,
 		AuthToken:  authToken,
 		Handler:    d.router,
 	})
-	if err := d.unixServer.Start(); err != nil {
+	if err := unixSrv.Start(); err != nil {
 		return fmt.Errorf("start unix rpc server: %w", err)
 	}
+	d.mu.Lock()
+	d.unixServer = unixSrv
+	d.mu.Unlock()
 
 	transports := []contracts.RuntimeTransportMetadata{
 		{Kind: contracts.TransportUnix, Endpoint: d.cfg.SocketPath},
@@ -493,17 +720,22 @@ func (d *Daemon) Start(ctx context.Context) error {
 			BinaryRouter:      d.binaryRouter,
 			StaticRoot:        d.cfg.WebRoot,
 			ResolveDevice:     d.resolveDevice,
+			OnConnectionReady: d.onWSConnectionReady,
+			OnConnectionClose: d.onWSConnectionClose,
 		}
 		if d.cfg.NoPairing {
 			wsOpts.ResolveDevice = func(string) (rpc.DeviceIdentity, bool) { return rpc.DeviceIdentity{}, false }
 		}
-		d.wsServer = rpc.NewWSServer(wsOpts)
-		if err := d.wsServer.Start(); err != nil {
+		wsSrv := rpc.NewWSServer(wsOpts)
+		if err := wsSrv.Start(); err != nil {
 			return fmt.Errorf("start ws rpc server: %w", err)
 		}
+		d.mu.Lock()
+		d.wsServer = wsSrv
+		d.mu.Unlock()
 		transports = append(transports, contracts.RuntimeTransportMetadata{
 			Kind:     contracts.TransportWebSocket,
-			Endpoint: fmt.Sprintf("ws://%s:%d", d.cfg.BindHost, d.wsServer.Port()),
+			Endpoint: fmt.Sprintf("ws://%s:%d", d.cfg.BindHost, wsSrv.Port()),
 		})
 	}
 
@@ -518,9 +750,15 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err := rpc.WriteRuntimeMetadata(d.cfg.DataRoot, meta); err != nil {
 		return fmt.Errorf("write runtime metadata: %w", err)
 	}
-	d.meta = meta
+
+	// Start daemon-lifetime background loops: EventBus push pump, InstanceLock
+	// heartbeat ticker, and bot scheduler ticker.
+	d.startEventPump(liveCtx, runtimeID)
+	d.startLockHeartbeat(liveCtx, instLock)
+	sched.Start(liveCtx, botSchedulerTickInterval)
 
 	d.mu.Lock()
+	d.meta = meta
 	d.state = StateReady
 	d.mu.Unlock()
 
@@ -540,13 +778,16 @@ func (d *Daemon) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop gracefully shuts down all listeners, background workers, subprocesses,
-// browser/PTY resources, flushes GroupCommitWriter, removes owned orca-runtime.json,
-// and releases orcad.lock. Safe to call multiple times.
+// Stop gracefully shuts down all listeners, background workers, cleanups,
+// subprocesses, browser/PTY resources, flushes GroupCommitWriter, removes owned
+// orca-runtime.json, and releases orcad.lock. Safe to call concurrently and repeatedly.
 func (d *Daemon) Stop(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	d.stopMu.Lock()
+	defer d.stopMu.Unlock()
+
 	d.mu.Lock()
 	if d.state == StateStopped {
 		d.mu.Unlock()
@@ -554,48 +795,120 @@ func (d *Daemon) Stop(ctx context.Context) error {
 	}
 	d.state = StateStopping
 	d.mu.Unlock()
-	return d.stopInternal(ctx)
+	return d.stopInternalLocked(ctx)
 }
 
-func (d *Daemon) stopInternal(ctx context.Context) error {
+func (d *Daemon) stopInternalLocked(ctx context.Context) error {
 	var errs []error
 
+	d.mu.Lock()
+	runtimeID := d.runtimeID
+	liveCancel := d.liveCancel
+	d.liveCancel = nil
+	d.liveCtx = nil
+	cr := d.cloudRelay
+	d.cloudRelay = nil
+	d.relayConnected.Store(false)
+	ws := d.wsServer
+	d.wsServer = nil
+	us := d.unixServer
+	d.unixServer = nil
+	hs := d.hookServer
+	d.hookServer = nil
+	d.hookToken = ""
+	sched := d.botScheduler
+	rl := d.rateLimits
+	d.mu.Unlock()
+
 	// 1. Remove orca-runtime.json if we still own it.
-	if d.runtimeID != "" {
-		if _, err := rpc.ClearRuntimeMetadataIfOwned(d.cfg.DataRoot, os.Getpid(), d.runtimeID); err != nil {
+	if runtimeID != "" {
+		if _, err := rpc.ClearRuntimeMetadataIfOwned(d.cfg.DataRoot, os.Getpid(), runtimeID); err != nil {
 			errs = append(errs, fmt.Errorf("clear runtime metadata: %w", err))
 		}
 	}
 
-	// 2. Stop remote/local listeners first so no new RPC calls enter.
-	if d.cloudRelay != nil {
-		if err := d.cloudRelay.Close(); err != nil {
+	// 2. Stop remote/local listeners first so no new RPC or hook calls enter.
+	if cr != nil {
+		if err := cr.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close cloud relay: %w", err))
 		}
-		d.cloudRelay = nil
 	}
-	if d.wsServer != nil {
-		if err := d.wsServer.Stop(ctx); err != nil {
+	if ws != nil {
+		if err := ws.Stop(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("stop ws server: %w", err))
 		}
-		d.wsServer = nil
 	}
-	if d.unixServer != nil {
-		if err := d.unixServer.Stop(ctx); err != nil {
+	if us != nil {
+		if err := us.Stop(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("stop unix server: %w", err))
 		}
-		d.unixServer = nil
+	}
+	if hs != nil {
+		if err := hs.Close(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("close hook server: %w", err))
+		}
 	}
 
-	// 3. Stop pollers and filesystem watchers.
-	if d.rateLimits != nil {
-		d.rateLimits.StopPolling()
+	// 3. Cancel daemon-lifetime context, stop scheduler/pollers, and join background loops.
+	if liveCancel != nil {
+		liveCancel()
 	}
-	if d.fsWatcher != nil {
-		if err := d.fsWatcher.Close(); err != nil {
+	if sched != nil {
+		sched.Stop()
+	}
+	if rl != nil {
+		rl.StopPolling()
+	}
+	d.bgWG.Wait()
+
+	// 4. Invoke registered teardown cleanups in LIFO order outside all locks.
+	d.cleanupsMu.Lock()
+	cleanups := d.cleanups
+	d.cleanups = nil
+	d.cleanupsMu.Unlock()
+	for i := len(cleanups) - 1; i >= 0; i-- {
+		if cleanups[i] != nil {
+			cleanups[i]()
+		}
+	}
+
+	d.wsDevicesMu.Lock()
+	clear(d.wsDevices)
+	d.wsDevicesMu.Unlock()
+
+	d.ptyStreamsMu.Lock()
+	clear(d.ptyStreamBySession)
+	clear(d.ptySessionByStream)
+	d.nextPTYStreamID = 0
+	d.ptyStreamsMu.Unlock()
+
+	d.mu.Lock()
+	fsw := d.fsWatcher
+	d.fsWatcher = nil
+	slotPool := d.pluginSlotPool
+	pb := d.pluginBridge
+	d.pluginBridge = nil
+	mcpH := d.mcpHost
+	d.mcpHost = nil
+	ab := d.approvalBook
+	mux := d.ptyMux
+	d.ptyMux = nil
+	bp := d.browserPool
+	d.browserPool = nil
+	hm := d.hostMgr
+	ev := d.events
+	d.events = nil
+	st := d.store
+	d.store = nil
+	lock := d.instanceLock
+	d.instanceLock = nil
+	d.mu.Unlock()
+
+	// 5. Stop filesystem watcher and drop git caches.
+	if fsw != nil {
+		if err := fsw.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close fs watcher: %w", err))
 		}
-		d.fsWatcher = nil
 	}
 	d.gitCachesMu.Lock()
 	for k := range d.gitCaches {
@@ -603,67 +916,65 @@ func (d *Daemon) stopInternal(ctx context.Context) error {
 	}
 	d.gitCachesMu.Unlock()
 
-	// 4. Drain plugins and MCP subprocesses.
-	if d.pluginSlotPool != nil {
-		d.pluginSlotPool.BeginDrain()
+	// 6. Drain plugins and MCP subprocesses.
+	if slotPool != nil {
+		slotPool.BeginDrain()
 	}
-	if d.pluginBridge != nil {
-		if err := d.pluginBridge.Close(ctx); err != nil {
+	if pb != nil {
+		if err := pb.Close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("close plugin bridge: %w", err))
 		}
-		d.pluginBridge = nil
 	}
-	if d.mcpHost != nil {
-		if err := d.mcpHost.Close(ctx); err != nil {
+	if mcpH != nil {
+		if err := mcpH.Close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("close mcp host: %w", err))
 		}
-		d.mcpHost = nil
 	}
 
-	// 5. Cancel approval holds, quiesce PTYs, close browser pool & SSH hosts.
-	if d.approvalBook != nil {
-		d.approvalBook.CancelAllOnQuit()
+	// 7. Cancel approval holds, quiesce PTYs, close browser pool & SSH hosts.
+	if ab != nil {
+		ab.CancelAllOnQuit()
 	}
-	if d.ptyMux != nil {
-		d.quiescePTYs()
-		if err := d.ptyMux.Close(); err != nil {
+	if mux != nil {
+		d.quiescePTYsWith(mux)
+		if err := mux.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close pty multiplexer: %w", err))
 		}
-		d.ptyMux = nil
 	}
-	if d.browserPool != nil {
-		if err := d.browserPool.Close(); err != nil {
+	if bp != nil {
+		if err := bp.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close browser pool: %w", err))
 		}
-		d.browserPool = nil
 	}
-	if d.hostMgr != nil {
-		d.hostMgr.CloseAll()
-	}
-
-	// 6. Close event fan-out bus.
-	if d.events != nil {
-		d.events.Close()
+	if hm != nil {
+		hm.CloseAll()
 	}
 
-	// 7. Flush GroupCommitWriter and close SQLite WAL store.
-	if d.store != nil {
-		if _, err := d.store.Flush(ctx); err != nil && !errors.Is(err, store.ErrNoPendingBatch) {
+	// 8. Close event fan-out bus.
+	if ev != nil {
+		ev.Close()
+	}
+
+	// 9. Flush GroupCommitWriter and close SQLite WAL store.
+	if st != nil {
+		if _, err := st.Flush(ctx); err != nil && !errors.Is(err, store.ErrNoPendingBatch) {
 			errs = append(errs, fmt.Errorf("flush store: %w", err))
 		}
-		if err := d.store.Close(); err != nil {
+		if err := st.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close store: %w", err))
 		}
-		d.store = nil
 	}
 
-	// 8. Release orcad.lock last.
-	if d.instanceLock != nil {
-		if err := d.instanceLock.Release(); err != nil {
+	// 10. Release orcad.lock last.
+	if lock != nil {
+		if err := lock.Release(); err != nil {
 			errs = append(errs, fmt.Errorf("release instance lock: %w", err))
 		}
-		d.instanceLock = nil
 	}
+
+	d.pairedMu.Lock()
+	clear(d.pairedDevices)
+	d.pairedMu.Unlock()
 
 	d.mu.Lock()
 	d.state = StateStopped
@@ -672,6 +983,13 @@ func (d *Daemon) stopInternal(ctx context.Context) error {
 }
 
 func (d *Daemon) quiescePTYs() {
+	d.quiescePTYsWith(d.getPTYMux())
+}
+
+func (d *Daemon) quiescePTYsWith(mux *pty.Multiplexer) {
+	if mux == nil {
+		return
+	}
 	d.ptyIDsMu.Lock()
 	snapshot := make(map[string]uint64, len(d.ptyIDs))
 	for id, inc := range d.ptyIDs {
@@ -679,30 +997,611 @@ func (d *Daemon) quiescePTYs() {
 	}
 	d.ptyIDsMu.Unlock()
 	for id, inc := range snapshot {
-		_ = d.ptyMux.BeginTermination(id, inc)
+		_ = mux.BeginTermination(id, inc)
 	}
 }
 
+func (d *Daemon) getStore() *store.Store {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.store
+}
+
+func (d *Daemon) getUnixServer() *rpc.UnixServer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.unixServer
+}
+
+func (d *Daemon) getWSServer() *rpc.WSServer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.wsServer
+}
+
+func (d *Daemon) getPTYMux() *pty.Multiplexer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.ptyMux
+}
+
+func (d *Daemon) getEvents() *EventBus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.events
+}
+
+func (d *Daemon) getStopArbiter() *daemonpkg.ManagedStopArbiter {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.stopArbiter
+}
+
+func (d *Daemon) startEventPump(liveCtx context.Context, runtimeID string) {
+	evBus := d.getEvents()
+	if evBus == nil {
+		return
+	}
+	ch, unsub := evBus.Subscribe(512)
+	d.bgWG.Add(1)
+	go func() {
+		defer d.bgWG.Done()
+		defer unsub()
+		for {
+			select {
+			case <-liveCtx.Done():
+				return
+			case ev, ok := <-ch:
+				if !ok {
+					return
+				}
+				if u := d.getUnixServer(); u != nil {
+					u.PushEvent(ev.Topic, ev.Payload)
+				}
+				if ws := d.getWSServer(); ws != nil {
+					d.wsDevicesMu.Lock()
+					devIDs := make([]string, 0, len(d.wsDevices))
+					for id := range d.wsDevices {
+						devIDs = append(devIDs, id)
+					}
+					d.wsDevicesMu.Unlock()
+					if len(devIDs) > 0 {
+						var rawPayload json.RawMessage
+						if ev.Payload != nil {
+							if b, err := json.Marshal(ev.Payload); err == nil {
+								rawPayload = b
+							}
+						}
+						rpcEv := contracts.RPCEvent{
+							Event:     ev.Topic,
+							Payload:   rawPayload,
+							Seq:       ev.Seq,
+							RuntimeID: runtimeID,
+							Timestamp: ev.Timestamp.UnixMilli(),
+						}
+						for _, devID := range devIDs {
+							ws.PushEvent(devID, rpcEv)
+						}
+					}
+				}
+			}
+		}
+	}()
+}
+
+func (d *Daemon) startLockHeartbeat(liveCtx context.Context, lock *daemonpkg.InstanceLock) {
+	if lock == nil {
+		return
+	}
+	d.bgWG.Add(1)
+	go func() {
+		defer d.bgWG.Done()
+		ticker := time.NewTicker(instanceLockHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-liveCtx.Done():
+				return
+			case <-ticker.C:
+				if err := lock.Heartbeat(); err != nil {
+					if ev := d.getEvents(); ev != nil {
+						ev.Publish("daemon.lockHeartbeatFailed", map[string]any{"error": err.Error()})
+					}
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (d *Daemon) onWSConnectionReady(connID string, dev rpc.DeviceIdentity) {
+	if dev.DeviceID != "" {
+		d.wsDevicesMu.Lock()
+		if d.wsDevices == nil {
+			d.wsDevices = make(map[string]int)
+		}
+		d.wsDevices[dev.DeviceID]++
+		d.wsDevicesMu.Unlock()
+	}
+
+	_, _ = d.RegisterScreencastConnection(connID)
+
+	// Bind currently active PTY sessions to inbound 0x74 terminal frames on connID.
+	type streamBinding struct {
+		sessionID string
+		streamID  uint32
+	}
+	seen := make(map[string]struct{})
+	var bindings []streamBinding
+
+	d.ptyStreamsMu.Lock()
+	for sid, streamID := range d.ptyStreamBySession {
+		bindings = append(bindings, streamBinding{sessionID: sid, streamID: streamID})
+		seen[sid] = struct{}{}
+	}
+	d.ptyStreamsMu.Unlock()
+
+	d.ptyIDsMu.Lock()
+	var missing []string
+	for sid := range d.ptyIDs {
+		if _, ok := seen[sid]; !ok {
+			missing = append(missing, sid)
+		}
+	}
+	d.ptyIDsMu.Unlock()
+
+	for _, sid := range missing {
+		bindings = append(bindings, streamBinding{sessionID: sid, streamID: d.TerminalStreamID(sid)})
+	}
+	for _, b := range bindings {
+		_, _ = d.RegisterTerminalStream(connID, b.sessionID, b.streamID)
+	}
+}
+
+func (d *Daemon) onWSConnectionClose(_ string, dev rpc.DeviceIdentity, _ bool) {
+	if dev.DeviceID == "" {
+		return
+	}
+	d.wsDevicesMu.Lock()
+	if n := d.wsDevices[dev.DeviceID]; n <= 1 {
+		delete(d.wsDevices, dev.DeviceID)
+	} else {
+		d.wsDevices[dev.DeviceID] = n - 1
+	}
+	d.wsDevicesMu.Unlock()
+}
+
+func (d *Daemon) handlePTYOutput(sessionID string, incarnationID uint64, seq uint64, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	payload := make([]byte, len(data))
+	copy(payload, data)
+	streamID := d.TerminalStreamID(sessionID)
+	frame := rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode:   rpc.TerminalOpcodeOutput,
+		StreamID: streamID,
+		Seq:      seq,
+		Payload:  payload,
+	})
+	if u := d.getUnixServer(); u != nil {
+		u.PushBinary(contracts.BinaryTagTerminal, frame)
+	}
+	if ws := d.getWSServer(); ws != nil {
+		ws.BroadcastBinary(contracts.BinaryTagTerminal, frame)
+	}
+	if ev := d.getEvents(); ev != nil {
+		ev.Publish("terminal.data", map[string]any{
+			"sessionId":     sessionID,
+			"incarnationId": incarnationID,
+			"streamId":      streamID,
+			"seq":           seq,
+			"data":          string(payload),
+		})
+	}
+}
+
+func (d *Daemon) handleTerminalInputFrame(connID, sessionID string, frame rpc.TerminalStreamFrame) {
+	mux := d.getPTYMux()
+	if mux == nil {
+		return
+	}
+	d.ptyIDsMu.Lock()
+	inc := d.ptyIDs[sessionID]
+	d.ptyIDsMu.Unlock()
+	if inc == 0 {
+		if sess, ok := mux.Session(sessionID); ok {
+			inc = sess.Snapshot().IncarnationID
+		}
+	}
+	if inc == 0 {
+		return
+	}
+	switch frame.Opcode {
+	case rpc.TerminalOpcodeInput:
+		if len(frame.Payload) > 0 {
+			_ = mux.Write(sessionID, inc, frame.Payload)
+		}
+	case rpc.TerminalOpcodeResize:
+		var dim struct {
+			Cols uint16 `json:"cols"`
+			Rows uint16 `json:"rows"`
+		}
+		if len(frame.Payload) > 0 && json.Unmarshal(frame.Payload, &dim) == nil && dim.Cols > 0 && dim.Rows > 0 {
+			_ = mux.Resize(sessionID, inc, connID, dim.Cols, dim.Rows)
+		}
+	}
+}
+
+func (d *Daemon) loadPairedDevices(ctx context.Context) error {
+	st := d.getStore()
+	if st == nil {
+		return nil
+	}
+	rec, found, err := st.GetSetting(ctx, pairedDevicesSettingKey)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", pairedDevicesSettingKey, err)
+	}
+	if !found || rec.ValueJSON == "" {
+		return nil
+	}
+	var env persistedPairedDevices
+	if err := json.Unmarshal([]byte(rec.ValueJSON), &env); err != nil {
+		return fmt.Errorf("%w: invalid %s json: %v", contracts.ErrInvalidState, pairedDevicesSettingKey, err)
+	}
+	if env.Version != 1 {
+		return fmt.Errorf("%w: unsupported %s version %d", contracts.ErrInvalidState, pairedDevicesSettingKey, env.Version)
+	}
+	loaded := make(map[string]PairedDeviceRecord, len(env.Devices))
+	for _, dev := range env.Devices {
+		if dev.DeviceID == "" {
+			return fmt.Errorf("%w: empty deviceId in %s", contracts.ErrInvalidState, pairedDevicesSettingKey)
+		}
+		if dev.Scope != rpc.CallerScopeMobile && dev.Scope != rpc.CallerScopePaired {
+			return fmt.Errorf("%w: invalid scope %q for device %q", contracts.ErrInvalidState, dev.Scope, dev.DeviceID)
+		}
+		if dev.Revoked {
+			continue
+		}
+		if dev.TokenSHA256Hex == "" {
+			return fmt.Errorf("%w: empty tokenSha256 for device %q", contracts.ErrInvalidState, dev.DeviceID)
+		}
+		if d.authManager != nil && d.authManager.IsPairingRevoked(dev.DeviceID) {
+			continue
+		}
+		loaded[dev.DeviceID] = dev
+	}
+	d.pairedMu.Lock()
+	d.pairedDevices = loaded
+	d.pairedMu.Unlock()
+	return nil
+}
+
+func (d *Daemon) encodePairedDevicesLocked() (string, error) {
+	ids := make([]string, 0, len(d.pairedDevices))
+	for id := range d.pairedDevices {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	list := make([]PairedDeviceRecord, 0, len(ids))
+	for _, id := range ids {
+		list = append(list, d.pairedDevices[id])
+	}
+	b, err := json.Marshal(persistedPairedDevices{
+		Version: 1,
+		Devices: list,
+	})
+	if err != nil {
+		return "", fmt.Errorf("encode %s: %w", pairedDevicesSettingKey, err)
+	}
+	return string(b), nil
+}
+
+// RegisterPairedDeviceToken stores the SHA-256 digest of token for deviceID and
+// persists the updated paired-device table under auth.paired_devices.v1.
+// Plaintext tokens are never persisted.
+func (d *Daemon) RegisterPairedDeviceToken(deviceID, token string, scope rpc.CallerScope) error {
+	if strings.TrimSpace(deviceID) == "" || token == "" {
+		return fmt.Errorf("%w: deviceID and token are required", contracts.ErrInvalidParams)
+	}
+	if scope != rpc.CallerScopeMobile && scope != rpc.CallerScopePaired {
+		return fmt.Errorf("%w: paired device scope must be mobile or paired, got %q", contracts.ErrInvalidParams, scope)
+	}
+	if d.authManager != nil && d.authManager.IsPairingRevoked(deviceID) {
+		return contracts.ErrPairingRevoked
+	}
+
+	sum := sha256.Sum256([]byte(token))
+	rec := PairedDeviceRecord{
+		DeviceID:       deviceID,
+		TokenSHA256Hex: hex.EncodeToString(sum[:]),
+		Scope:          scope,
+		CreatedAt:      time.Now().UnixMilli(),
+	}
+
+	d.pairedPersistMu.Lock()
+	defer d.pairedPersistMu.Unlock()
+
+	d.pairedMu.Lock()
+	if d.pairedDevices == nil {
+		d.pairedDevices = make(map[string]PairedDeviceRecord)
+	}
+	prev, hadPrev := d.pairedDevices[deviceID]
+	d.pairedDevices[deviceID] = rec
+	encoded, err := d.encodePairedDevicesLocked()
+	if err != nil {
+		if hadPrev {
+			d.pairedDevices[deviceID] = prev
+		} else {
+			delete(d.pairedDevices, deviceID)
+		}
+		d.pairedMu.Unlock()
+		return err
+	}
+	d.pairedMu.Unlock()
+
+	if st := d.getStore(); st != nil {
+		wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := st.SetSetting(wctx, pairedDevicesSettingKey, encoded)
+		cancel()
+		if err != nil {
+			d.pairedMu.Lock()
+			if hadPrev {
+				d.pairedDevices[deviceID] = prev
+			} else {
+				delete(d.pairedDevices, deviceID)
+			}
+			d.pairedMu.Unlock()
+			return fmt.Errorf("persist %s: %w", pairedDevicesSettingKey, err)
+		}
+	}
+	return nil
+}
+
+// RevokePairedDeviceToken permanently revokes deviceID in AuthManager, removes
+// its token digest from auth.paired_devices.v1, and closes active WS sessions.
+func (d *Daemon) RevokePairedDeviceToken(deviceID string) error {
+	if strings.TrimSpace(deviceID) == "" {
+		return fmt.Errorf("%w: deviceID is required", contracts.ErrInvalidParams)
+	}
+	if d.authManager != nil {
+		if err := d.authManager.RevokePairing(deviceID); err != nil {
+			return err
+		}
+	}
+
+	d.pairedPersistMu.Lock()
+	d.pairedMu.Lock()
+	prev, hadPrev := d.pairedDevices[deviceID]
+	delete(d.pairedDevices, deviceID)
+	encoded, err := d.encodePairedDevicesLocked()
+	if err != nil {
+		if hadPrev {
+			d.pairedDevices[deviceID] = prev
+		}
+		d.pairedMu.Unlock()
+		d.pairedPersistMu.Unlock()
+		return err
+	}
+	d.pairedMu.Unlock()
+
+	if st := d.getStore(); st != nil {
+		wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := st.SetSetting(wctx, pairedDevicesSettingKey, encoded)
+		cancel()
+		if err != nil {
+			d.pairedMu.Lock()
+			if hadPrev {
+				d.pairedDevices[deviceID] = prev
+			}
+			d.pairedMu.Unlock()
+			d.pairedPersistMu.Unlock()
+			return fmt.Errorf("persist %s: %w", pairedDevicesSettingKey, err)
+		}
+	}
+	d.pairedPersistMu.Unlock()
+
+	if ws := d.getWSServer(); ws != nil {
+		ws.RevokeDevice(deviceID)
+	}
+	return nil
+}
+
+// ListPairedDevices returns a sorted snapshot of registered paired devices
+// containing only SHA-256 token digests (never plaintext tokens).
+func (d *Daemon) ListPairedDevices() []PairedDeviceRecord {
+	d.pairedMu.Lock()
+	ids := make([]string, 0, len(d.pairedDevices))
+	for id := range d.pairedDevices {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	out := make([]PairedDeviceRecord, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, d.pairedDevices[id])
+	}
+	d.pairedMu.Unlock()
+	return out
+}
+
 func (d *Daemon) resolveDevice(token string) (rpc.DeviceIdentity, bool) {
-	if d.authToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(d.authToken)) == 1 {
+	if token == "" {
+		return rpc.DeviceIdentity{}, false
+	}
+	d.mu.Lock()
+	ownerTok := d.authToken
+	d.mu.Unlock()
+	if ownerTok != "" && subtle.ConstantTimeCompare([]byte(token), []byte(ownerTok)) == 1 {
 		return rpc.DeviceIdentity{
 			DeviceID: "local-owner",
 			Scope:    rpc.CallerScopePaired,
 			Token:    token,
 		}, true
 	}
-	return rpc.DeviceIdentity{}, false
+
+	sum := sha256.Sum256([]byte(token))
+	hashHex := hex.EncodeToString(sum[:])
+
+	var matched PairedDeviceRecord
+	found := false
+	d.pairedMu.Lock()
+	for _, rec := range d.pairedDevices {
+		if rec.Revoked || rec.TokenSHA256Hex == "" {
+			continue
+		}
+		if subtle.ConstantTimeCompare([]byte(hashHex), []byte(rec.TokenSHA256Hex)) == 1 {
+			matched = rec
+			found = true
+		}
+	}
+	d.pairedMu.Unlock()
+	if !found {
+		return rpc.DeviceIdentity{}, false
+	}
+	if d.authManager != nil && d.authManager.IsPairingRevoked(matched.DeviceID) {
+		return rpc.DeviceIdentity{}, false
+	}
+	return rpc.DeviceIdentity{
+		DeviceID:        matched.DeviceID,
+		Scope:           matched.Scope,
+		Token:           token,
+		DelegatedMobile: matched.Scope == rpc.CallerScopeMobile,
+	}, true
+}
+
+// LiveContext returns the daemon-lifetime context cancelled when Stop begins.
+// Before Start (or after Stop), it returns an already-cancelled context.
+func (d *Daemon) LiveContext() context.Context {
+	d.mu.Lock()
+	ctx := d.liveCtx
+	d.mu.Unlock()
+	if ctx != nil {
+		return ctx
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+// AddCleanup registers a teardown callback invoked in LIFO order during Stop.
+func (d *Daemon) AddCleanup(fn func()) {
+	if fn == nil {
+		return
+	}
+	d.cleanupsMu.Lock()
+	d.cleanups = append(d.cleanups, fn)
+	d.cleanupsMu.Unlock()
+}
+
+// TerminalStreamID returns the stable uint32 binary-mux stream ID allocated for sessionID.
+func (d *Daemon) TerminalStreamID(sessionID string) uint32 {
+	if sessionID == "" {
+		return 0
+	}
+	d.ptyStreamsMu.Lock()
+	defer d.ptyStreamsMu.Unlock()
+	if d.ptyStreamBySession == nil {
+		d.ptyStreamBySession = make(map[string]uint32)
+		d.ptySessionByStream = make(map[uint32]string)
+	}
+	if id, ok := d.ptyStreamBySession[sessionID]; ok {
+		return id
+	}
+	d.nextPTYStreamID++
+	id := d.nextPTYStreamID
+	d.ptyStreamBySession[sessionID] = id
+	d.ptySessionByStream[id] = sessionID
+	return id
+}
+
+// RegisterTerminalStream wires inbound 0x74 terminal frames on (connID, streamID)
+// to sessionID so TerminalOpcodeInput writes directly into d.ptyMux.
+// Passing streamID == 0 reuses or allocates the canonical stream ID for sessionID.
+func (d *Daemon) RegisterTerminalStream(connID, sessionID string, streamID uint32) (func(), error) {
+	if d.binaryRouter == nil {
+		return nil, fmt.Errorf("%w: binary router unavailable", contracts.ErrUnavailable)
+	}
+	if sessionID == "" {
+		return nil, fmt.Errorf("%w: empty sessionID", contracts.ErrInvalidParams)
+	}
+	if streamID == 0 {
+		streamID = d.TerminalStreamID(sessionID)
+	} else {
+		d.ptyStreamsMu.Lock()
+		if d.ptyStreamBySession == nil {
+			d.ptyStreamBySession = make(map[string]uint32)
+			d.ptySessionByStream = make(map[uint32]string)
+		}
+		if prevSession, ok := d.ptySessionByStream[streamID]; ok && prevSession != sessionID {
+			delete(d.ptyStreamBySession, prevSession)
+		}
+		d.ptyStreamBySession[sessionID] = streamID
+		d.ptySessionByStream[streamID] = sessionID
+		if streamID > d.nextPTYStreamID {
+			d.nextPTYStreamID = streamID
+		}
+		d.ptyStreamsMu.Unlock()
+	}
+	return d.binaryRouter.RegisterTerminalStream(connID, streamID, func(frame rpc.TerminalStreamFrame) {
+		d.handleTerminalInputFrame(connID, sessionID, frame)
+	})
+}
+
+// BroadcastScreencastFrame pushes a 0x62 screencast binary frame to all connected
+// Unix streaming clients and authenticated WebSocket clients.
+func (d *Daemon) BroadcastScreencastFrame(frame []byte) {
+	if len(frame) == 0 {
+		return
+	}
+	payload := make([]byte, len(frame))
+	copy(payload, frame)
+	if u := d.getUnixServer(); u != nil {
+		u.PushBinary(contracts.BinaryTagScreencast, payload)
+	}
+	if ws := d.getWSServer(); ws != nil {
+		ws.BroadcastBinary(contracts.BinaryTagScreencast, payload)
+	}
+}
+
+// SetScreencastControlHandler sets the callback invoked when inbound 0x62
+// screencast control frames arrive via BinaryMuxRouter.
+func (d *Daemon) SetScreencastControlHandler(fn func(connID string, payload []byte) error) {
+	d.screencastMu.Lock()
+	d.screencastHandler = fn
+	d.screencastMu.Unlock()
+}
+
+// RegisterScreencastConnection binds connID's inbound 0x62 frames on BinaryMuxRouter
+// to the daemon's screencast control handler.
+func (d *Daemon) RegisterScreencastConnection(connID string) (func(), error) {
+	if d.binaryRouter == nil {
+		return nil, fmt.Errorf("%w: binary router unavailable", contracts.ErrUnavailable)
+	}
+	return d.binaryRouter.RegisterScreencast(connID, func(frame rpc.ScreencastFrame) {
+		d.screencastMu.RLock()
+		fn := d.screencastHandler
+		d.screencastMu.RUnlock()
+		if fn == nil {
+			return
+		}
+		encoded, err := rpc.EncodeScreencastFrame(frame)
+		if err != nil {
+			return
+		}
+		_ = fn(connID, encoded)
+	})
 }
 
 // ManagedStop arbitrates a managed stop receipt via internal/daemon.ManagedStopArbiter
 // and shuts down the daemon only if stopCommitted wins the exclusive hardlink.
 func (d *Daemon) ManagedStop(ctx context.Context, receiptID string) error {
-	if d.stopArbiter == nil {
+	arb := d.getStopArbiter()
+	if arb == nil {
 		return fmt.Errorf("%w: daemon not started", contracts.ErrInvalidState)
 	}
-	err := d.stopArbiter.CommitStop(ctx, receiptID)
+	err := arb.CommitStop(ctx, receiptID)
 	if err != nil {
-		if errors.Is(err, contracts.ErrReceiptAlreadyClaimed) && d.stopArbiter.Outcome(receiptID) == contracts.StopReceiptStop {
+		if errors.Is(err, contracts.ErrReceiptAlreadyClaimed) && arb.Outcome(receiptID) == contracts.StopReceiptStop {
 			return d.Stop(ctx)
 		}
 		return err
@@ -710,20 +1609,43 @@ func (d *Daemon) ManagedStop(ctx context.Context, receiptID string) error {
 	return d.Stop(ctx)
 }
 
-// CancelManagedStop arbitrates a cancel receipt via internal/daemon.ManagedStopArbiter.
-func (d *Daemon) CancelManagedStop(ctx context.Context, receiptID string) error {
-	if d.stopArbiter == nil {
+// ManagedStopAsync arbitrates a managed stop receipt and, when stop wins,
+// triggers graceful shutdown asynchronously so RPC handlers can send their
+// reply before IPC/WS listeners begin draining.
+func (d *Daemon) ManagedStopAsync(ctx context.Context, receiptID string) error {
+	arb := d.getStopArbiter()
+	if arb == nil {
 		return fmt.Errorf("%w: daemon not started", contracts.ErrInvalidState)
 	}
-	return d.stopArbiter.CommitCancel(ctx, receiptID)
+	err := arb.CommitStop(ctx, receiptID)
+	won := err == nil || (errors.Is(err, contracts.ErrReceiptAlreadyClaimed) && arb.Outcome(receiptID) == contracts.StopReceiptStop)
+	if !won {
+		return err
+	}
+	go func() {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = d.Stop(stopCtx)
+	}()
+	return nil
+}
+
+// CancelManagedStop arbitrates a cancel receipt via internal/daemon.ManagedStopArbiter.
+func (d *Daemon) CancelManagedStop(ctx context.Context, receiptID string) error {
+	arb := d.getStopArbiter()
+	if arb == nil {
+		return fmt.Errorf("%w: daemon not started", contracts.ErrInvalidState)
+	}
+	return arb.CommitCancel(ctx, receiptID)
 }
 
 // StopOutcome returns the committed hardlink decision for receiptID.
 func (d *Daemon) StopOutcome(receiptID string) contracts.StopReceipt {
-	if d.stopArbiter == nil {
+	arb := d.getStopArbiter()
+	if arb == nil {
 		return contracts.StopReceiptNone
 	}
-	return d.stopArbiter.Outcome(receiptID)
+	return arb.Outcome(receiptID)
 }
 
 func (d *Daemon) lifecycleState() LifecycleState {
@@ -759,20 +1681,24 @@ func (d *Daemon) Health() HealthReport {
 		RegisteredRPCs:    len(contracts.RPCMethods),
 		RegisteredNS:      len(contracts.RPCNamespaces),
 	}
+	ws := d.wsServer
+	st := d.store
+	sj := d.skillJournal
+	ev := d.events
 	d.mu.Unlock()
-	if d.wsServer != nil {
-		rep.WSPort = d.wsServer.Port()
+	if ws != nil {
+		rep.WSPort = ws.Port()
 	}
-	if d.store != nil {
-		rep.SQLiteVersion = d.store.SqliteVersion().String()
-		rep.WALResetUnsafe = d.store.WalResetUnsafe()
-		rep.NeedsReconciliation = d.store.NeedsReconciliation()
+	if st != nil {
+		rep.SQLiteVersion = st.SqliteVersion().String()
+		rep.WALResetUnsafe = st.WalResetUnsafe()
+		rep.NeedsReconciliation = st.NeedsReconciliation()
 	}
-	if d.skillJournal != nil {
-		rep.SkillNeedsRecovery = d.skillJournal.NeedsRecovery()
+	if sj != nil {
+		rep.SkillNeedsRecovery = sj.NeedsRecovery()
 	}
-	if d.events != nil {
-		rep.DroppedEvents = d.events.DroppedCount()
+	if ev != nil {
+		rep.DroppedEvents = ev.DroppedCount()
 	}
 	return rep
 }
@@ -782,14 +1708,52 @@ func (d *Daemon) SocketPath() string { return d.cfg.SocketPath }
 
 // WSPort returns the active bound WebSocket port (0 when disabled or stopped).
 func (d *Daemon) WSPort() int {
-	if d.wsServer == nil {
+	ws := d.getWSServer()
+	if ws == nil {
 		return 0
 	}
-	return d.wsServer.Port()
+	return ws.Port()
+}
+
+// HookServer returns the loopback agent hook HTTP server.
+func (d *Daemon) HookServer() *registry.HookServer {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hookServer
+}
+
+// HookToken returns the random 32-byte hex bearer token for the hook server.
+func (d *Daemon) HookToken() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.hookToken
+}
+
+// HookBaseURL returns the loopback hook endpoint URL (empty when stopped).
+func (d *Daemon) HookBaseURL() string {
+	hs := d.HookServer()
+	if hs == nil {
+		return ""
+	}
+	return hs.URL()
+}
+
+// RelayConnected reports whether the cloud relay control WebSocket is actively connected.
+func (d *Daemon) RelayConnected() bool {
+	d.mu.Lock()
+	cr := d.cloudRelay
+	d.mu.Unlock()
+	if cr == nil || d.cfg.DisableRelay || d.cfg.RelayBaseURL == "" {
+		return false
+	}
+	return d.relayConnected.Load()
 }
 
 // Router returns the Protocol v3 RPC router.
 func (d *Daemon) Router() *rpc.Router { return d.router }
+
+// BinaryRouter returns the Protocol v3 binary multiplexing router.
+func (d *Daemon) BinaryRouter() *rpc.BinaryMuxRouter { return d.binaryRouter }
 
 // Subsystem getters for tests and desktop/CLI embedding.
 func (d *Daemon) Store() *store.Store                        { return d.store }
@@ -819,17 +1783,29 @@ func (d *Daemon) Events() *EventBus                          { return d.events }
 func (d *Daemon) LockOrder() *LockOrderTracker               { return d.lockOrder }
 func (d *Daemon) ManagedStopArbiter() *daemonpkg.ManagedStopArbiter { return d.stopArbiter }
 
+func normalizeWorktreePath(path string) string {
+	if path == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return cleaned
+}
+
 func (d *Daemon) gitCacheFor(path string) *gitcache.WorktreeCache {
+	key := normalizeWorktreePath(path)
 	d.gitCachesMu.Lock()
 	defer d.gitCachesMu.Unlock()
-	c, ok := d.gitCaches[path]
+	c, ok := d.gitCaches[key]
 	if !ok {
 		c = gitcache.NewWorktreeCache(
-			path,
+			key,
 			d.gitScheduler,
 			gitcache.WithEventSink(EventSink[gitcache.CacheEvent](d.events, "gitcache.event")),
 		)
-		d.gitCaches[path] = c
+		d.gitCaches[key] = c
 	}
 	return c
 }

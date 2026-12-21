@@ -7,6 +7,8 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -975,4 +977,385 @@ func TestMultiplexerContractsInterfaceAndConcurrency(t *testing.T) {
 		}
 	}()
 	wg.Wait()
+}
+
+func TestDynamicExecSpawnerRealPTYLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	resolvedDir, err := filepath.EvalSymlinks(tmpDir)
+	if err != nil {
+		resolvedDir = tmpDir
+	}
+	t.Setenv("ORCA_DROP_ME", "should-be-deleted")
+
+	var cbMu sync.Mutex
+	var cbOut bytes.Buffer
+	var lastCBSeq uint64
+	var mux *Multiplexer
+
+	mux = NewMultiplexer(
+		WithDefaultCapacity(8192),
+		WithOptionsSpawnerFactory(func(string) OptionsPTYSpawner {
+			return NewDynamicExecSpawner()
+		}),
+		WithOutputCallback(func(sessionID string, incarnationID uint64, seq uint64, data []byte) {
+			// Must not hold mux.mu or session.mu when invoked.
+			if s, ok := mux.Session(sessionID); ok {
+				_ = s.Snapshot()
+			}
+			cbMu.Lock()
+			if seq <= lastCBSeq {
+				t.Errorf("non-monotonic output callback seq: got %d <= %d", seq, lastCBSeq)
+			}
+			lastCBSeq = seq
+			cbOut.Write(data)
+			cbMu.Unlock()
+		}),
+	)
+	defer func() { _ = mux.Close() }()
+
+	script := `printf 'PID=%s\n' "$$"; pwd; echo PTY_REAL_OK; printf 'DROP=[%s] ENV=[%s] EXTRA=[%s] OVR=[%s] TERM=[%s] COLORTERM=[%s]\n' "$ORCA_DROP_ME" "$ORCA_FROM_ENV" "$ORCA_FROM_EXTRA" "$ORCA_OVERRIDE" "$TERM" "$COLORTERM"; sleep 30`
+	inc, err := mux.SpawnWithOptions(ctx, "real-dyn", SpawnOptions{
+		Cwd:       tmpDir,
+		Command:   "/bin/sh",
+		Args:      []string{"-c", script},
+		EnvDelete: []string{"ORCA_DROP_ME"},
+		Env:       []string{"ORCA_FROM_ENV=hello_env", "ORCA_OVERRIDE=from_env"},
+		ExtraEnv:  map[string]string{"ORCA_FROM_EXTRA": "hello_extra", "ORCA_OVERRIDE": "from_extra"},
+		Cols:      100,
+		Rows:      32,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWithOptions failed: %v", err)
+	}
+	sess, ok := mux.Session("real-dyn")
+	if !ok {
+		t.Fatal("expected session real-dyn to exist")
+	}
+	if err := mux.AttachStream("real-dyn", inc); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(out.String(), "COLORTERM=[truecolor]") {
+		ev, data, err := sess.NextFrame(inc, 1024)
+		if err != nil {
+			t.Fatalf("NextFrame: %v", err)
+		}
+		if ev.Kind == EventData {
+			out.Write(data)
+		} else {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
+	got := out.String()
+	wantParts := []string{
+		resolvedDir,
+		"PTY_REAL_OK",
+		"DROP=[]",
+		"ENV=[hello_env]",
+		"EXTRA=[hello_extra]",
+		"OVR=[from_extra]",
+		"TERM=[xterm-256color]",
+		"COLORTERM=[truecolor]",
+	}
+	for _, want := range wantParts {
+		if !strings.Contains(got, want) {
+			t.Fatalf("NextFrame output missing %q; got:\n%s", want, got)
+		}
+	}
+
+	// Wait briefly for asynchronous OutputCallback to deliver the same markers.
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		cbMu.Lock()
+		cbStr := cbOut.String()
+		cbMu.Unlock()
+		if strings.Contains(cbStr, "COLORTERM=[truecolor]") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cbMu.Lock()
+	cbStr := cbOut.String()
+	cbMu.Unlock()
+	for _, want := range wantParts {
+		if !strings.Contains(cbStr, want) {
+			t.Fatalf("OutputCallback missing %q; got:\n%s", want, cbStr)
+		}
+	}
+
+	// Extract child PID so we can confirm zero orphan process after BeginTermination.
+	pid := 0
+	for _, line := range strings.Split(strings.ReplaceAll(got, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(line, "PID=") {
+			parsed, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "PID=")))
+			if err != nil {
+				t.Fatalf("parse child PID from %q: %v", line, err)
+			}
+			pid = parsed
+			break
+		}
+	}
+	if pid <= 0 {
+		t.Fatalf("failed to capture child PID from output:\n%s", got)
+	}
+
+	// Verify ClearBuffer resets unread buffer while keeping monotonic seq and invariant.
+	if err := mux.WriteOutput("real-dyn", inc, []byte("UNREAD-BEFORE-CLEAR")); err != nil {
+		t.Fatal(err)
+	}
+	headBeforeClear := sess.HeadSeq()
+	if err := mux.ClearBuffer("real-dyn", inc); err != nil {
+		t.Fatalf("ClearBuffer failed: %v", err)
+	}
+	if err := sess.Snapshot().CheckInvariant(); err != nil {
+		t.Fatalf("invariant violated after ClearBuffer: %v", err)
+	}
+	if sess.HeadSeq() != headBeforeClear {
+		t.Fatalf("ClearBuffer must keep HeadSeq monotonic: got %d, want %d", sess.HeadSeq(), headBeforeClear)
+	}
+	if sess.OldestSeq() != headBeforeClear {
+		t.Fatalf("ClearBuffer must advance OldestSeq to HeadSeq: got %d, want %d", sess.OldestSeq(), headBeforeClear)
+	}
+	ev, data, err := sess.NextFrame(inc, 1024)
+	if err != nil || ev.Kind != EventNone || len(data) != 0 {
+		t.Fatalf("expected empty unread buffer after ClearBuffer, got (%+v, %q, %v)", ev, data, err)
+	}
+	resyncFrame, err := mux.NextFrame(ctx, "real-dyn", inc, 0)
+	if err != nil || !resyncFrame.Resync || resyncFrame.Seq != headBeforeClear || len(resyncFrame.Data) != 0 {
+		t.Fatalf("expected resync after ClearBuffer for stale cursor, got (%+v, %v)", resyncFrame, err)
+	}
+	if err := mux.WriteOutput("real-dyn", inc, []byte("AFTER-CLEAR")); err != nil {
+		t.Fatal(err)
+	}
+	ev, data, err = sess.NextFrame(inc, 1024)
+	if err != nil || ev.Kind != EventData || string(data) != "AFTER-CLEAR" {
+		t.Fatalf("expected fresh output after ClearBuffer, got (%+v, %q, %v)", ev, data, err)
+	}
+
+	// Verify BeginTermination sends SIGTERM and kills the sleeping sh process cleanly within 3s.
+	termStart := time.Now()
+	if err := mux.BeginTermination("real-dyn", inc); err != nil {
+		t.Fatalf("BeginTermination failed: %v", err)
+	}
+	gotExit := false
+	exitCode := -999
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !gotExit {
+		ev, _, err := sess.NextFrame(inc, 512)
+		if err != nil {
+			t.Fatalf("NextFrame while waiting exit: %v", err)
+		}
+		if ev.Kind == EventExited {
+			gotExit = true
+			exitCode = ev.ExitCode
+		} else {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !gotExit {
+		t.Fatalf("BeginTermination did not kill sleeping sh within 3s (snap=%+v)", sess.Snapshot())
+	}
+	if elapsed := time.Since(termStart); elapsed > 3*time.Second {
+		t.Fatalf("BeginTermination took too long: %v", elapsed)
+	}
+	if exitCode != 128+int(syscall.SIGTERM) {
+		t.Fatalf("exitCode = %d, want %d (SIGTERM)", exitCode, 128+int(syscall.SIGTERM))
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("expected child pid %d to be fully reaped (ESRCH), got %v", pid, err)
+	}
+}
+
+func TestBeginTerminationEscalatesToSIGKILL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	mux := NewMultiplexer(
+		WithDefaultCapacity(4096),
+		WithMultiplexerTerminationGrace(200*time.Millisecond),
+	)
+	defer func() { _ = mux.Close() }()
+
+	// No explicit factory configured: SpawnWithOptions defaults to NewDynamicExecSpawner().
+	inc, err := mux.SpawnWithOptions(ctx, "sigkill-1", SpawnOptions{
+		Command: "/bin/sh",
+		Args:    []string{"-c", `trap '' TERM; printf 'READY:%s\n' "$$"; sleep 30`},
+		Cols:    80,
+		Rows:    24,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWithOptions failed: %v", err)
+	}
+	sess, _ := mux.Session("sigkill-1")
+	if err := sess.AttachStream(inc); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(out.String(), "\n") {
+		ev, data, err := sess.NextFrame(inc, 512)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == EventData {
+			out.Write(data)
+		} else {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	line := strings.TrimSpace(strings.ReplaceAll(out.String(), "\r", ""))
+	if !strings.HasPrefix(line, "READY:") {
+		t.Fatalf("expected READY:<pid>, got %q", out.String())
+	}
+	pid, err := strconv.Atoi(strings.TrimPrefix(line, "READY:"))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid READY pid %q: %v", line, err)
+	}
+
+	if err := sess.BeginTermination(inc); err != nil {
+		t.Fatalf("BeginTermination: %v", err)
+	}
+	gotExit := false
+	exitCode := -999
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !gotExit {
+		ev, _, err := sess.NextFrame(inc, 512)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == EventExited {
+			gotExit = true
+			exitCode = ev.ExitCode
+		} else {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if !gotExit || exitCode != 128+int(syscall.SIGKILL) {
+		t.Fatalf("expected SIGKILL escalation exit 137, got (exited=%v, code=%d)", gotExit, exitCode)
+	}
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("expected child pid %d to be reaped (ESRCH), got %v", pid, err)
+	}
+}
+
+func TestCancelTerminationStopsSIGKILLEscalation(t *testing.T) {
+	fh := newFakePTYHandle()
+	sess := NewSession("cancel-term",
+		WithCapacity(64),
+		WithTerminationGrace(80*time.Millisecond),
+		WithSpawner(func(ctx context.Context, cols, rows uint16) (PTYHandle, error) {
+			return fh, nil
+		}),
+	)
+	defer func() { _ = sess.Close() }()
+
+	inc, err := sess.Spawn(context.Background(), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.BeginTermination(inc); err != nil {
+		t.Fatal(err)
+	}
+	fh.mu.Lock()
+	gotFirst := len(fh.signals) == 1 && fh.signals[0] == syscall.SIGTERM
+	fh.mu.Unlock()
+	if !gotFirst {
+		t.Fatalf("expected immediate SIGTERM on BeginTermination")
+	}
+	if err := sess.CancelTermination(inc, RefusalRunningWork); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	fh.mu.Lock()
+	sigs := append([]os.Signal(nil), fh.signals...)
+	closed := fh.closed
+	fh.mu.Unlock()
+	if len(sigs) != 1 || sigs[0] != syscall.SIGTERM || closed {
+		t.Fatalf("CancelTermination failed to stop escalation: sigs=%v closed=%v", sigs, closed)
+	}
+	if sess.Snapshot().TermState != TermAlive {
+		t.Fatalf("expected TermAlive after CancelTermination, got %v", sess.Snapshot().TermState)
+	}
+}
+
+func TestSpawnWithOptionsDefaultsCallbackAsyncAndClearErrors(t *testing.T) {
+	// Invalid dimensions fail closed.
+	muxErr := NewMultiplexer()
+	defer func() { _ = muxErr.Close() }()
+	if _, err := muxErr.SpawnWithOptions(context.Background(), "bad", SpawnOptions{Cols: 0, Rows: 24}); !errors.Is(err, ErrInvalidDimensions) {
+		t.Fatalf("expected ErrInvalidDimensions for cols=0, got %v", err)
+	}
+	if _, err := muxErr.SpawnWithOptions(context.Background(), "bad", SpawnOptions{Cols: 80, Rows: 0}); !errors.Is(err, ErrInvalidDimensions) {
+		t.Fatalf("expected ErrInvalidDimensions for rows=0, got %v", err)
+	}
+	if err := muxErr.ClearBuffer("missing", 1); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("expected ErrSessionNotFound, got %v", err)
+	}
+
+	// Default shell resolution falls back cleanly when $SHELL is invalid.
+	t.Setenv("SHELL", "/nonexistent/orca-shell")
+	resolved := resolveDefaultShell()
+	if resolved != "/bin/bash" && resolved != "/bin/sh" {
+		t.Fatalf("unexpected fallback shell: %q", resolved)
+	}
+
+	// Async FIFO OutputCallback must not block WriteOutput even while blocked on gate.
+	gate := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	var mu sync.Mutex
+	var chunks []string
+	var seqs []uint64
+	mux := NewMultiplexer(
+		WithDefaultCapacity(64),
+		WithOutputCallback(func(sessionID string, inc uint64, seq uint64, data []byte) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-gate
+			mu.Lock()
+			chunks = append(chunks, string(data))
+			seqs = append(seqs, seq)
+			mu.Unlock()
+		}),
+	)
+	inc, err := mux.Spawn(context.Background(), "cb-async", 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.ClearBuffer("cb-async", inc+1); !errors.Is(err, ErrStaleIncarnation) {
+		t.Fatalf("expected ErrStaleIncarnation on stale ClearBuffer, got %v", err)
+	}
+	// WriteOutput must return immediately without waiting for gate.
+	if err := mux.WriteOutput("cb-async", inc, []byte("one|")); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	if err := mux.WriteOutput("cb-async", inc, []byte("two|")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mux.WriteOutput("cb-async", inc, []byte("three")); err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	// Close drains queued callback items and joins the worker goroutine cleanly.
+	if err := mux.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(chunks, "") != "one|two|three" {
+		t.Fatalf("unexpected FIFO callback chunks: %q", chunks)
+	}
+	if len(seqs) != 3 || seqs[0] != 4 || seqs[1] != 8 || seqs[2] != 13 {
+		t.Fatalf("unexpected callback seqs: %v", seqs)
+	}
 }

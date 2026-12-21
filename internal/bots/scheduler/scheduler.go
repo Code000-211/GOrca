@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,7 +13,21 @@ import (
 	"github.com/Code000-211/GORCA/internal/bots"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/integrations"
+	"github.com/Code000-211/GORCA/internal/store"
 )
+
+// StateSettingKey is the SQLite settings key storing persisted scheduler state.
+const StateSettingKey = "bots.scheduler.state"
+
+type settingsStore interface {
+	SetSetting(ctx context.Context, key, valueJSON string) error
+	GetSetting(ctx context.Context, key string) (store.SettingRecord, bool, error)
+}
+
+type persistedState struct {
+	Automations []Automation           `json:"automations"`
+	History     map[string][]RunRecord `json:"history,omitempty"`
+}
 
 // TriggerKind classifies how an automation is triggered.
 type TriggerKind string
@@ -79,6 +94,12 @@ type Scheduler struct {
 
 	nextTokenID atomic.Uint64
 	nextRunID   atomic.Uint64
+
+	persistMu sync.Mutex
+
+	tickMu     sync.Mutex
+	tickCancel context.CancelFunc
+	tickDone   chan struct{}
 
 	mu       sync.Mutex
 	entries  map[string]*automationEntry
@@ -175,7 +196,124 @@ func New(opts ...Option) *Scheduler {
 			opt(s)
 		}
 	}
+	if s.store != nil {
+		_ = s.HydrateFromStore(context.Background())
+	}
 	return s
+}
+
+// Start launches a background ticker goroutine that invokes Tick every interval
+// until Stop is called or ctx is cancelled. Start is idempotent while running
+// and safe for concurrent calls.
+func (s *Scheduler) Start(ctx context.Context, interval time.Duration) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if interval <= 0 {
+		interval = time.Second
+	}
+
+	s.tickMu.Lock()
+	if s.tickCancel != nil {
+		select {
+		case <-s.tickDone:
+			// Previous ticker exited due to parent ctx cancellation; allow restart.
+			s.tickCancel = nil
+			s.tickDone = nil
+		default:
+			s.tickMu.Unlock()
+			return
+		}
+	}
+	tctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.tickCancel = cancel
+	s.tickDone = done
+	s.tickMu.Unlock()
+
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-tctx.Done():
+				return
+			case <-ticker.C:
+				if tctx.Err() != nil {
+					return
+				}
+				s.Tick(tctx)
+			}
+		}
+	}()
+}
+
+// Stop terminates the background ticker goroutine (if running) and waits for it to exit.
+// Stop is idempotent and safe to call even if Start was never called.
+func (s *Scheduler) Stop() {
+	s.tickMu.Lock()
+	cancel := s.tickCancel
+	done := s.tickDone
+	s.tickCancel = nil
+	s.tickDone = nil
+	s.tickMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// HydrateFromStore loads persisted automations and run history from SQLite settings
+// under StateSettingKey. It is a no-op if the attached store does not implement
+// settings persistence or no snapshot has been stored yet.
+func (s *Scheduler) HydrateFromStore(ctx context.Context) error {
+	ss, ok := s.store.(settingsStore)
+	if !ok {
+		return nil
+	}
+	rec, found, err := ss.GetSetting(ctx, StateSettingKey)
+	if err != nil {
+		return err
+	}
+	if !found || rec.ValueJSON == "" || rec.ValueJSON == "{}" {
+		return nil
+	}
+	var snap persistedState
+	if err := json.Unmarshal([]byte(rec.ValueJSON), &snap); err != nil {
+		return fmt.Errorf("decode %s: %w", StateSettingKey, err)
+	}
+
+	now := s.clock.Now()
+	entries := make(map[string]*automationEntry, len(snap.Automations))
+	for _, auto := range snap.Automations {
+		savedNext := auto.NextFireAt
+		entry, err := compileEntry(auto, now)
+		if err != nil {
+			continue
+		}
+		if auto.Enabled && !savedNext.IsZero() {
+			entry.auto.NextFireAt = savedNext
+		}
+		entries[auto.ID] = entry
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entries = entries
+	s.history = make(map[string][]RunRecord, len(snap.History))
+	for id, recs := range snap.History {
+		if len(recs) > s.maxHist {
+			recs = recs[len(recs)-s.maxHist:]
+		}
+		cp := make([]RunRecord, len(recs))
+		copy(cp, recs)
+		s.history[id] = cp
+	}
+	return nil
 }
 
 func compileEntry(auto Automation, now time.Time) (*automationEntry, error) {
@@ -242,6 +380,9 @@ func (s *Scheduler) Create(ctx context.Context, auto Automation) (Automation, er
 		s.mu.Unlock()
 		return Automation{}, err
 	}
+	if err := s.persistState(ctx); err != nil {
+		return Automation{}, err
+	}
 	return saved, nil
 }
 
@@ -271,6 +412,9 @@ func (s *Scheduler) Update(ctx context.Context, auto Automation) (Automation, er
 		s.mu.Lock()
 		s.entries[saved.ID] = prev
 		s.mu.Unlock()
+		return Automation{}, err
+	}
+	if err := s.persistState(ctx); err != nil {
 		return Automation{}, err
 	}
 	return saved, nil
@@ -310,6 +454,9 @@ func (s *Scheduler) SetEnabled(ctx context.Context, id string, enabled bool) (Au
 		s.mu.Unlock()
 		return Automation{}, err
 	}
+	if err := s.persistState(ctx); err != nil {
+		return Automation{}, err
+	}
 	return saved, nil
 }
 
@@ -337,6 +484,9 @@ func (s *Scheduler) Delete(ctx context.Context, id string) error {
 		if _, err := s.store.Flush(ctx); err != nil {
 			return err
 		}
+	}
+	if err := s.persistState(ctx); err != nil {
+		return err
 	}
 	return nil
 }
@@ -553,7 +703,47 @@ func (s *Scheduler) dispatch(ctx context.Context, auto Automation, epoch uint64,
 		rec.Success = true
 	}
 	s.recordHistory(rec)
+	_ = s.persistState(ctx)
 	return rec
+}
+
+func (s *Scheduler) persistState(ctx context.Context) error {
+	ss, ok := s.store.(settingsStore)
+	if !ok {
+		return nil
+	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.entries))
+	for id := range s.entries {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	autos := make([]Automation, 0, len(ids))
+	for _, id := range ids {
+		autos = append(autos, s.entries[id].auto)
+	}
+	var hist map[string][]RunRecord
+	if len(s.history) > 0 {
+		hist = make(map[string][]RunRecord, len(s.history))
+		for id, recs := range s.history {
+			cp := make([]RunRecord, len(recs))
+			copy(cp, recs)
+			hist[id] = cp
+		}
+	}
+	s.mu.Unlock()
+
+	payload, err := json.Marshal(persistedState{
+		Automations: autos,
+		History:     hist,
+	})
+	if err != nil {
+		return err
+	}
+	return ss.SetSetting(ctx, StateSettingKey, string(payload))
 }
 
 func (s *Scheduler) recordHistory(rec RunRecord) {

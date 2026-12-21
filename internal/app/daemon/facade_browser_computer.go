@@ -7,12 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +24,7 @@ import (
 	"github.com/Code000-211/GORCA/internal/browser/screencast"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/rpc"
+	"github.com/Code000-211/GORCA/internal/workspace/fs"
 )
 
 // per-Daemon facade state registry. Stored outside Daemon struct so this
@@ -31,8 +35,15 @@ const (
 	maxBrowserLogEntries = 512
 	maxBrowserCMDLen     = 256
 	maxDownloadChunkSize = 16 * 1024 * 1024
+	maxImageReadBytes    = 16 * 1024 * 1024
 	maxEmulatorLogLines  = 1024
+	maxADBOutputBytes    = 1024 * 1024
+	emulatorProbeTimeout = 3 * time.Second
+	adbCommandTimeout    = 15 * time.Second
+	companionBootTimeout = 5 * time.Second
 )
+
+type browserPageCtxKey struct{}
 
 type browserCookie struct {
 	Name     string `json:"name"`
@@ -177,9 +188,13 @@ type browserTabState struct {
 
 	screencastActive bool
 	screencastSeq    uint64
+	latestFrame      []byte
 	captureActive    bool
 	streamCtrl       *screencast.StreamController
 	localTransport   *localCDPTransport
+	cdpTransport     screencast.CDPTransport
+	cdpSessionID     string
+	cdpWSURL         string
 
 	cmdMu   sync.Mutex
 	cmdLog  []browserCDPCommandRecord
@@ -220,22 +235,6 @@ type desktopBridgeState struct {
 	files          map[string][]byte
 }
 
-type computerAppEntry struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	PID    int    `json:"pid"`
-	Bundle string `json:"bundle,omitempty"`
-	Active bool   `json:"active"`
-}
-
-type computerWindowEntry struct {
-	ID     string           `json:"id"`
-	App    string           `json:"app"`
-	Title  string           `json:"title"`
-	Index  int              `json:"index"`
-	Bounds *screencast.Rect `json:"bounds,omitempty"`
-}
-
 type emulatorSessionState struct {
 	DeviceID       string                      `json:"deviceId"`
 	Name           string                      `json:"name"`
@@ -250,21 +249,27 @@ type emulatorSessionState struct {
 	LastFrameCount uint64                      `json:"lastFrameCount"`
 	LastError      string                      `json:"lastError,omitempty"`
 	stream         *screencast.AvccFrameStream `json:"-"`
+	streamCancel   context.CancelFunc          `json:"-"`
 }
 
 type browserFacadeState struct {
-	d *Daemon
+	d      *Daemon
+	events *EventBus
 
-	mu              sync.Mutex
-	boundPool       *browserpool.Pool
-	inputProxy      *screencast.FencedInputProxy
-	passwords       *screencast.PasswordStore
-	extensions      *screencast.ExtensionManager
-	treeBaselines   *screencast.TreeBaselines
-	companion       *screencast.CompanionWindow
-	atspiBridge     *screencast.AtspiBridge
-	emulatorInv     *screencast.EmulatorInventory
-	desktopEnvCheck func(string) string
+	registerHooksOnce sync.Once
+	shutdownOnce      sync.Once
+	companionMu       sync.Mutex
+
+	mu            sync.Mutex
+	boundPool     *browserpool.Pool
+	inputProxy    *screencast.FencedInputProxy
+	passwords     *screencast.PasswordStore
+	extensions    *screencast.ExtensionManager
+	treeBaselines *screencast.TreeBaselines
+	companion     *screencast.CompanionWindow
+	compBackend   *screencast.LinuxHostComputerBackend
+	atspiBridge   *screencast.AtspiBridge
+	emulatorInv   *screencast.EmulatorInventory
 
 	nextPageID     uint64
 	nextWTID       uint64
@@ -286,9 +291,6 @@ type browserFacadeState struct {
 	globalClip     string
 	clientHost     browserClientHostState
 	desktopBridge  desktopBridgeState
-
-	compApps    map[string]computerAppEntry
-	compWindows []computerWindowEntry
 
 	emuSessions map[string]*emulatorSessionState
 	emuActiveID string
@@ -347,23 +349,26 @@ func (d *Daemon) browserFacade() *browserFacadeState {
 		return existing.(*browserFacadeState)
 	}
 	now := time.Now().UnixMilli()
+	compBackend := screencast.NewLinuxHostComputerBackend(os.Getenv)
+	atspiBridge := screencast.NewAtspiBridge(compBackend, os.Getenv)
 	st := &browserFacadeState{
-		d:               d,
-		passwords:       screencast.NewPasswordStore(nil),
-		extensions:      screencast.NewExtensionManager(),
-		treeBaselines:   screencast.NewTreeBaselines(),
-		companion:       screencast.NewCompanionWindow(screencast.CompanionConfig{}),
-		atspiBridge:     screencast.NewAtspiBridge(nil, os.Getenv),
-		emulatorInv:     screencast.NewEmulatorInventory(),
-		desktopEnvCheck: os.Getenv,
-		nextPageID:      1,
-		nextWTID:        1,
-		nextAgentID:     1,
-		partitionIDs:    make(map[string]uint64),
-		agentIDs:        make(map[string]uint64),
-		tabs:            make(map[string]*browserTabState),
-		pidToPageID:     make(map[uint64]string),
-		defaultProfile:  "default",
+		d:              d,
+		events:         d.events,
+		passwords:      screencast.NewPasswordStore(nil),
+		extensions:     screencast.NewExtensionManager(),
+		treeBaselines:  screencast.NewTreeBaselines(),
+		companion:      screencast.NewCompanionWindow(screencast.CompanionConfig{}),
+		compBackend:    compBackend,
+		atspiBridge:    atspiBridge,
+		emulatorInv:    screencast.NewEmulatorInventory(),
+		nextPageID:     1,
+		nextWTID:       1,
+		nextAgentID:    1,
+		partitionIDs:   make(map[string]uint64),
+		agentIDs:       make(map[string]uint64),
+		tabs:           make(map[string]*browserTabState),
+		pidToPageID:    make(map[uint64]string),
+		defaultProfile: "default",
 		profiles: map[string]*browserProfile{
 			"default": {
 				ID:          "default",
@@ -392,11 +397,103 @@ func (d *Daemon) browserFacade() *browserFacadeState {
 			aborted:        make(map[string]bool),
 			files:          make(map[string][]byte),
 		},
-		compApps:    make(map[string]computerAppEntry),
 		emuSessions: make(map[string]*emulatorSessionState),
 	}
-	actual, _ := browserFacadeRegistry.LoadOrStore(d, st)
+	actual, loaded := browserFacadeRegistry.LoadOrStore(d, st)
+	if !loaded {
+		d.AddCleanup(st.shutdown)
+	}
 	return actual.(*browserFacadeState)
+}
+
+func (s *browserFacadeState) shutdown() {
+	s.shutdownOnce.Do(func() {
+		s.d.SetScreencastControlHandler(nil)
+
+		s.mu.Lock()
+		companion := s.companion
+		s.companion = nil
+		var ctrls []*screencast.StreamController
+		var localTrs []*localCDPTransport
+		var cdpTrs []screencast.CDPTransport
+		for _, tab := range s.tabs {
+			if tab.streamCtrl != nil {
+				ctrls = append(ctrls, tab.streamCtrl)
+				tab.streamCtrl = nil
+			}
+			if tab.localTransport != nil {
+				localTrs = append(localTrs, tab.localTransport)
+				tab.localTransport = nil
+			}
+			if tab.cdpTransport != nil {
+				cdpTrs = append(cdpTrs, tab.cdpTransport)
+				tab.cdpTransport = nil
+			}
+			if tab.grabNotify != nil {
+				close(tab.grabNotify)
+				tab.grabNotify = nil
+			}
+		}
+		var emuStreams []*screencast.AvccFrameStream
+		var emuCancels []context.CancelFunc
+		for _, sess := range s.emuSessions {
+			if sess.stream != nil {
+				emuStreams = append(emuStreams, sess.stream)
+				sess.stream = nil
+			}
+			if sess.streamCancel != nil {
+				emuCancels = append(emuCancels, sess.streamCancel)
+				sess.streamCancel = nil
+			}
+		}
+		compBackend := s.compBackend
+		s.mu.Unlock()
+
+		stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		for _, c := range ctrls {
+			_ = c.Stop(stopCtx)
+		}
+		for _, tr := range localTrs {
+			_ = tr.Close()
+		}
+		for _, tr := range cdpTrs {
+			_ = tr.Close()
+		}
+		if companion != nil {
+			_ = companion.Stop()
+		}
+		for _, fn := range emuCancels {
+			fn()
+		}
+		for _, es := range emuStreams {
+			es.Stop()
+		}
+		if compBackend != nil {
+			_ = compBackend.Close()
+		}
+		browserFacadeRegistry.Delete(s.d)
+	})
+}
+
+type tabTeardown struct {
+	ctrl    *screencast.StreamController
+	localTr *localCDPTransport
+	cdpTr   screencast.CDPTransport
+}
+
+func stopTabTeardowns(ctx context.Context, list []tabTeardown) {
+	for _, td := range list {
+		if td.ctrl != nil {
+			_ = td.ctrl.Stop(ctx)
+		}
+		if td.localTr != nil {
+			_ = td.localTr.Close()
+		}
+		if td.cdpTr != nil {
+			_ = td.cdpTr.Close()
+		}
+	}
 }
 
 // ensurePoolLocked returns the live *browserpool.Pool and FencedInputProxy,
@@ -420,20 +517,46 @@ func (s *browserFacadeState) ensurePoolLocked() (*browserpool.Pool, *screencast.
 	return p, s.inputProxy, nil
 }
 
-// sendCDPCommand handles FencedInputProxy commands without touching s.mu or pool.mu.
-func (s *browserFacadeState) sendCDPCommand(_ context.Context, method string, params map[string]any, sessionID string) (json.RawMessage, error) {
+// sendCDPCommand handles FencedInputProxy commands without holding s.mu or pool.mu.
+// When the target tab has a real CDP transport (WSCDPTransport), commands are
+// forwarded directly to Chrome/Chromium.
+func (s *browserFacadeState) sendCDPCommand(ctx context.Context, method string, params map[string]any, sessionID string) (json.RawMessage, error) {
+	pageID := ""
+	if v, ok := ctx.Value(browserPageCtxKey{}).(string); ok && v != "" {
+		pageID = v
+	} else if strings.HasPrefix(sessionID, "page:") {
+		pageID = strings.TrimPrefix(sessionID, "page:")
+	}
+
+	var tab *browserTabState
+	var cdpTr screencast.CDPTransport
+	var cdpSID string
+	var clip string
+	s.mu.Lock()
+	if pageID != "" {
+		tab = s.tabs[pageID]
+		if tab != nil {
+			cdpTr = tab.cdpTransport
+			cdpSID = tab.cdpSessionID
+		}
+	}
+	clip = s.globalClip
+	s.mu.Unlock()
+
+	if cdpTr != nil {
+		raw, err := cdpTr.SendCommand(ctx, method, params, cdpSID)
+		if tab != nil {
+			tab.recordCMD(method, params, cdpSID)
+		}
+		return raw, err
+	}
+
 	if method == "Runtime.evaluate" {
 		if expr, ok := params["expression"].(string); ok {
 			if strings.Contains(expr, "writeText") {
-				if val, has := params["value"].(string); has {
-					_ = val
-				}
 				return json.RawMessage(`{"result":{"type":"undefined"}}`), nil
 			}
 			if strings.Contains(expr, "readText") {
-				s.mu.Lock()
-				clip := s.globalClip
-				s.mu.Unlock()
 				payload, _ := json.Marshal(map[string]any{
 					"result": map[string]any{"type": "string", "value": clip},
 				})
@@ -441,17 +564,152 @@ func (s *browserFacadeState) sendCDPCommand(_ context.Context, method string, pa
 			}
 		}
 	}
-	// Resolve tab by sessionID if encoded as "page:<id>" and record command log.
-	if strings.HasPrefix(sessionID, "page:") {
-		pageID := strings.TrimPrefix(sessionID, "page:")
-		s.mu.Lock()
-		tab := s.tabs[pageID]
-		s.mu.Unlock()
-		if tab != nil {
-			tab.recordCMD(method, params, sessionID)
-		}
+	if tab != nil {
+		tab.recordCMD(method, params, sessionID)
 	}
 	return json.RawMessage(`{}`), nil
+}
+
+func (s *browserFacadeState) tabCDPTransport(pageID string) (screencast.CDPTransport, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tab := s.tabs[pageID]; tab != nil {
+		return tab.cdpTransport, tab.cdpSessionID
+	}
+	return nil, ""
+}
+
+func pickFreeLoopbackPort() (int, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port, nil
+}
+
+func (s *browserFacadeState) resolveCDPWSURL(ctx context.Context, rawURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("%w: invalid cdpUrl %q", contracts.ErrInvalidParams, rawURL)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "ws", "wss":
+		return rawURL, nil
+	case "http", "https":
+		s.mu.Lock()
+		cw := s.companion
+		s.mu.Unlock()
+		if cw == nil {
+			cw = screencast.NewCompanionWindow(screencast.CompanionConfig{})
+		}
+		target, err := cw.AttachTarget(ctx, rawURL, "")
+		if err != nil {
+			return "", err
+		}
+		return target.WebSocketDebuggerURL, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported cdpUrl scheme %q", contracts.ErrInvalidParams, u.Scheme)
+	}
+}
+
+// connectLiveCDP attaches a real WSCDPTransport either directly to cdpURL or by
+// lazily launching the Chrome/Chromium companion window when a binary is installed.
+// When cdpURL is empty and no Chrome binary is present, returns (nil, "", false, nil)
+// so headless test environments fall back cleanly to localCDPTransport.
+func (s *browserFacadeState) connectLiveCDP(ctx context.Context, targetURL, cdpURL string) (screencast.CDPTransport, string, bool, error) {
+	if strings.TrimSpace(cdpURL) != "" {
+		wsURL, err := s.resolveCDPWSURL(ctx, cdpURL)
+		if err != nil {
+			return nil, "", false, err
+		}
+		tr, err := screencast.DialWSCDPTransport(ctx, wsURL)
+		if err != nil {
+			return nil, "", false, err
+		}
+		return tr, wsURL, true, nil
+	}
+
+	bin, err := screencast.DiscoverChromeBinary("", nil, nil)
+	if err != nil {
+		if errors.Is(err, screencast.ErrChromeNotFound) {
+			return nil, "", false, nil
+		}
+		return nil, "", false, err
+	}
+
+	s.companionMu.Lock()
+	defer s.companionMu.Unlock()
+
+	s.mu.Lock()
+	cw := s.companion
+	s.mu.Unlock()
+
+	if cw == nil || cw.PID() == 0 {
+		port, err := pickFreeLoopbackPort()
+		if err != nil {
+			return nil, "", false, err
+		}
+		profileDir := filepath.Join(s.d.cfg.DataRoot, "browser", "companion-profile")
+		_ = os.MkdirAll(profileDir, 0o700)
+		var extraArgs []string
+		if strings.TrimSpace(os.Getenv("DISPLAY")) == "" && strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == "" {
+			extraArgs = append(extraArgs, "--headless=new", "--disable-gpu")
+		}
+		if os.Geteuid() == 0 {
+			extraArgs = append(extraArgs, "--no-sandbox")
+		}
+		launchURL := targetURL
+		if launchURL == "" {
+			launchURL = "about:blank"
+		}
+		cw = screencast.NewCompanionWindow(screencast.CompanionConfig{
+			URL:         launchURL,
+			UserDataDir: profileDir,
+			DebugPort:   port,
+			BinaryPath:  bin,
+			ExtraArgs:   extraArgs,
+		})
+		if err := cw.Start(s.d.LiveContext()); err != nil {
+			return nil, "", false, err
+		}
+		s.mu.Lock()
+		s.companion = cw
+		s.mu.Unlock()
+	}
+
+	var target screencast.CDPTarget
+	deadline := time.Now().Add(companionBootTimeout)
+	for {
+		t, terr := cw.AttachTarget(ctx, "", "")
+		if terr == nil && t.WebSocketDebuggerURL != "" {
+			target = t
+			break
+		}
+		if time.Now().After(deadline) {
+			if terr == nil {
+				terr = errors.New("screencast: companion CDP target unavailable")
+			}
+			return nil, "", false, terr
+		}
+		select {
+		case <-ctx.Done():
+			return nil, "", false, ctx.Err()
+		case <-s.d.LiveContext().Done():
+			return nil, "", false, s.d.LiveContext().Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	tr, err := screencast.DialWSCDPTransport(ctx, target.WebSocketDebuggerURL)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if targetURL != "" && targetURL != "about:blank" && target.URL != targetURL {
+		_, _ = tr.SendCommand(ctx, "Page.navigate", map[string]any{"url": targetURL}, "")
+	}
+	return tr, target.WebSocketDebuggerURL, true, nil
 }
 
 func (t *browserTabState) recordCMD(method string, params map[string]any, sessionID string) {
@@ -499,12 +757,14 @@ func (s *browserFacadeState) agentNumLocked(agentID string) uint64 {
 	return v
 }
 
-// syncTabsWithPoolLocked removes tabs whose pool entry was evicted or closed.
-func (s *browserFacadeState) syncTabsWithPoolLocked(snap browserpool.State) {
+// syncTabsWithPoolLocked removes tabs whose pool entry was evicted or closed,
+// returning their streams/transports for lock-free teardown outside s.mu.
+func (s *browserFacadeState) syncTabsWithPoolLocked(snap browserpool.State) []tabTeardown {
 	statusByPID := make(map[uint64]browserpool.PageStatusKind, len(snap.Pages))
 	for _, pg := range snap.Pages {
 		statusByPID[pg.ID] = pg.Status
 	}
+	var teardowns []tabTeardown
 	kept := make([]string, 0, len(s.tabOrder))
 	for _, id := range s.tabOrder {
 		tab, ok := s.tabs[id]
@@ -513,6 +773,16 @@ func (s *browserFacadeState) syncTabsWithPoolLocked(snap browserpool.State) {
 		}
 		st, exists := statusByPID[tab.pid]
 		if !exists || st == browserpool.PageClosed {
+			if tab.streamCtrl != nil || tab.localTransport != nil || tab.cdpTransport != nil {
+				teardowns = append(teardowns, tabTeardown{
+					ctrl:    tab.streamCtrl,
+					localTr: tab.localTransport,
+					cdpTr:   tab.cdpTransport,
+				})
+				tab.streamCtrl = nil
+				tab.localTransport = nil
+				tab.cdpTransport = nil
+			}
 			delete(s.tabs, id)
 			delete(s.pidToPageID, tab.pid)
 			if tab.grabNotify != nil {
@@ -533,6 +803,7 @@ func (s *browserFacadeState) syncTabsWithPoolLocked(snap browserpool.State) {
 			}
 		}
 	}
+	return teardowns
 }
 
 func (s *browserFacadeState) pageInfoLocked(tab *browserTabState, snap browserpool.State) map[string]any {
@@ -566,6 +837,7 @@ func (s *browserFacadeState) pageInfoLocked(tab *browserTabState, snap browserpo
 		"viewport":        tab.viewport,
 		"grabMode":        tab.grabMode,
 		"screencast":      tab.screencastActive,
+		"live":            tab.cdpTransport != nil,
 	}
 }
 
@@ -616,8 +888,18 @@ func (s *browserFacadeState) ensureStreamCtrlLocked(tab *browserTabState, p *bro
 	if tab.streamCtrl != nil {
 		return tab.streamCtrl
 	}
-	tr := &localCDPTransport{}
-	tab.localTransport = tr
+	var tr screencast.CDPTransport
+	sessionID := ""
+	if tab.cdpTransport != nil {
+		tr = tab.cdpTransport
+		sessionID = tab.cdpSessionID
+	} else {
+		localTr := &localCDPTransport{}
+		tab.localTransport = localTr
+		tr = localTr
+		sessionID = "page:" + tab.pageID
+	}
+	pageID := tab.pageID
 	ctrl := screencast.NewStreamController(tr, p, screencast.StreamOptions{
 		Format:            screencast.FormatJPEG,
 		Quality:           80,
@@ -627,9 +909,33 @@ func (s *browserFacadeState) ensureStreamCtrlLocked(tab *browserTabState, p *bro
 		ViewportHeight:    tab.viewport.Height,
 		DeviceScaleFactor: tab.viewport.DeviceScaleFactor,
 		Mobile:            tab.viewport.Mobile,
-		SessionID:         "page:" + tab.pageID,
+		SessionID:         sessionID,
+		OnFrame: func(encoded []byte) bool {
+			frameCopy := make([]byte, len(encoded))
+			copy(frameCopy, encoded)
+			seq, _ := screencast.ReadFrameSeq(frameCopy)
+			s.mu.Lock()
+			tab.latestFrame = frameCopy
+			if uint64(seq) > tab.screencastSeq {
+				tab.screencastSeq = uint64(seq)
+			}
+			ev := s.events
+			s.mu.Unlock()
+			s.d.BroadcastScreencastFrame(frameCopy)
+			if ev != nil {
+				ev.Publish("browser.screencast.frame", map[string]any{
+					"pageId": pageID,
+					"seq":    seq,
+					"size":   len(frameCopy),
+				})
+			}
+			return true
+		},
 		ReadZoomFactor: func() float64 {
-			return tab.zoom
+			s.mu.Lock()
+			z := tab.zoom
+			s.mu.Unlock()
+			return z
 		},
 	})
 	tab.streamCtrl = ctrl
@@ -783,7 +1089,7 @@ func (s *browserFacadeState) withFencedAction(
 		defer func() { _ = p.ReleaseLease(pid, fence.Token) }()
 	}
 
-	if err := fn(ctx, p, ip, tab, fence); err != nil {
+	if err := fn(context.WithValue(ctx, browserPageCtxKey{}, tab.pageID), p, ip, tab, fence); err != nil {
 		return nil, err
 	}
 	return tab, nil
@@ -845,6 +1151,7 @@ func cloneEmuSession(sess *emulatorSessionState) emulatorSessionState {
 	cp.InstalledApps = append([]string(nil), sess.InstalledApps...)
 	cp.Logs = nil
 	cp.stream = nil
+	cp.streamCancel = nil
 	return cp
 }
 
@@ -904,12 +1211,68 @@ func (s *browserFacadeState) resolveDownloadLocked(id string) (*browserDownloadR
 // across browser (135), desktopBrowserBridge (7), computer (16), and emulator (21).
 func (d *Daemon) registerBrowserComputerDomainFacades(r *rpc.Router) {
 	s := d.browserFacade()
+	s.mu.Lock()
+	if s.events == nil {
+		s.events = d.events
+	}
+	s.mu.Unlock()
+	s.registerHooksOnce.Do(func() {
+		d.SetScreencastControlHandler(s.handleInboundScreencastControl)
+	})
 	d.registerBrowserCoreFacades(r, s)
 	d.registerBrowserGrabAndHostFacades(r, s)
 	d.registerBrowserProfileStorageFacades(r, s)
 	d.registerDesktopBrowserBridgeFacades(r, s)
 	d.registerComputerUseFacades(r, s)
 	d.registerEmulatorFacades(r, s)
+}
+
+func (s *browserFacadeState) handleInboundScreencastControl(_ string, payload []byte) error {
+	msg, err := screencast.DecodeControlMessage(payload)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	var tab *browserTabState
+	if s.currentPageID != "" {
+		if t := s.tabs[s.currentPageID]; t != nil && t.streamCtrl != nil {
+			tab = t
+		}
+	}
+	if tab == nil {
+		for _, id := range s.tabOrder {
+			if t := s.tabs[id]; t != nil && t.streamCtrl != nil && t.screencastActive {
+				tab = t
+				break
+			}
+		}
+	}
+	var ctrl *screencast.StreamController
+	if tab != nil {
+		if msg.Opcode == screencast.OpcodeAck && uint64(msg.Seq) > tab.screencastSeq {
+			tab.screencastSeq = uint64(msg.Seq)
+		}
+		if msg.Opcode == screencast.OpcodeUpdateViewport {
+			if msg.Viewport.ViewportWidth != nil && *msg.Viewport.ViewportWidth > 0 {
+				tab.viewport.Width = int(math.Round(*msg.Viewport.ViewportWidth))
+			}
+			if msg.Viewport.ViewportHeight != nil && *msg.Viewport.ViewportHeight > 0 {
+				tab.viewport.Height = int(math.Round(*msg.Viewport.ViewportHeight))
+			}
+			if msg.Viewport.DeviceScaleFactor != nil && *msg.Viewport.DeviceScaleFactor > 0 {
+				tab.viewport.DeviceScaleFactor = *msg.Viewport.DeviceScaleFactor
+			}
+			if msg.Viewport.Mobile != nil {
+				tab.viewport.Mobile = *msg.Viewport.Mobile
+			}
+		}
+		ctrl = tab.streamCtrl
+	}
+	s.mu.Unlock()
+	if ctrl == nil {
+		return nil
+	}
+	return ctrl.HandleControlMessage(s.d.LiveContext(), msg)
 }
 
 func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState) {
@@ -950,33 +1313,39 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			URL         string `json:"url"`
 			Title       string `json:"title"`
 			SwitchTo    *bool  `json:"switchTo"`
+			CDPURL      string `json:"cdpUrl"`
+			Live        *bool  `json:"live"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		snap := p.Snapshot()
-		s.syncTabsWithPoolLocked(snap)
+		evicted := s.syncTabsWithPoolLocked(snap)
 		pageID := strings.TrimSpace(req.PageID)
 		if pageID == "" {
 			pageID = s.nextIDLocked("page")
 		}
 		if _, exists := s.tabs[pageID]; exists {
+			s.mu.Unlock()
+			stopTabTeardowns(ctx, evicted)
 			return nil, mapBrowserError(browserpool.ErrDuplicatePageID)
 		}
 		pid := s.nextPageID
 		s.nextPageID++
 		wtID := s.partitionNumLocked(req.PartitionID)
 		if err := p.OpenPageContext(ctx, pid, wtID); err != nil {
+			s.mu.Unlock()
+			stopTabTeardowns(ctx, evicted)
 			return nil, mapBrowserError(err)
 		}
 		snap = p.Snapshot()
-		s.syncTabsWithPoolLocked(snap)
+		evicted = append(evicted, s.syncTabsWithPoolLocked(snap)...)
 		prevCurrent := s.currentPageID
 		tab := s.newTabLocked(pageID, req.PartitionID, req.ProfileID, req.URL, req.Title, pid)
 		if req.SwitchTo != nil && !*req.SwitchTo && prevCurrent != "" {
@@ -984,7 +1353,39 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 				s.currentPageID = prevCurrent
 			}
 		}
+		wantLive := strings.TrimSpace(req.CDPURL) != "" || (req.Live != nil && *req.Live)
 		info := s.pageInfoLocked(tab, snap)
+		s.mu.Unlock()
+		stopTabTeardowns(ctx, evicted)
+
+		if wantLive {
+			tr, wsURL, live, cerr := s.connectLiveCDP(ctx, req.URL, req.CDPURL)
+			if cerr != nil {
+				_ = p.ClosePageContext(ctx, pid)
+				s.mu.Lock()
+				td := s.syncTabsWithPoolLocked(p.Snapshot())
+				s.mu.Unlock()
+				stopTabTeardowns(ctx, td)
+				return nil, cerr
+			}
+			if tr != nil {
+				stillPresent := false
+				s.mu.Lock()
+				if cur, ok := s.tabs[pageID]; ok {
+					cur.cdpTransport = tr
+					cur.cdpWSURL = wsURL
+					cur.cdpSessionID = ""
+					stillPresent = true
+					info = s.pageInfoLocked(cur, p.Snapshot())
+				}
+				s.mu.Unlock()
+				if !stillPresent {
+					_ = tr.Close()
+				}
+			}
+			info["live"] = live
+			info["cdpConnected"] = tr != nil
+		}
 		info["ok"] = true
 		return info, nil
 	})
@@ -997,28 +1398,42 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		snap := p.Snapshot()
 		tab, err := s.resolveTabLocked(req.PageID, snap)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
-		if err := p.ClosePageContext(ctx, tab.pid); err != nil {
+		pid := tab.pid
+		pageID := tab.pageID
+		s.mu.Unlock()
+
+		if err := p.ClosePageContext(ctx, pid); err != nil {
 			return nil, mapBrowserError(err)
 		}
-		if tab.streamCtrl != nil {
-			_ = tab.streamCtrl.Stop(ctx)
+
+		s.mu.Lock()
+		var td tabTeardown
+		if cur, ok := s.tabs[pageID]; ok {
+			td = tabTeardown{
+				ctrl:    cur.streamCtrl,
+				localTr: cur.localTransport,
+				cdpTr:   cur.cdpTransport,
+			}
+			cur.streamCtrl = nil
+			cur.localTransport = nil
+			cur.cdpTransport = nil
 		}
-		if tab.localTransport != nil {
-			_ = tab.localTransport.Close()
-		}
-		closedID := tab.pageID
-		s.syncTabsWithPoolLocked(p.Snapshot())
-		return map[string]any{"ok": true, "pageId": closedID}, nil
+		more := s.syncTabsWithPoolLocked(p.Snapshot())
+		s.mu.Unlock()
+
+		stopTabTeardowns(ctx, append([]tabTeardown{td}, more...))
+		return map[string]any{"ok": true, "pageId": pageID}, nil
 	})
 
 	r.Register("browser.tabCurrent", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -1230,7 +1645,12 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, fmt.Errorf("%w: url is required", contracts.ErrInvalidParams)
 		}
 		tab, err := s.withFencedAction(ctx, req.fenceParams, true, func(execCtx context.Context, p *browserpool.Pool, ip *screencast.FencedInputProxy, tab *browserTabState, fence screencast.LeaseFence) error {
-			return ip.ExecuteFenced(execCtx, fence, func(_ context.Context) error {
+			return ip.ExecuteFenced(execCtx, fence, func(fctx context.Context) error {
+				if cdpTr, sid := s.tabCDPTransport(tab.pageID); cdpTr != nil {
+					if _, err := cdpTr.SendCommand(fctx, "Page.navigate", map[string]any{"url": req.URL}, sid); err != nil {
+						return err
+					}
+				}
 				s.mu.Lock()
 				s.pushTabHistoryLocked(tab, req.URL)
 				if req.Title != "" {
@@ -1268,7 +1688,12 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, fmt.Errorf("%w: url is required", contracts.ErrInvalidParams)
 		}
 		tab, err := s.withFencedAction(ctx, req.fenceParams, true, func(execCtx context.Context, _ *browserpool.Pool, ip *screencast.FencedInputProxy, tab *browserTabState, fence screencast.LeaseFence) error {
-			return ip.ExecuteFenced(execCtx, fence, func(_ context.Context) error {
+			return ip.ExecuteFenced(execCtx, fence, func(fctx context.Context) error {
+				if cdpTr, sid := s.tabCDPTransport(tab.pageID); cdpTr != nil {
+					if _, err := cdpTr.SendCommand(fctx, "Page.navigate", map[string]any{"url": req.URL}, sid); err != nil {
+						return err
+					}
+				}
 				s.mu.Lock()
 				s.pushTabHistoryLocked(tab, req.URL)
 				s.mu.Unlock()
@@ -1288,7 +1713,12 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		tab, err := s.withFencedAction(ctx, fp, false, func(execCtx context.Context, _ *browserpool.Pool, ip *screencast.FencedInputProxy, tab *browserTabState, fence screencast.LeaseFence) error {
-			return ip.ExecuteFenced(execCtx, fence, func(_ context.Context) error {
+			return ip.ExecuteFenced(execCtx, fence, func(fctx context.Context) error {
+				if cdpTr, sid := s.tabCDPTransport(tab.pageID); cdpTr != nil {
+					if _, err := cdpTr.SendCommand(fctx, "Runtime.evaluate", map[string]any{"expression": "history.back()"}, sid); err != nil {
+						return err
+					}
+				}
 				s.mu.Lock()
 				if tab.historyIdx > 0 {
 					tab.historyIdx--
@@ -1314,7 +1744,12 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		tab, err := s.withFencedAction(ctx, fp, false, func(execCtx context.Context, _ *browserpool.Pool, ip *screencast.FencedInputProxy, tab *browserTabState, fence screencast.LeaseFence) error {
-			return ip.ExecuteFenced(execCtx, fence, func(_ context.Context) error {
+			return ip.ExecuteFenced(execCtx, fence, func(fctx context.Context) error {
+				if cdpTr, sid := s.tabCDPTransport(tab.pageID); cdpTr != nil {
+					if _, err := cdpTr.SendCommand(fctx, "Runtime.evaluate", map[string]any{"expression": "history.forward()"}, sid); err != nil {
+						return err
+					}
+				}
 				s.mu.Lock()
 				if tab.historyIdx < len(tab.history)-1 {
 					tab.historyIdx++
@@ -1343,7 +1778,12 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		tab, err := s.withFencedAction(ctx, req.fenceParams, false, func(execCtx context.Context, _ *browserpool.Pool, ip *screencast.FencedInputProxy, tab *browserTabState, fence screencast.LeaseFence) error {
-			return ip.ExecuteFenced(execCtx, fence, func(_ context.Context) error {
+			return ip.ExecuteFenced(execCtx, fence, func(fctx context.Context) error {
+				if cdpTr, sid := s.tabCDPTransport(tab.pageID); cdpTr != nil {
+					if _, err := cdpTr.SendCommand(fctx, "Page.reload", map[string]any{"ignoreCache": req.IgnoreCache}, sid); err != nil {
+						return err
+					}
+				}
 				tab.recordCMD("Page.reload", map[string]any{"ignoreCache": req.IgnoreCache}, "page:"+tab.pageID)
 				return nil
 			})
@@ -1363,18 +1803,26 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		tab, err := s.resolveTabLocked(fp.PageID, p.Snapshot())
 		if err != nil {
+			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
 		tab.loading = false
-		tab.recordCMD("Page.stopLoading", nil, "page:"+tab.pageID)
-		return map[string]any{"ok": true, "pageId": tab.pageID}, nil
+		pageID := tab.pageID
+		cdpTr := tab.cdpTransport
+		cdpSID := tab.cdpSessionID
+		s.mu.Unlock()
+		if cdpTr != nil {
+			_, _ = cdpTr.SendCommand(ctx, "Page.stopLoading", nil, cdpSID)
+		}
+		tab.recordCMD("Page.stopLoading", nil, "page:"+pageID)
+		return map[string]any{"ok": true, "pageId": pageID}, nil
 	})
 
 	// --- Dialogs & Certificate & FileChooser ---
@@ -1693,7 +2141,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 				return nil, err
 			}
 			tab, err := s.withFencedAction(ctx, req.fenceParams, false, func(execCtx context.Context, _ *browserpool.Pool, ip *screencast.FencedInputProxy, tab *browserTabState, fence screencast.LeaseFence) error {
-				return ip.ExecuteFenced(execCtx, fence, func(_ context.Context) error {
+				return ip.ExecuteFenced(execCtx, fence, func(fctx context.Context) error {
 					payload := map[string]any{"selector": req.Selector, "ref": req.Ref}
 					if req.Text != "" {
 						payload["text"] = req.Text
@@ -1714,6 +2162,53 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 					if req.DeltaX != 0 || req.DeltaY != 0 {
 						payload["deltaX"] = req.DeltaX
 						payload["deltaY"] = req.DeltaY
+					}
+					if cdpTr, sid := s.tabCDPTransport(tab.pageID); cdpTr != nil {
+						switch method {
+						case "browser.click", "browser.dblclick":
+							if req.X != nil && req.Y != nil {
+								clicks := 1
+								if method == "browser.dblclick" {
+									clicks = 2
+								}
+								if _, err := cdpTr.SendCommand(fctx, "Input.dispatchMouseEvent", map[string]any{
+									"type": "mousePressed", "x": *req.X, "y": *req.Y, "button": "left", "clickCount": clicks,
+								}, sid); err != nil {
+									return err
+								}
+								if _, err := cdpTr.SendCommand(fctx, "Input.dispatchMouseEvent", map[string]any{
+									"type": "mouseReleased", "x": *req.X, "y": *req.Y, "button": "left", "clickCount": clicks,
+								}, sid); err != nil {
+									return err
+								}
+							} else if req.Selector != "" {
+								selJSON, _ := json.Marshal(req.Selector)
+								js := fmt.Sprintf("(()=>{const el=document.querySelector(%s);if(!el)return false;el.click();return true})()", string(selJSON))
+								if method == "browser.dblclick" {
+									js = fmt.Sprintf("(()=>{const el=document.querySelector(%s);if(!el)return false;el.dispatchEvent(new MouseEvent('dblclick',{bubbles:true}));return true})()", string(selJSON))
+								}
+								if _, err := cdpTr.SendCommand(fctx, "Runtime.evaluate", map[string]any{"expression": js, "returnByValue": true}, sid); err != nil {
+									return err
+								}
+							}
+						case "browser.fill", "browser.type":
+							if req.Selector != "" {
+								selJSON, _ := json.Marshal(req.Selector)
+								val := req.Text
+								if val == "" && req.Value != nil {
+									val = fmt.Sprint(req.Value)
+								}
+								valJSON, _ := json.Marshal(val)
+								js := fmt.Sprintf("(()=>{const el=document.querySelector(%s);if(!el)return false;el.focus();el.value=%s;el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));return true})()", string(selJSON), string(valJSON))
+								if _, err := cdpTr.SendCommand(fctx, "Runtime.evaluate", map[string]any{"expression": js, "returnByValue": true}, sid); err != nil {
+									return err
+								}
+							} else if req.Text != "" {
+								if _, err := cdpTr.SendCommand(fctx, "Input.insertText", map[string]any{"text": req.Text}, sid); err != nil {
+									return err
+								}
+							}
+						}
 					}
 					tab.recordCMD(cdpMethod, payload, "page:"+tab.pageID)
 					return nil
@@ -1778,7 +2273,39 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		}
 		var result any
 		tab, err := s.withFencedAction(ctx, req.fenceParams, false, func(execCtx context.Context, _ *browserpool.Pool, ip *screencast.FencedInputProxy, tab *browserTabState, fence screencast.LeaseFence) error {
-			return ip.ExecuteFenced(execCtx, fence, func(_ context.Context) error {
+			return ip.ExecuteFenced(execCtx, fence, func(fctx context.Context) error {
+				if cdpTr, sid := s.tabCDPTransport(tab.pageID); cdpTr != nil {
+					raw, cerr := cdpTr.SendCommand(fctx, "Runtime.evaluate", map[string]any{
+						"expression":    expr,
+						"returnByValue": true,
+						"awaitPromise":  true,
+					}, sid)
+					if cerr != nil {
+						return cerr
+					}
+					var evalResp struct {
+						Result struct {
+							Type  string `json:"type"`
+							Value any    `json:"value"`
+						} `json:"result"`
+						ExceptionDetails *struct {
+							Text string `json:"text"`
+						} `json:"exceptionDetails"`
+					}
+					if jerr := json.Unmarshal(raw, &evalResp); jerr == nil {
+						if evalResp.ExceptionDetails != nil && evalResp.ExceptionDetails.Text != "" {
+							return fmt.Errorf("eval error: %s", evalResp.ExceptionDetails.Text)
+						}
+						result = evalResp.Result.Value
+					} else {
+						result = string(raw)
+					}
+					s.mu.Lock()
+					tab.lastEval = result
+					s.mu.Unlock()
+					tab.recordCMD("Runtime.evaluate", map[string]any{"expression": expr}, sid)
+					return nil
+				}
 				s.mu.Lock()
 				switch strings.TrimSpace(expr) {
 				case "document.title":
@@ -1987,7 +2514,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 	})
 
 	// --- Snapshots, Screenshots, PDFs, Images ---
-	r.Register("browser.snapshot", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("browser.snapshot", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			PageID   string `json:"pageId"`
 			TreeDiff bool   `json:"treeDiff"`
@@ -1996,26 +2523,81 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		tab, err := s.resolveTabLocked(req.PageID, p.Snapshot())
 		if err != nil {
+			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
-		text, diff := s.buildTabSnapshotLocked(tab, req.TreeDiff)
+		cdpTr := tab.cdpTransport
+		cdpSID := tab.cdpSessionID
+		pageID := tab.pageID
+		pid := tab.pid
+		s.mu.Unlock()
+
+		var liveTree string
+		var liveTitle string
+		var liveURL string
+		if cdpTr != nil {
+			raw, cerr := cdpTr.SendCommand(ctx, "Runtime.evaluate", map[string]any{
+				"expression":    `JSON.stringify({title:document.title||"",url:location.href||"",text:(document.body&&document.body.innerText||"").slice(0,16384)})`,
+				"returnByValue": true,
+			}, cdpSID)
+			if cerr != nil {
+				return nil, cerr
+			}
+			var evalResp struct {
+				Result struct {
+					Value string `json:"value"`
+				} `json:"result"`
+			}
+			if jerr := json.Unmarshal(raw, &evalResp); jerr == nil && evalResp.Result.Value != "" {
+				var snapData struct {
+					Title string `json:"title"`
+					URL   string `json:"url"`
+					Text  string `json:"text"`
+				}
+				if jerr := json.Unmarshal([]byte(evalResp.Result.Value), &snapData); jerr == nil {
+					liveTitle = snapData.Title
+					liveURL = snapData.URL
+					liveTree = fmt.Sprintf("Page %s: %q (%s)\n[0] document %q\n%s", pageID, liveTitle, liveURL, liveTitle, snapData.Text)
+				}
+			}
+		}
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		cur, ok := s.tabs[pageID]
+		if !ok {
+			return nil, mapBrowserError(browserpool.ErrPageNotFound)
+		}
+		if liveTitle != "" {
+			cur.title = liveTitle
+		}
+		if liveURL != "" {
+			cur.url = liveURL
+		}
+		var text string
+		var diff *screencast.TreeDiff
+		if liveTree != "" {
+			text, diff = s.treeBaselines.Apply("browser:"+cur.pageID, int(pid), cur.pageID, s.nextIDLocked("snap"), liveTree, req.TreeDiff)
+		} else {
+			text, diff = s.buildTabSnapshotLocked(cur, req.TreeDiff)
+		}
 		return map[string]any{
-			"pageId":   tab.pageID,
-			"url":      tab.url,
-			"title":    tab.title,
+			"pageId":   cur.pageID,
+			"url":      cur.url,
+			"title":    cur.title,
 			"treeText": text,
 			"treeDiff": diff,
 		}, nil
 	})
 
-	capturePNG := func(params json.RawMessage, fullPage bool) (any, error) {
+	capturePNG := func(ctx context.Context, params json.RawMessage, fullPage bool) (any, error) {
 		var req struct {
 			PageID string `json:"pageId"`
 		}
@@ -2023,32 +2605,56 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		tab, err := s.resolveTabLocked(req.PageID, p.Snapshot())
 		if err != nil {
+			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
+		pageID := tab.pageID
+		vp := tab.viewport
+		cdpTr := tab.cdpTransport
+		cdpSID := tab.cdpSessionID
+		s.mu.Unlock()
+
 		const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+		dataB64 := tinyPNG
+		if cdpTr != nil {
+			raw, cerr := cdpTr.SendCommand(ctx, "Page.captureScreenshot", map[string]any{
+				"format":                "png",
+				"captureBeyondViewport": fullPage,
+			}, cdpSID)
+			if cerr != nil {
+				return nil, cerr
+			}
+			var shotResp struct {
+				Data string `json:"data"`
+			}
+			if jerr := json.Unmarshal(raw, &shotResp); jerr != nil {
+				return nil, jerr
+			}
+			dataB64 = shotResp.Data
+		}
 		return map[string]any{
-			"pageId":   tab.pageID,
+			"pageId":   pageID,
 			"format":   "png",
 			"fullPage": fullPage,
-			"data":     tinyPNG,
-			"viewport": tab.viewport,
+			"data":     dataB64,
+			"viewport": vp,
 		}, nil
 	}
-	r.Register("browser.screenshot", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		return capturePNG(params, false)
+	r.Register("browser.screenshot", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		return capturePNG(ctx, params, false)
 	})
-	r.Register("browser.fullScreenshot", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		return capturePNG(params, true)
+	r.Register("browser.fullScreenshot", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		return capturePNG(ctx, params, true)
 	})
 
-	r.Register("browser.pdf", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("browser.pdf", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			PageID string `json:"pageId"`
 		}
@@ -2056,25 +2662,56 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		tab, err := s.resolveTabLocked(req.PageID, p.Snapshot())
 		if err != nil {
+			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
+		pageID := tab.pageID
+		tabURL := tab.url
+		cdpTr := tab.cdpTransport
+		cdpSID := tab.cdpSessionID
+		s.mu.Unlock()
+
+		var pdfBytes []byte
+		if cdpTr != nil {
+			raw, cerr := cdpTr.SendCommand(ctx, "Page.printToPDF", map[string]any{
+				"printBackground": true,
+			}, cdpSID)
+			if cerr != nil {
+				return nil, cerr
+			}
+			var pdfResp struct {
+				Data string `json:"data"`
+			}
+			if jerr := json.Unmarshal(raw, &pdfResp); jerr != nil {
+				return nil, jerr
+			}
+			decoded, derr := base64.StdEncoding.DecodeString(pdfResp.Data)
+			if derr != nil {
+				return nil, derr
+			}
+			pdfBytes = decoded
+		} else {
+			pdfBytes = []byte("%PDF-1.4\n% " + tabURL + "\n%%EOF\n")
+		}
+
+		s.mu.Lock()
 		pdfID := s.nextIDLocked("pdf")
-		pdfBytes := []byte("%PDF-1.4\n% " + tab.url + "\n%%EOF\n")
 		rec := &browserPrintPDFRecord{
 			ID:          pdfID,
-			PageID:      tab.pageID,
+			PageID:      pageID,
 			Data:        pdfBytes,
 			SizeBytes:   len(pdfBytes),
 			CreatedAtMs: time.Now().UnixMilli(),
 		}
 		s.printPDFs[pdfID] = rec
+		s.mu.Unlock()
 		return map[string]any{
 			"id":        rec.ID,
 			"pageId":    rec.PageID,
@@ -2130,8 +2767,31 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		if req.Path != "" {
-			data, err := os.ReadFile(filepath.Clean(req.Path))
+			if strings.ContainsRune(req.Path, 0) {
+				return nil, contracts.NewCodedError("path_not_allowed", "NUL byte rejected in image path", nil, fs.ErrPathEscape)
+			}
+			for _, seg := range strings.Split(filepath.ToSlash(req.Path), "/") {
+				if seg == ".." {
+					return nil, contracts.NewCodedError("path_not_allowed", "parent directory traversal rejected in image path", nil, fs.ErrPathEscape)
+				}
+			}
+			roots := []string{
+				filepath.Join(d.cfg.DataRoot, "browser"),
+				filepath.Join(d.cfg.DataRoot, "clipboard"),
+				filepath.Join(d.cfg.DataRoot, "artifacts"),
+				os.TempDir(),
+			}
+			data, err := readAllowedImageFile(roots, req.Path, maxImageReadBytes)
 			if err != nil {
+				if errors.Is(err, fs.ErrPathEscape) {
+					return nil, contracts.NewCodedError("path_not_allowed", err.Error(), nil, err)
+				}
+				if errors.Is(err, fs.ErrNotRegularFile) {
+					return nil, contracts.NewCodedError("not_regular_file", err.Error(), nil, err)
+				}
+				if errors.Is(err, fs.ErrFileTooLarge) {
+					return nil, contracts.NewCodedError("file_too_large", err.Error(), nil, err)
+				}
 				return nil, err
 			}
 			return map[string]any{"ok": true, "size": len(data), "data": base64.StdEncoding.EncodeToString(data)}, nil
@@ -2172,6 +2832,8 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			MaxWidth      int    `json:"maxWidth"`
 			MaxHeight     int    `json:"maxHeight"`
 			EveryNthFrame int    `json:"everyNthFrame"`
+			CDPURL        string `json:"cdpUrl"`
+			Live          *bool  `json:"live"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
@@ -2187,8 +2849,66 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
+		pageID := tab.pageID
+		tabURL := tab.url
+		existingCDP := tab.cdpTransport
+		s.mu.Unlock()
+
+		wantLive := strings.TrimSpace(req.CDPURL) != "" || (req.Live != nil && *req.Live)
+		if wantLive && (existingCDP == nil || strings.TrimSpace(req.CDPURL) != "") {
+			tr, wsURL, _, cerr := s.connectLiveCDP(ctx, tabURL, req.CDPURL)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if tr != nil {
+				var oldTD tabTeardown
+				s.mu.Lock()
+				if cur, ok := s.tabs[pageID]; ok {
+					oldTD = tabTeardown{
+						ctrl:    cur.streamCtrl,
+						localTr: cur.localTransport,
+						cdpTr:   cur.cdpTransport,
+					}
+					cur.streamCtrl = nil
+					cur.localTransport = nil
+					cur.cdpTransport = tr
+					cur.cdpWSURL = wsURL
+					cur.cdpSessionID = ""
+				} else {
+					oldTD.cdpTr = tr
+				}
+				s.mu.Unlock()
+				stopTabTeardowns(ctx, []tabTeardown{oldTD})
+			}
+		}
+
+		s.mu.Lock()
+		tab, err = s.resolveTabLocked(pageID, p.Snapshot())
+		if err != nil {
+			s.mu.Unlock()
+			return nil, mapBrowserError(err)
+		}
 		ctrl := s.ensureStreamCtrlLocked(tab, p)
 		tab.screencastActive = true
+		s.mu.Unlock()
+
+		if ctrl.IsStopped() {
+			var oldCtrl *screencast.StreamController
+			s.mu.Lock()
+			if cur, ok := s.tabs[pageID]; ok {
+				if cur.streamCtrl == ctrl {
+					oldCtrl = cur.streamCtrl
+					cur.streamCtrl = nil
+				}
+				ctrl = s.ensureStreamCtrlLocked(cur, p)
+				cur.screencastActive = true
+			}
+			s.mu.Unlock()
+			if oldCtrl != nil {
+				_ = oldCtrl.Stop(ctx)
+			}
+		}
+
 		budget := ctrl.CurrentBudget()
 		if req.Quality > 0 {
 			budget.Quality = req.Quality
@@ -2202,9 +2922,6 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if req.EveryNthFrame > 0 {
 			budget.EveryNthFrame = req.EveryNthFrame
 		}
-		pageID := tab.pageID
-		s.mu.Unlock()
-
 		if err := ctrl.Start(ctx); err != nil && !strings.Contains(err.Error(), "already") {
 			return nil, err
 		}
@@ -2212,14 +2929,24 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 			return nil, err
 		}
 		emitted, dups, acks := ctrl.Stats()
+		s.mu.Lock()
+		hasLatest := false
+		seq := uint64(0)
+		if cur, ok := s.tabs[pageID]; ok {
+			hasLatest = len(cur.latestFrame) > 0
+			seq = cur.screencastSeq
+		}
+		s.mu.Unlock()
 		return map[string]any{
-			"ok":         true,
-			"pageId":     pageID,
-			"active":     true,
-			"budget":     ctrl.CurrentBudget(),
-			"emitted":    emitted,
-			"duplicates": dups,
-			"acks":       acks,
+			"ok":             true,
+			"pageId":         pageID,
+			"active":         true,
+			"budget":         ctrl.CurrentBudget(),
+			"emitted":        emitted,
+			"duplicates":     dups,
+			"acks":           acks,
+			"seq":            seq,
+			"hasLatestFrame": hasLatest,
 		}, nil
 	})
 	r.Register("browser.screencast.ack", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2230,25 +2957,36 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
 		}
+		if req.Seq > math.MaxUint32 {
+			return nil, fmt.Errorf("%w: screencast seq %d exceeds uint32", contracts.ErrInvalidParams, req.Seq)
+		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		p, _, err := s.ensurePoolLocked()
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
 		tab, err := s.resolveTabLocked(req.PageID, p.Snapshot())
 		if err != nil {
+			s.mu.Unlock()
 			return nil, mapBrowserError(err)
 		}
 		if req.Seq > tab.screencastSeq {
 			tab.screencastSeq = req.Seq
 		}
-		if tab.streamCtrl != nil {
-			_ = tab.streamCtrl.HandleControlMessage(ctx, screencast.ControlMessage{
+		pageID := tab.pageID
+		seq := tab.screencastSeq
+		ctrl := tab.streamCtrl
+		s.mu.Unlock()
+		if ctrl != nil {
+			if cerr := ctrl.HandleControlMessage(ctx, screencast.ControlMessage{
 				Opcode: screencast.OpcodeAck,
-			})
+				Seq:    uint32(req.Seq),
+			}); cerr != nil {
+				return nil, cerr
+			}
 		}
-		return map[string]any{"ok": true, "pageId": tab.pageID, "seq": tab.screencastSeq}, nil
+		return map[string]any{"ok": true, "pageId": pageID, "seq": seq}, nil
 	})
 	r.Register("browser.screencast.unsubscribe", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
@@ -2270,6 +3008,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		}
 		tab.screencastActive = false
 		ctrl := tab.streamCtrl
+		tab.streamCtrl = nil
 		pageID := tab.pageID
 		s.mu.Unlock()
 		if ctrl != nil {
@@ -2300,6 +3039,7 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		pageID := tab.pageID
 		tab.screencastActive = false
 		ctrl := tab.streamCtrl
+		tab.streamCtrl = nil
 		s.mu.Unlock()
 
 		// Enforce HumanTakeover lease revocation when reclaiming for desktop.
@@ -2336,6 +3076,17 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		tab.captureActive = true
 		pageID := tab.pageID
 		s.mu.Unlock()
+		if ctrl.IsStopped() {
+			s.mu.Lock()
+			if cur, ok := s.tabs[pageID]; ok {
+				if cur.streamCtrl == ctrl {
+					cur.streamCtrl = nil
+				}
+				ctrl = s.ensureStreamCtrlLocked(cur, p)
+				cur.captureActive = true
+			}
+			s.mu.Unlock()
+		}
 		_ = ctrl.Start(ctx)
 		return map[string]any{"ok": true, "pageId": pageID, "capturing": true}, nil
 	})
@@ -2360,6 +3111,9 @@ func (d *Daemon) registerBrowserCoreFacades(r *rpc.Router, s *browserFacadeState
 		tab.captureActive = false
 		stillStreaming := tab.screencastActive
 		ctrl := tab.streamCtrl
+		if !stillStreaming {
+			tab.streamCtrl = nil
+		}
 		pageID := tab.pageID
 		s.mu.Unlock()
 		if ctrl != nil && !stillStreaming {
@@ -4103,15 +4857,89 @@ func (d *Daemon) registerDesktopBrowserBridgeFacades(r *rpc.Router, s *browserFa
 	})
 }
 
-func (d *Daemon) registerComputerUseFacades(r *rpc.Router, s *browserFacadeState) {
-	desktopSessionReady := func() (bool, []string) {
-		var missing []string
-		for _, k := range []string{"XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"} {
-			if strings.TrimSpace(s.desktopEnvCheck(k)) == "" {
-				missing = append(missing, k)
+func readAllowedImageFile(roots []string, rawPath string, limit int64) ([]byte, error) {
+	if filepath.IsAbs(rawPath) {
+		cleanTarget := filepath.Clean(rawPath)
+		for _, root := range roots {
+			if strings.TrimSpace(root) == "" {
+				continue
 			}
+			cleanRoot := filepath.Clean(root)
+			rel, err := filepath.Rel(cleanRoot, cleanTarget)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if canonRoot, rerr := filepath.EvalSymlinks(cleanRoot); rerr == nil {
+					rel, err = filepath.Rel(canonRoot, cleanTarget)
+					if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+						continue
+					}
+					cleanRoot = canonRoot
+				} else {
+					continue
+				}
+			}
+			if _, err := fs.ResolveSafePath(cleanRoot, rel); err != nil {
+				return nil, err
+			}
+			data, _, err := fs.ReadRegularFileBounded(cleanRoot, rel, limit)
+			return data, err
 		}
-		return len(missing) == 0, missing
+		return nil, fmt.Errorf("%w: image path outside allowed directories", fs.ErrPathEscape)
+	}
+
+	var lastErr error
+	for _, root := range roots {
+		if strings.TrimSpace(root) == "" {
+			continue
+		}
+		if _, err := fs.ResolveSafePath(root, rawPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				lastErr = err
+				continue
+			}
+			return nil, err
+		}
+		data, _, err := fs.ReadRegularFileBounded(root, rawPath, limit)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				lastErr = err
+				continue
+			}
+			return nil, err
+		}
+		return data, nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, os.ErrNotExist
+}
+
+func mapComputerError(tool string, err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	code := "computer_action_failed"
+	switch {
+	case strings.Contains(msg, "computer_blocked_app") || strings.Contains(msg, "blocked for computer use"):
+		code = "computer_blocked_app"
+	case errors.Is(err, contracts.ErrUnavailable) ||
+		strings.Contains(msg, "computer_unavailable") ||
+		strings.Contains(msg, "unavailable") ||
+		strings.Contains(msg, "active desktop session") ||
+		strings.Contains(msg, "only supported on linux") ||
+		strings.Contains(msg, "no DISPLAY"):
+		code = "computer_unavailable"
+	}
+	return contracts.NewCodedError(code, msg, map[string]string{"tool": tool}, contracts.ErrUnavailable)
+}
+
+func (d *Daemon) registerComputerUseFacades(r *rpc.Router, s *browserFacadeState) {
+	getBackend := func() *screencast.LinuxHostComputerBackend {
+		s.mu.Lock()
+		b := s.compBackend
+		s.mu.Unlock()
+		return b
 	}
 
 	execAtspi := func(ctx context.Context, op screencast.AtspiOperation) (any, error) {
@@ -4128,84 +4956,84 @@ func (d *Daemon) registerComputerUseFacades(r *rpc.Router, s *browserFacadeState
 		s.mu.Unlock()
 		resp := bridge.Execute(ctx, op)
 		if !resp.OK {
-			code := "computer_action_failed"
-			if strings.Contains(resp.Error, "unavailable") || strings.Contains(resp.Error, "active desktop session") || strings.Contains(resp.Error, "only supported on linux") {
-				code = "computer_unavailable"
-			}
-			return nil, contracts.NewCodedError(code, resp.Error, map[string]string{"tool": op.Tool}, contracts.ErrUnavailable)
+			return nil, mapComputerError(op.Tool, errors.New(resp.Error))
 		}
 		return resp, nil
 	}
 
-	r.Register("computer.capabilities", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		ready, missing := desktopSessionReady()
+	r.Register("computer.capabilities", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		caps := getBackend().Capabilities(ctx)
 		return map[string]any{
-			"platform":             runtime.GOOS,
-			"backend":              "atspi",
-			"desktopSessionReady":  ready,
-			"missingEnv":           missing,
-			"maxNodes":             screencast.AtspiMaxNodes,
-			"maxDepth":             screencast.AtspiMaxDepth,
-			"textLimit":            screencast.AtspiTextLimit,
-			"blockedAppFragments":  screencast.BlockedAppFragments,
-			"supportsTreeDiff":     true,
-			"supportsAccessibility": runtime.GOOS == "linux",
+			"platform":              caps.Platform,
+			"backend":               caps.Backend,
+			"displayServer":         caps.DisplayServer,
+			"desktopSessionReady":   caps.DesktopSessionReady,
+			"hasX11":                caps.HasX11,
+			"hasWayland":            caps.HasWayland,
+			"sessionBusReachable":   caps.SessionBusReachable,
+			"atspiBusReachable":     caps.AtspiBusReachable,
+			"atspiAddress":          caps.AtspiAddress,
+			"portalScreenshot":      caps.PortalScreenshot,
+			"missingEnv":            caps.MissingEnv,
+			"tools":                 caps.Tools,
+			"toolPaths":             caps.ToolPaths,
+			"accessibility":         caps.Accessibility,
+			"screenCapture":         caps.ScreenCapture,
+			"pointerInput":          caps.PointerInput,
+			"keyboardInput":         caps.KeyboardInput,
+			"hotkey":                caps.Hotkey,
+			"clipboard":             caps.Clipboard,
+			"windowList":            caps.WindowList,
+			"appLaunch":             caps.AppLaunch,
+			"status":                caps.Status,
+			"errors":                caps.Errors,
+			"maxNodes":              screencast.AtspiMaxNodes,
+			"maxDepth":              screencast.AtspiMaxDepth,
+			"textLimit":             screencast.AtspiTextLimit,
+			"blockedAppFragments":   screencast.BlockedAppFragments,
+			"supportsTreeDiff":      true,
+			"supportsAccessibility": caps.Accessibility,
 		}, nil
 	})
-	r.Register("computer.permissions", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		ready, missing := desktopSessionReady()
-		return map[string]any{
-			"accessibility": ready,
-			"screenCapture": ready,
-			"missingEnv":    missing,
-			"platform":      runtime.GOOS,
-		}, nil
+	r.Register("computer.permissions", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return getBackend().Permissions(ctx), nil
 	})
-	r.Register("computer.permissionsStatus", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		ready, missing := desktopSessionReady()
-		status := "granted"
-		if !ready {
-			status = "unavailable"
+	r.Register("computer.permissionsStatus", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		return getBackend().Permissions(ctx), nil
+	})
+	r.Register("computer.listApps", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		apps, err := getBackend().ListApps(ctx)
+		if err != nil {
+			return nil, mapComputerError("list_apps", err)
 		}
-		return map[string]any{
-			"status":        status,
-			"accessibility": ready,
-			"screenCapture": ready,
-			"missingEnv":    missing,
-		}, nil
-	})
-	r.Register("computer.listApps", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		apps := make([]computerAppEntry, 0, len(s.compApps))
-		for _, a := range s.compApps {
-			apps = append(apps, a)
-		}
-		sort.Slice(apps, func(i, j int) bool { return apps[i].Name < apps[j].Name })
 		return map[string]any{"apps": apps}, nil
 	})
-	r.Register("computer.listWindows", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("computer.listWindows", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			App string `json:"app"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		wins := make([]computerWindowEntry, 0, len(s.compWindows))
-		for _, w := range s.compWindows {
-			if req.App != "" && !strings.EqualFold(w.App, req.App) {
-				continue
-			}
-			wins = append(wins, w)
+		if req.App != "" && screencast.IsBlockedComputerUseApp(req.App) {
+			return nil, contracts.NewCodedError(
+				"computer_blocked_app",
+				fmt.Sprintf("app %q is blocked for computer use automation", req.App),
+				map[string]string{"app": req.App},
+				contracts.ErrUnavailable,
+			)
+		}
+		wins, err := getBackend().ListWindows(ctx, req.App)
+		if err != nil {
+			return nil, mapComputerError("list_windows", err)
 		}
 		return map[string]any{"windows": wins}, nil
 	})
-	r.Register("computer.launchApp", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("computer.launchApp", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
-			App    string `json:"app"`
-			Bundle string `json:"bundle"`
+			App    string   `json:"app"`
+			Bundle string   `json:"bundle"`
+			Args   []string `json:"args"`
 		}
 		if err := decodeParams(params, &req); err != nil {
 			return nil, err
@@ -4225,20 +5053,11 @@ func (d *Daemon) registerComputerUseFacades(r *rpc.Router, s *browserFacadeState
 				contracts.ErrUnavailable,
 			)
 		}
-		ready, missing := desktopSessionReady()
-		if !ready {
-			return nil, contracts.NewCodedError(
-				"computer_unavailable",
-				fmt.Sprintf("Linux computer use requires an active desktop session; missing %s", strings.Join(missing, ", ")),
-				map[string]string{"app": name},
-				contracts.ErrUnavailable,
-			)
+		res, err := getBackend().LaunchApp(ctx, name, req.Args...)
+		if err != nil {
+			return nil, mapComputerError("launch_app", err)
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		entry := computerAppEntry{ID: s.nextIDLocked("app"), Name: name, Bundle: req.Bundle, Active: true}
-		s.compApps[name] = entry
-		return map[string]any{"ok": true, "app": entry}, nil
+		return map[string]any{"ok": true, "app": res}, nil
 	})
 
 	registerAtspiTool := func(method, tool string) {
@@ -4263,6 +5082,252 @@ func (d *Daemon) registerComputerUseFacades(r *rpc.Router, s *browserFacadeState
 	registerAtspiTool("computer.typeText", "type_text")
 }
 
+func runBoundedHostCmd(ctx context.Context, timeout time.Duration, name string, args ...string) ([]byte, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, name, args...)
+	var out bytes.Buffer
+	cmd.Stdout = &limitedBuffer{buf: &out, max: maxADBOutputBytes}
+	cmd.Stderr = &limitedBuffer{buf: &out, max: maxADBOutputBytes}
+	err := cmd.Run()
+	return out.Bytes(), err
+}
+
+type limitedBuffer struct {
+	buf *bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	rem := l.max - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			l.buf.Write(p[:rem])
+		} else {
+			l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func probeADBDevices(ctx context.Context) ([]screencast.EmulatorDevice, map[string]bool) {
+	adbPath, err := exec.LookPath("adb")
+	if err != nil {
+		return nil, nil
+	}
+	raw, err := runBoundedHostCmd(ctx, emulatorProbeTimeout, adbPath, "devices", "-l")
+	if err != nil {
+		return nil, nil
+	}
+	var devices []screencast.EmulatorDevice
+	connected := make(map[string]bool)
+	lines := strings.Split(string(raw), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "List of devices") || strings.HasPrefix(line, "*") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		serial := fields[0]
+		rawState := fields[1]
+		state := rawState
+		switch rawState {
+		case "device":
+			state = "booted"
+			connected[serial] = true
+		case "offline":
+			state = "offline"
+		}
+		name := serial
+		for _, f := range fields[2:] {
+			if strings.HasPrefix(f, "model:") {
+				m := strings.ReplaceAll(strings.TrimPrefix(f, "model:"), "_", " ")
+				if m != "" {
+					name = m
+				}
+				break
+			}
+		}
+		devices = append(devices, screencast.EmulatorDevice{
+			ID:       serial,
+			Name:     name,
+			Platform: "android",
+			State:    state,
+		})
+	}
+	return devices, connected
+}
+
+func probeEmulatorAVDs(ctx context.Context) []screencast.EmulatorDevice {
+	emuPath, err := exec.LookPath("emulator")
+	if err != nil {
+		return nil
+	}
+	raw, err := runBoundedHostCmd(ctx, emulatorProbeTimeout, emuPath, "-list-avds")
+	if err != nil {
+		return nil
+	}
+	var out []screencast.EmulatorDevice
+	for _, line := range strings.Split(string(raw), "\n") {
+		avd := strings.TrimSpace(line)
+		if avd == "" || strings.HasPrefix(avd, "INFO") || strings.HasPrefix(avd, "WARNING") || strings.HasPrefix(avd, "ERROR") {
+			continue
+		}
+		out = append(out, screencast.EmulatorDevice{
+			ID:       avd,
+			Name:     avd,
+			Platform: "android",
+			State:    "shutdown",
+		})
+	}
+	return out
+}
+
+func probeIOSSimulators(ctx context.Context) []screencast.EmulatorDevice {
+	xcrunPath, err := exec.LookPath("xcrun")
+	if err != nil {
+		return nil
+	}
+	raw, err := runBoundedHostCmd(ctx, emulatorProbeTimeout, xcrunPath, "simctl", "list", "devices", "-j")
+	if err != nil {
+		return nil
+	}
+	var parsed struct {
+		Devices map[string][]struct {
+			UDID  string `json:"udid"`
+			Name  string `json:"name"`
+			State string `json:"state"`
+		} `json:"devices"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	var out []screencast.EmulatorDevice
+	for runtimeID, list := range parsed.Devices {
+		osLabel := runtimeID
+		if idx := strings.LastIndex(runtimeID, "."); idx >= 0 && idx+1 < len(runtimeID) {
+			osLabel = strings.ReplaceAll(runtimeID[idx+1:], "-", " ")
+		}
+		for _, dev := range list {
+			if dev.UDID == "" {
+				continue
+			}
+			out = append(out, screencast.EmulatorDevice{
+				ID:       dev.UDID,
+				Name:     dev.Name,
+				Platform: "ios",
+				State:    strings.ToLower(dev.State),
+				OS:       osLabel,
+			})
+		}
+	}
+	return out
+}
+
+func (s *browserFacadeState) mergedEmulatorDevices(ctx context.Context) []screencast.EmulatorDevice {
+	byID := make(map[string]screencast.EmulatorDevice)
+	for _, dev := range s.emulatorInv.List() {
+		byID[dev.ID] = dev
+	}
+	adbDevs, _ := probeADBDevices(ctx)
+	for _, dev := range adbDevs {
+		if _, exists := byID[dev.ID]; !exists {
+			byID[dev.ID] = dev
+		}
+	}
+	for _, dev := range probeEmulatorAVDs(ctx) {
+		if _, exists := byID[dev.ID]; !exists {
+			byID[dev.ID] = dev
+		}
+	}
+	for _, dev := range probeIOSSimulators(ctx) {
+		if _, exists := byID[dev.ID]; !exists {
+			byID[dev.ID] = dev
+		}
+	}
+	out := make([]screencast.EmulatorDevice, 0, len(byID))
+	for _, dev := range byID {
+		out = append(out, dev)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out
+}
+
+func adbSerialIfConnected(ctx context.Context, serial string) (string, bool) {
+	if serial == "" || strings.HasPrefix(serial, "-") || strings.ContainsRune(serial, 0) {
+		return "", false
+	}
+	adbPath, err := exec.LookPath("adb")
+	if err != nil {
+		return "", false
+	}
+	_, connected := probeADBDevices(ctx)
+	if !connected[serial] {
+		return "", false
+	}
+	return adbPath, true
+}
+
+func escapeADBShellText(text string) string {
+	var b strings.Builder
+	b.Grow(len(text) + 4)
+	for _, r := range text {
+		switch r {
+		case ' ':
+			b.WriteString("%s")
+		case '\'', '"', '\\', '`', '$', '&', ';', '|', '<', '>', '(', ')', '*', '?', '#', '!', '~', '{', '}', '[', ']':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func mapEmulatorButtonKeycode(button string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(button))
+	switch norm {
+	case "home":
+		return "KEYCODE_HOME", nil
+	case "back":
+		return "KEYCODE_BACK", nil
+	case "recents", "overview", "app_switch":
+		return "KEYCODE_APP_SWITCH", nil
+	case "power":
+		return "KEYCODE_POWER", nil
+	case "enter", "return":
+		return "KEYCODE_ENTER", nil
+	case "menu":
+		return "KEYCODE_MENU", nil
+	case "volume_up", "vol_up":
+		return "KEYCODE_VOLUME_UP", nil
+	case "volume_down", "vol_down":
+		return "KEYCODE_VOLUME_DOWN", nil
+	default:
+		upper := strings.ToUpper(strings.TrimSpace(button))
+		if strings.HasPrefix(upper, "KEYCODE_") {
+			return upper, nil
+		}
+		if _, err := strconv.Atoi(upper); err == nil && upper != "" {
+			return upper, nil
+		}
+		return "", fmt.Errorf("%w: unsupported emulator button %q", contracts.ErrInvalidParams, button)
+	}
+}
+
+func stopEmulatorStream(stream *screencast.AvccFrameStream, cancel context.CancelFunc) {
+	if cancel != nil {
+		cancel()
+	}
+	if stream != nil {
+		stream.Stop()
+	}
+}
+
 func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 	ensureSessionLocked := func(deviceID string) (*emulatorSessionState, error) {
 		if deviceID == "" {
@@ -4278,27 +5343,30 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		return sess, nil
 	}
 
-	r.Register("emulator.availability", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("emulator.availability", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
 		_, hasADB := exec.LookPath("adb")
+		_, hasEmu := exec.LookPath("emulator")
 		_, hasXcrun := exec.LookPath("xcrun")
 		_, hasServeSim := exec.LookPath("serve-sim")
 		return map[string]any{
 			"platform": runtime.GOOS,
 			"android":  hasADB == nil,
+			"emulator": hasEmu == nil,
 			"ios":      hasXcrun == nil,
 			"serveSim": hasServeSim == nil,
 			"stallMs":  screencast.StallMs,
-			"devices":  len(s.emulatorInv.List()),
+			"devices":  len(s.mergedEmulatorDevices(ctx)),
 		}, nil
 	})
-	r.Register("emulator.list", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("emulator.list", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		devs := s.mergedEmulatorDevices(ctx)
 		s.mu.Lock()
 		active := s.emuActiveID
 		s.mu.Unlock()
-		return map[string]any{"devices": s.emulatorInv.List(), "activeDeviceId": active}, nil
+		return map[string]any{"devices": devs, "activeDeviceId": active}, nil
 	})
-	r.Register("emulator.listDevices", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		all := s.emulatorInv.List()
+	r.Register("emulator.listDevices", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		all := s.mergedEmulatorDevices(ctx)
 		out := make([]screencast.EmulatorDevice, 0, len(all))
 		for _, dev := range all {
 			if dev.Platform == "" || strings.EqualFold(dev.Platform, "android") {
@@ -4307,8 +5375,8 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		return map[string]any{"devices": out}, nil
 	})
-	r.Register("emulator.listSimulators", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		all := s.emulatorInv.List()
+	r.Register("emulator.listSimulators", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		all := s.mergedEmulatorDevices(ctx)
 		out := make([]screencast.EmulatorDevice, 0, len(all))
 		for _, dev := range all {
 			if strings.EqualFold(dev.Platform, "ios") {
@@ -4317,7 +5385,7 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		return map[string]any{"simulators": out}, nil
 	})
-	r.Register("emulator.attach", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.attach", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID  string `json:"deviceId"`
 			Name      string `json:"name"`
@@ -4347,8 +5415,13 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 			return nil, err
 		}
 		s.mu.Lock()
-		if old := s.emuSessions[req.DeviceID]; old != nil && old.stream != nil {
-			old.stream.Stop()
+		var oldStream *screencast.AvccFrameStream
+		var oldCancel context.CancelFunc
+		if old := s.emuSessions[req.DeviceID]; old != nil {
+			oldStream = old.stream
+			oldCancel = old.streamCancel
+			old.stream = nil
+			old.streamCancel = nil
 		}
 		sess := &emulatorSessionState{
 			DeviceID:       req.DeviceID,
@@ -4362,13 +5435,38 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		s.emuSessions[req.DeviceID] = sess
 		s.emuActiveID = req.DeviceID
-		var stream *screencast.AvccFrameStream
 		if req.StreamURL != "" {
-			stream = screencast.NewAvccFrameStream(req.StreamURL, screencast.AvccStreamCallbacks{
-				OnFrame: func(_ screencast.AvccFrame) {
+			// Bind stream lifetime strictly to Daemon.LiveContext(), never the per-RPC ctx.
+			streamCtx, streamCancel := context.WithCancel(d.LiveContext())
+			deviceID := req.DeviceID
+			stream := screencast.NewAvccFrameStream(req.StreamURL, screencast.AvccStreamCallbacks{
+				OnFrame: func(frame screencast.AvccFrame) {
+					payload := make([]byte, len(frame.Bytes))
+					copy(payload, frame.Bytes)
 					s.mu.Lock()
 					sess.LastFrameCount++
+					count := sess.LastFrameCount
+					ev := s.events
 					s.mu.Unlock()
+					if ev != nil {
+						ev.Publish("emulator.frame", map[string]any{
+							"deviceId": deviceID,
+							"seq":      count,
+							"config":   frame.Config,
+							"keyFrame": frame.KeyFrame,
+							"size":     len(payload),
+						})
+					}
+					ts := float64(time.Now().UnixMilli())
+					if encoded, err := screencast.EncodeFrame(screencast.Frame{
+						Opcode:   screencast.OpcodeFrame,
+						Seq:      uint32(count),
+						Format:   screencast.FormatJPEG,
+						Metadata: screencast.FrameMetadata{Timestamp: &ts},
+						Image:    payload,
+					}); err == nil {
+						d.BroadcastScreencastFrame(encoded)
+					}
 				},
 				OnError: func(err error) {
 					s.mu.Lock()
@@ -4377,12 +5475,15 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 				},
 			}, screencast.StallMs)
 			sess.stream = stream
+			sess.streamCancel = streamCancel
+			// Start is non-blocking (spawns goroutine); starting under s.mu eliminates Start-vs-Stop race.
+			if streamCtx.Err() == nil {
+				_ = stream.Start(streamCtx)
+			}
 		}
 		sessCopy := cloneEmuSession(sess)
 		s.mu.Unlock()
-		if stream != nil {
-			_ = stream.Start(ctx)
-		}
+		stopEmulatorStream(oldStream, oldCancel)
 		return map[string]any{"ok": true, "session": sessCopy, "stallMs": screencast.StallMs}, nil
 	})
 	r.Register("emulator.launch", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4433,7 +5534,7 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		s.emuActiveID = req.DeviceID
 		return map[string]any{"ok": true, "session": cloneEmuSession(sess)}, nil
 	})
-	r.Register("emulator.shutdown", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.shutdown", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID string `json:"deviceId"`
 		}
@@ -4448,18 +5549,25 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		sess.State = "shutdown"
 		stream := sess.stream
+		cancel := sess.streamCancel
 		sess.stream = nil
+		sess.streamCancel = nil
 		devID := sess.DeviceID
 		name := sess.Name
 		platform := sess.Platform
 		s.mu.Unlock()
-		if stream != nil {
-			stream.Stop()
+		stopEmulatorStream(stream, cancel)
+		if adbPath, ok := adbSerialIfConnected(ctx, devID); ok {
+			if strings.HasPrefix(devID, "emulator-") {
+				_, _ = runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "emu", "kill")
+			} else {
+				_, _ = runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "shell", "reboot", "-p")
+			}
 		}
 		_ = s.emulatorInv.Upsert(screencast.EmulatorDevice{ID: devID, Name: name, Platform: platform, State: "shutdown"})
 		return map[string]any{"ok": true, "deviceId": devID, "state": "shutdown"}, nil
 	})
-	r.Register("emulator.kill", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.kill", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID string `json:"deviceId"`
 		}
@@ -4474,15 +5582,22 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		devID := sess.DeviceID
 		stream := sess.stream
+		cancel := sess.streamCancel
 		sess.stream = nil
+		sess.streamCancel = nil
 		sess.State = "offline"
 		delete(s.emuSessions, devID)
 		if s.emuActiveID == devID {
 			s.emuActiveID = ""
 		}
 		s.mu.Unlock()
-		if stream != nil {
-			stream.Stop()
+		stopEmulatorStream(stream, cancel)
+		if adbPath, ok := adbSerialIfConnected(ctx, devID); ok {
+			if strings.HasPrefix(devID, "emulator-") {
+				_, _ = runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "emu", "kill")
+			} else {
+				_, _ = runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "disconnect", devID)
+			}
 		}
 		s.emulatorInv.Remove(devID)
 		return map[string]any{"ok": true, "deviceId": devID, "killed": true}, nil
@@ -4491,15 +5606,16 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		s.mu.Lock()
 		prev := s.emuActiveID
 		var stream *screencast.AvccFrameStream
+		var cancel context.CancelFunc
 		if sess := s.emuSessions[prev]; sess != nil {
 			stream = sess.stream
+			cancel = sess.streamCancel
 			sess.stream = nil
+			sess.streamCancel = nil
 		}
 		s.emuActiveID = ""
 		s.mu.Unlock()
-		if stream != nil {
-			stream.Stop()
-		}
+		stopEmulatorStream(stream, cancel)
 		return map[string]any{"ok": true, "unregistered": prev}, nil
 	})
 	r.Register("emulator.ax", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4517,7 +5633,7 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		return map[string]any{"deviceId": sess.DeviceID, "tree": []any{}, "orientation": sess.Orientation}, nil
 	})
-	r.Register("emulator.button", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.button", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID string `json:"deviceId"`
 			Button   string `json:"button"`
@@ -4526,12 +5642,26 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		sess, err := ensureSessionLocked(req.DeviceID)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
-		return map[string]any{"ok": true, "deviceId": sess.DeviceID, "button": req.Button}, nil
+		devID := sess.DeviceID
+		s.mu.Unlock()
+
+		realADB := false
+		if adbPath, ok := adbSerialIfConnected(ctx, devID); ok {
+			keycode, kerr := mapEmulatorButtonKeycode(req.Button)
+			if kerr != nil {
+				return nil, kerr
+			}
+			if _, rerr := runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "shell", "input", "keyevent", keycode); rerr != nil {
+				return nil, rerr
+			}
+			realADB = true
+		}
+		return map[string]any{"ok": true, "deviceId": devID, "button": req.Button, "real": realADB}, nil
 	})
 	r.Register("emulator.checkInput", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
@@ -4548,7 +5678,7 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		return map[string]any{"ok": true, "deviceId": sess.DeviceID, "ready": sess.State == "booted", "keyboardLayout": sess.KeyboardLayout}, nil
 	})
-	r.Register("emulator.exec", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.exec", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID string `json:"deviceId"`
 			Command  string `json:"command"`
@@ -4557,16 +5687,34 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		sess, err := ensureSessionLocked(req.DeviceID)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
-		sess.Logs = append(sess.Logs, req.Command)
-		if len(sess.Logs) > maxEmulatorLogLines {
-			sess.Logs = sess.Logs[len(sess.Logs)-maxEmulatorLogLines:]
+		devID := sess.DeviceID
+		s.mu.Unlock()
+
+		output := ""
+		realADB := false
+		if adbPath, ok := adbSerialIfConnected(ctx, devID); ok {
+			raw, rerr := runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "shell", req.Command)
+			output = string(raw)
+			realADB = true
+			if rerr != nil {
+				return nil, fmt.Errorf("adb shell failed: %w: %s", rerr, strings.TrimSpace(output))
+			}
 		}
-		return map[string]any{"ok": true, "deviceId": sess.DeviceID, "command": req.Command, "output": ""}, nil
+
+		s.mu.Lock()
+		if cur, ok := s.emuSessions[devID]; ok {
+			cur.Logs = append(cur.Logs, req.Command)
+			if len(cur.Logs) > maxEmulatorLogLines {
+				cur.Logs = cur.Logs[len(cur.Logs)-maxEmulatorLogLines:]
+			}
+		}
+		s.mu.Unlock()
+		return map[string]any{"ok": true, "deviceId": devID, "command": req.Command, "output": output, "real": realADB}, nil
 	})
 	r.Register("emulator.gesture", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
@@ -4587,7 +5735,7 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		return map[string]any{"ok": true, "deviceId": sess.DeviceID}, nil
 	})
-	r.Register("emulator.install", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.install", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID string `json:"deviceId"`
 			Path     string `json:"path"`
@@ -4597,19 +5745,37 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		sess, err := ensureSessionLocked(req.DeviceID)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
+		}
+		devID := sess.DeviceID
+		s.mu.Unlock()
+
+		realADB := false
+		if adbPath, ok := adbSerialIfConnected(ctx, devID); ok {
+			if strings.TrimSpace(req.Path) == "" {
+				return nil, fmt.Errorf("%w: path is required for adb install", contracts.ErrInvalidParams)
+			}
+			raw, rerr := runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "install", "-r", req.Path)
+			if rerr != nil {
+				return nil, fmt.Errorf("adb install failed: %w: %s", rerr, strings.TrimSpace(string(raw)))
+			}
+			realADB = true
 		}
 		pkg := req.AppID
 		if pkg == "" {
 			pkg = req.Path
 		}
-		sess.InstalledApps = append(sess.InstalledApps, pkg)
-		return map[string]any{"ok": true, "deviceId": sess.DeviceID, "installed": pkg}, nil
+		s.mu.Lock()
+		if cur, ok := s.emuSessions[devID]; ok {
+			cur.InstalledApps = append(cur.InstalledApps, pkg)
+		}
+		s.mu.Unlock()
+		return map[string]any{"ok": true, "deviceId": devID, "installed": pkg, "real": realADB}, nil
 	})
-	r.Register("emulator.logcat", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.logcat", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID string `json:"deviceId"`
 			Clear    bool   `json:"clear"`
@@ -4618,16 +5784,46 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		sess, err := ensureSessionLocked(req.DeviceID)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
-		out := append([]string(nil), sess.Logs...)
-		if req.Clear {
-			sess.Logs = nil
+		devID := sess.DeviceID
+		s.mu.Unlock()
+
+		if adbPath, ok := adbSerialIfConnected(ctx, devID); ok {
+			raw, rerr := runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "logcat", "-d", "-t", "200")
+			if rerr != nil {
+				return nil, fmt.Errorf("adb logcat failed: %w: %s", rerr, strings.TrimSpace(string(raw)))
+			}
+			if req.Clear {
+				_, _ = runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "logcat", "-c")
+			}
+			lines := make([]string, 0)
+			for _, ln := range strings.Split(strings.TrimRight(string(raw), "\r\n"), "\n") {
+				if ln != "" {
+					lines = append(lines, ln)
+				}
+			}
+			if len(lines) > maxEmulatorLogLines {
+				lines = lines[len(lines)-maxEmulatorLogLines:]
+			}
+			return map[string]any{"deviceId": devID, "lines": lines, "real": true}, nil
 		}
-		return map[string]any{"deviceId": sess.DeviceID, "lines": out}, nil
+
+		s.mu.Lock()
+		cur, ok := s.emuSessions[devID]
+		if !ok {
+			s.mu.Unlock()
+			return nil, contracts.NewCodedError("emulator_not_found", fmt.Sprintf("emulator %q not found", devID), nil, contracts.ErrInvalidParams)
+		}
+		out := append([]string(nil), cur.Logs...)
+		if req.Clear {
+			cur.Logs = nil
+		}
+		s.mu.Unlock()
+		return map[string]any{"deviceId": devID, "lines": out, "real": false}, nil
 	})
 	r.Register("emulator.permissions", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
@@ -4694,7 +5890,7 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 		}
 		return map[string]any{"ok": true, "deviceId": sess.DeviceID, "layout": sess.KeyboardLayout}, nil
 	})
-	r.Register("emulator.tap", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.tap", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID string  `json:"deviceId"`
 			X        float64 `json:"x"`
@@ -4704,14 +5900,26 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		sess, err := ensureSessionLocked(req.DeviceID)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
-		return map[string]any{"ok": true, "deviceId": sess.DeviceID, "x": req.X, "y": req.Y}, nil
+		devID := sess.DeviceID
+		s.mu.Unlock()
+
+		realADB := false
+		if adbPath, ok := adbSerialIfConnected(ctx, devID); ok {
+			_, rerr := runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "shell", "input", "tap",
+				strconv.Itoa(int(math.Round(req.X))), strconv.Itoa(int(math.Round(req.Y))))
+			if rerr != nil {
+				return nil, rerr
+			}
+			realADB = true
+		}
+		return map[string]any{"ok": true, "deviceId": devID, "x": req.X, "y": req.Y, "real": realADB}, nil
 	})
-	r.Register("emulator.type", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("emulator.type", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var req struct {
 			DeviceID string `json:"deviceId"`
 			Text     string `json:"text"`
@@ -4720,11 +5928,22 @@ func (d *Daemon) registerEmulatorFacades(r *rpc.Router, s *browserFacadeState) {
 			return nil, err
 		}
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		sess, err := ensureSessionLocked(req.DeviceID)
 		if err != nil {
+			s.mu.Unlock()
 			return nil, err
 		}
-		return map[string]any{"ok": true, "deviceId": sess.DeviceID, "length": len(req.Text)}, nil
+		devID := sess.DeviceID
+		s.mu.Unlock()
+
+		realADB := false
+		if adbPath, ok := adbSerialIfConnected(ctx, devID); ok {
+			escaped := escapeADBShellText(req.Text)
+			if _, rerr := runBoundedHostCmd(ctx, adbCommandTimeout, adbPath, "-s", devID, "shell", "input", "text", escaped); rerr != nil {
+				return nil, rerr
+			}
+			realADB = true
+		}
+		return map[string]any{"ok": true, "deviceId": devID, "length": len(req.Text), "real": realADB}, nil
 	})
 }

@@ -162,10 +162,10 @@ func Registry() []CommandGroup {
 		{
 			Name:        "environment",
 			Category:    "core",
-			Description: "Inspect configured runtime environments",
+			Description: "Inspect runtime environment health and recipe VMs",
 			Subcommands: []SubcommandSpec{
-				{Name: "list", Description: "List runtime environments", RPCMethod: "environment.list"},
-				{Name: "show", Description: "Show runtime environment details", RPCMethod: "runtimeEnvironment.get"},
+				{Name: "list", Aliases: []string{"doctor"}, Description: "Run runtime environment doctor check", RPCMethod: "environment.doctor"},
+				{Name: "show", Aliases: []string{"wake"}, Description: "Wake runtime environment recipe VM", RPCMethod: "runtimeEnvironment.wakeRecipeVm"},
 			},
 		},
 		{
@@ -173,7 +173,7 @@ func Registry() []CommandGroup {
 			Category:    "core",
 			Description: "Collect runtime diagnostics and migration catalog state",
 			Subcommands: []SubcommandSpec{
-				{Name: "summary", Description: "Return daemon diagnostics summary", RPCMethod: "diagnostics.get"},
+				{Name: "summary", Description: "Return daemon memory diagnostics summary", RPCMethod: "diagnostics.memory"},
 				{Name: "status", Description: "Query status.get", RPCMethod: "status.get"},
 				{Name: "migration", Description: "Query migration catalog state", RPCMethod: "orcad.migration.catalogState"},
 			},
@@ -264,6 +264,7 @@ func Registry() []CommandGroup {
 				{Name: "create", Description: "Create a terminal", RPCMethod: "terminal.create"},
 				{Name: "send", Description: "Send text to a terminal", RPCMethod: "terminal.send"},
 				{Name: "read", Description: "Read buffered terminal output", RPCMethod: "terminal.read"},
+				{Name: "attach", Description: "Stream live terminal output until EOF or Ctrl-C", RPCMethod: "terminal.read"},
 				{Name: "focus", Description: "Focus a terminal", RPCMethod: "terminal.focus"},
 				{Name: "resize", Description: "Resize a terminal for client", RPCMethod: "terminal.resizeForClient"},
 				{Name: "stop", Description: "Stop a terminal", RPCMethod: "terminal.stop"},
@@ -307,7 +308,7 @@ func Registry() []CommandGroup {
 			Category:    "workspace",
 			Description: "Resolve and inspect tab references",
 			Subcommands: []SubcommandSpec{
-				{Name: "resolve", Description: "Resolve a tab reference", RPCMethod: "reference.resolve"},
+				{Name: "resolve", Description: "Find matching tab references", RPCMethod: "reference.find"},
 			},
 		},
 		{
@@ -315,7 +316,7 @@ func Registry() []CommandGroup {
 			Category:    "workspace",
 			Description: "Inspect or update active workspace selection",
 			Subcommands: []SubcommandSpec{
-				{Name: "get", Description: "Get current workspace selection", RPCMethod: "workspaceSpace.get"},
+				{Name: "get", Description: "Get cached workspace analysis", RPCMethod: "workspaceSpace.getCachedAnalysis"},
 			},
 		},
 
@@ -410,7 +411,7 @@ func Registry() []CommandGroup {
 			Category:    "agents",
 			Description: "Inspect specification documents",
 			Subcommands: []SubcommandSpec{
-				{Name: "list", Description: "List specs", RPCMethod: "markdown.list"},
+				{Name: "list", Description: "Read markdown specification tab", RPCMethod: "markdown.readTab"},
 			},
 		},
 		{
@@ -418,7 +419,7 @@ func Registry() []CommandGroup {
 			Category:    "agents",
 			Description: "Speech transcription and voice commands",
 			Subcommands: []SubcommandSpec{
-				{Name: "status", Description: "Check speech service status", RPCMethod: "speech.status"},
+				{Name: "status", Description: "Check speech OpenAI key status", RPCMethod: "speech.openAiKey.status"},
 			},
 		},
 
@@ -438,7 +439,7 @@ func Registry() []CommandGroup {
 			Category:    "automation",
 			Description: "Computer-use automation actions",
 			Subcommands: []SubcommandSpec{
-				{Name: "status", Description: "Check computer-use status", RPCMethod: "computer.status"},
+				{Name: "status", Description: "Check computer-use permissions status", RPCMethod: "computer.permissionsStatus"},
 			},
 		},
 		{
@@ -521,7 +522,7 @@ func Registry() []CommandGroup {
 			Category:    "connectors",
 			Description: "Slack connector commands",
 			Subcommands: []SubcommandSpec{
-				{Name: "status", Description: "Check Slack connector status", RPCMethod: "connector.status"},
+				{Name: "status", Description: "Check Slack mirror connector status", RPCMethod: "connector.slackMirror.status"},
 			},
 		},
 		{

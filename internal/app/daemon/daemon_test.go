@@ -1,12 +1,18 @@
 package daemon_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -14,11 +20,16 @@ import (
 
 	"github.com/Code000-211/GORCA/internal/app/daemon"
 	"github.com/Code000-211/GORCA/internal/auth"
+	botsengine "github.com/Code000-211/GORCA/internal/bots/engine"
+	botsscheduler "github.com/Code000-211/GORCA/internal/bots/scheduler"
+	"github.com/Code000-211/GORCA/internal/chat"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/ext/supervision"
+	"github.com/Code000-211/GORCA/internal/pty"
 	"github.com/Code000-211/GORCA/internal/rpc"
 	"github.com/Code000-211/GORCA/internal/store"
 	"github.com/Code000-211/GORCA/internal/workspace/worktree"
+	"github.com/gorilla/websocket"
 )
 
 func shortSocketDir(t *testing.T) string {
@@ -509,4 +520,645 @@ func TestManagedStopHardlinkArbitrationRace(t *testing.T) {
 	if cancelWon {
 		_ = d.Stop(ctx)
 	}
+}
+
+func dialDaemonWSV2(t *testing.T, wsURL, token string) (*websocket.Conn, *rpc.V2Session) {
+	t.Helper()
+	kp, err := rpc.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial %s: %v", wsURL, err)
+	}
+	expectedCtx := rpc.DirectE2EEV2Context()
+	hello, rawHello, err := rpc.NewClientV2Hello(kp, expectedCtx, []string{
+		rpc.E2EEV2CipherXSalsa20Poly1305,
+		rpc.E2EEV2CipherAES256GCM,
+	})
+	if err != nil {
+		conn.Close()
+		t.Fatalf("NewClientV2Hello: %v", err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, rawHello); err != nil {
+		conn.Close()
+		t.Fatalf("send hello: %v", err)
+	}
+	_, rawReady, err := conn.ReadMessage()
+	if err != nil {
+		conn.Close()
+		t.Fatalf("read ready: %v", err)
+	}
+	var ready rpc.E2EEV2Ready
+	if err := json.Unmarshal(rawReady, &ready); err != nil {
+		conn.Close()
+		t.Fatalf("unmarshal ready: %v", err)
+	}
+	sess, err := rpc.CompleteClientV2Handshake(kp.SecretKey, hello, ready, expectedCtx)
+	if err != nil {
+		conn.Close()
+		t.Fatalf("CompleteClientV2Handshake: %v", err)
+	}
+	authMsg, _ := json.Marshal(map[string]any{
+		"type":        "e2ee_auth",
+		"deviceToken": token,
+	})
+	sealedAuth, err := sess.SealText(string(authMsg))
+	if err != nil {
+		conn.Close()
+		t.Fatalf("SealText auth: %v", err)
+	}
+	if err := conn.WriteMessage(websocket.TextMessage, []byte(sealedAuth)); err != nil {
+		conn.Close()
+		t.Fatalf("send auth: %v", err)
+	}
+	_, rawAuthed, err := conn.ReadMessage()
+	if err != nil {
+		conn.Close()
+		t.Fatalf("read e2ee_authenticated: %v", err)
+	}
+	plain, err := sess.OpenText(string(rawAuthed))
+	if err != nil {
+		conn.Close()
+		t.Fatalf("OpenText e2ee_authenticated: %v", err)
+	}
+	var authed struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal([]byte(plain), &authed); err != nil || authed.Type != "e2ee_authenticated" {
+		conn.Close()
+		t.Fatalf("unexpected e2ee_authenticated: %s (err=%v)", plain, err)
+	}
+	return conn, sess
+}
+
+func TestDaemonLiveContextAndLIFOCleanups(t *testing.T) {
+	d, err := daemon.New(testConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if d.LiveContext().Err() == nil {
+		t.Fatal("expected LiveContext already cancelled before Start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	live := d.LiveContext()
+	if live.Err() != nil {
+		t.Fatalf("expected LiveContext active while running, got %v", live.Err())
+	}
+
+	var mu sync.Mutex
+	var order []int
+	d.AddCleanup(nil)
+	d.AddCleanup(func() {
+		mu.Lock()
+		order = append(order, 1)
+		mu.Unlock()
+	})
+	d.AddCleanup(func() {
+		mu.Lock()
+		order = append(order, 2)
+		mu.Unlock()
+	})
+	d.AddCleanup(func() {
+		mu.Lock()
+		order = append(order, 3)
+		mu.Unlock()
+	})
+
+	if err := d.Stop(ctx); err != nil {
+		t.Fatalf("daemon.Stop: %v", err)
+	}
+	if live.Err() == nil {
+		t.Fatal("expected LiveContext cancelled after Stop")
+	}
+	if d.LiveContext().Err() == nil {
+		t.Fatal("expected Daemon.LiveContext() cancelled after Stop")
+	}
+	if !slices.Equal(order, []int{3, 2, 1}) {
+		t.Fatalf("expected LIFO cleanup order [3 2 1], got %v", order)
+	}
+	// Second Stop must be idempotent and not rerun cleanups.
+	if err := d.Stop(ctx); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	if len(order) != 3 {
+		t.Fatalf("expected cleanups invoked exactly once, got %v", order)
+	}
+}
+
+func TestDaemonPTYBinaryStreamAndRealSpawn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	cfg := testConfig(t, t.TempDir())
+	d, err := daemon.New(cfg)
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer func() { _ = d.Stop(context.Background()) }()
+
+	tok := *d.BootstrapMetadata().AuthToken
+	stream, err := rpc.DialUnixStream(ctx, cfg.SocketPath, tok)
+	if err != nil {
+		t.Fatalf("DialUnixStream: %v", err)
+	}
+	defer stream.Close()
+
+	// Real OS PTY via SpawnWithOptions (defaults to NewDynamicExecSpawner).
+	const sid = "real-pty-1"
+	inc, err := d.PTY().SpawnWithOptions(ctx, sid, pty.SpawnOptions{
+		Command: "/bin/sh",
+		Args:    []string{"-c", "cat"},
+		Cols:    80,
+		Rows:    24,
+	})
+	if err != nil {
+		t.Fatalf("SpawnWithOptions: %v", err)
+	}
+	if inc == 0 {
+		t.Fatal("expected non-zero incarnation id")
+	}
+
+	streamID := d.TerminalStreamID(sid)
+	if streamID == 0 {
+		t.Fatal("expected non-zero streamID")
+	}
+	unreg, err := d.RegisterTerminalStream("test-conn", sid, streamID)
+	if err != nil {
+		t.Fatalf("RegisterTerminalStream: %v", err)
+	}
+	defer unreg()
+
+	inputFrame := rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode:   rpc.TerminalOpcodeInput,
+		StreamID: streamID,
+		Seq:      1,
+		Payload:  []byte("hello-live-pty\n"),
+	})
+	if err := d.BinaryRouter().Dispatch("test-conn", inputFrame); err != nil {
+		t.Fatalf("BinaryRouter.Dispatch input: %v", err)
+	}
+
+	var gotBinary, gotEvent bool
+	deadline := time.After(5 * time.Second)
+	for !gotBinary || !gotEvent {
+		select {
+		case sf, ok := <-stream.Events():
+			if !ok {
+				t.Fatalf("unix stream closed early (gotBinary=%v gotEvent=%v)", gotBinary, gotEvent)
+			}
+			if sf.Type == "binary" && sf.Tag == contracts.BinaryTagTerminal {
+				raw, err := base64.StdEncoding.DecodeString(sf.DataB64)
+				if err != nil {
+					t.Fatalf("decode b64 terminal frame: %v", err)
+				}
+				tf, ok := rpc.DecodeTerminalFrame(raw)
+				if ok && tf.Opcode == rpc.TerminalOpcodeOutput && tf.StreamID == streamID && strings.Contains(string(tf.Payload), "hello-live-pty") {
+					gotBinary = true
+				}
+			}
+			if sf.Type == "event" && sf.Event == "terminal.data" && strings.Contains(string(sf.Payload), "hello-live-pty") {
+				gotEvent = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for live PTY output (gotBinary=%v gotEvent=%v)", gotBinary, gotEvent)
+		}
+	}
+}
+
+func TestDaemonScreencastBinaryMuxHooks(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfg := testConfig(t, t.TempDir())
+	d, err := daemon.New(cfg)
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer func() { _ = d.Stop(context.Background()) }()
+
+	// Inbound 0x62 control frame hook via BinaryMuxRouter.
+	ctrlCh := make(chan []byte, 1)
+	var gotConn string
+	d.SetScreencastControlHandler(func(connID string, payload []byte) error {
+		gotConn = connID
+		ctrlCh <- bytes.Clone(payload)
+		return nil
+	})
+	unreg, err := d.RegisterScreencastConnection("sc-conn-1")
+	if err != nil {
+		t.Fatalf("RegisterScreencastConnection: %v", err)
+	}
+	defer unreg()
+
+	ackBytes, err := rpc.EncodeScreencastFrame(rpc.ScreencastFrame{
+		Opcode: rpc.ScreencastOpcodeAck,
+		Seq:    7,
+	})
+	if err != nil {
+		t.Fatalf("EncodeScreencastFrame ack: %v", err)
+	}
+	if err := d.BinaryRouter().Dispatch("sc-conn-1", ackBytes); err != nil {
+		t.Fatalf("Dispatch screencast ack: %v", err)
+	}
+	select {
+	case got := <-ctrlCh:
+		dec, ok := rpc.DecodeScreencastFrame(got)
+		if !ok || dec.Opcode != rpc.ScreencastOpcodeAck || dec.Seq != 7 || gotConn != "sc-conn-1" {
+			t.Fatalf("unexpected control callback conn=%q ok=%v frame=%+v", gotConn, ok, dec)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for screencast control handler")
+	}
+
+	// Outbound 0x62 frame broadcast over Unix stream.
+	tok := *d.BootstrapMetadata().AuthToken
+	stream, err := rpc.DialUnixStream(ctx, cfg.SocketPath, tok)
+	if err != nil {
+		t.Fatalf("DialUnixStream: %v", err)
+	}
+	defer stream.Close()
+
+	imgFrame, err := rpc.EncodeScreencastFrame(rpc.ScreencastFrame{
+		Opcode: rpc.ScreencastOpcodeFrame,
+		Format: rpc.ScreencastFormatPNG,
+		Seq:    42,
+		Image:  []byte{0x89, 0x50, 0x4e, 0x47},
+	})
+	if err != nil {
+		t.Fatalf("EncodeScreencastFrame img: %v", err)
+	}
+	d.BroadcastScreencastFrame(imgFrame)
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case sf, ok := <-stream.Events():
+			if !ok {
+				t.Fatal("unix stream closed before screencast frame")
+			}
+			if sf.Type == "binary" && sf.Tag == contracts.BinaryTagScreencast {
+				raw, err := base64.StdEncoding.DecodeString(sf.DataB64)
+				if err != nil {
+					t.Fatalf("decode screencast b64: %v", err)
+				}
+				dec, ok := rpc.DecodeScreencastFrame(raw)
+				if ok && dec.Opcode == rpc.ScreencastOpcodeFrame && dec.Seq == 42 && bytes.Equal(dec.Image, []byte{0x89, 0x50, 0x4e, 0x47}) {
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for BroadcastScreencastFrame on Unix stream")
+		}
+	}
+}
+
+func TestDaemonHookServerLoopbackLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	d, err := daemon.New(testConfig(t, t.TempDir()))
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+
+	hookURL := d.HookBaseURL()
+	hookTok := d.HookToken()
+	if d.HookServer() == nil || !strings.HasPrefix(hookURL, "http://127.0.0.1:") || len(hookTok) != 64 {
+		t.Fatalf("unexpected hook server config: srv=%v url=%q tokLen=%d", d.HookServer(), hookURL, len(hookTok))
+	}
+
+	body := `{"agent":"claude","event":"SessionStart","paneKey":"pane-hook-1","session_id":"sess-h1"}`
+	// Missing auth token must fail closed.
+	unauthResp, err := http.Post(hookURL, "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("unauth hook POST: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without hook token, got %d", unauthResp.StatusCode)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hookURL, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+hookTok)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("auth hook POST: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid hook token, got %d", resp.StatusCode)
+	}
+	if _, ok := d.AgentStatus().Get("pane-hook-1"); !ok {
+		t.Fatal("expected pane-hook-1 recorded in AgentStatusStore")
+	}
+
+	if err := d.Stop(ctx); err != nil {
+		t.Fatalf("daemon.Stop: %v", err)
+	}
+	if d.HookBaseURL() != "" || d.HookToken() != "" {
+		t.Fatal("expected hook URL and token cleared after Stop")
+	}
+	afterReq, _ := http.NewRequest(http.MethodPost, hookURL, strings.NewReader(body))
+	afterReq.Header.Set("Authorization", "Bearer "+hookTok)
+	if r, err := http.DefaultClient.Do(afterReq); err == nil {
+		_ = r.Body.Close()
+		t.Fatal("expected hook listener closed after Stop")
+	}
+}
+
+func TestDaemonAuthPairedDevicePersistenceScopesAndEventPumpWS(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	dataRoot := t.TempDir()
+	cfg := testConfig(t, dataRoot)
+	cfg.DisableWS = false
+	cfg.WSPort = 16771
+
+	d, err := daemon.New(cfg)
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+
+	// Reject invalid scopes / empty arguments.
+	if err := d.RegisterPairedDeviceToken("bad-scope", "tok", rpc.CallerScopeLocal); err == nil {
+		t.Fatal("expected invalid scope rejected")
+	}
+	if err := d.RegisterPairedDeviceToken("", "tok", rpc.CallerScopeMobile); err == nil {
+		t.Fatal("expected empty deviceID rejected")
+	}
+
+	const mobileToken = "super-secret-mobile-token-xyz"
+	if err := d.RegisterPairedDeviceToken("mob-1", mobileToken, rpc.CallerScopeMobile); err != nil {
+		t.Fatalf("RegisterPairedDeviceToken mob-1: %v", err)
+	}
+	if _, err := d.Accounts().Add(auth.ProviderClaudeAccounts, auth.AddAccountInput{ID: "acc-persist", DisplayName: "Persisted"}); err != nil {
+		t.Fatalf("add persisted account: %v", err)
+	}
+
+	// Verify SQLite stores SHA-256 digest and NEVER plaintext token.
+	sum := sha256.Sum256([]byte(mobileToken))
+	wantHash := hex.EncodeToString(sum[:])
+	rawSetting, found, err := d.Store().GetSetting(ctx, "auth.paired_devices.v1")
+	if err != nil || !found {
+		t.Fatalf("expected auth.paired_devices.v1 persisted, found=%v err=%v", found, err)
+	}
+	if strings.Contains(rawSetting.ValueJSON, mobileToken) {
+		t.Fatal("SECURITY: plaintext mobile token leaked into auth.paired_devices.v1!")
+	}
+	if !strings.Contains(rawSetting.ValueJSON, wantHash) {
+		t.Fatal("expected SHA-256 hash stored in auth.paired_devices.v1")
+	}
+
+	// Restart daemon to prove paired devices, accounts, and revocations hydrate from SQLite.
+	if err := d.Stop(ctx); err != nil {
+		t.Fatalf("first Stop: %v", err)
+	}
+	d2, err := daemon.New(cfg)
+	if err != nil {
+		t.Fatalf("daemon.New d2: %v", err)
+	}
+	if err := d2.Start(ctx); err != nil {
+		t.Fatalf("d2.Start: %v", err)
+	}
+	defer func() { _ = d2.Stop(context.Background()) }()
+
+	devs := d2.ListPairedDevices()
+	if len(devs) != 1 || devs[0].DeviceID != "mob-1" || devs[0].Scope != rpc.CallerScopeMobile || devs[0].TokenSHA256Hex != wantHash {
+		t.Fatalf("unexpected paired devices after restart: %+v", devs)
+	}
+	accts, err := d2.Accounts().List(auth.ProviderClaudeAccounts)
+	if err != nil || len(accts) != 1 || accts[0].ID != "acc-persist" {
+		t.Fatalf("expected persisted account after restart, got %+v err=%v", accts, err)
+	}
+
+	// Authenticate over WS E2EE v2 using mob-1 token (CallerScopeMobile).
+	wsURL := fmt.Sprintf("ws://127.0.0.1:%d/ws", d2.WSPort())
+	wsConn, sess := dialDaemonWSV2(t, wsURL, mobileToken)
+	defer wsConn.Close()
+
+	// Allowlisted mobile RPC (status.get) succeeds.
+	sendRPC := func(id, method string) contracts.RPCResponse {
+		t.Helper()
+		reqBytes, _ := json.Marshal(rpc.WireRPCRequest{ID: id, Method: method})
+		sealed, err := sess.SealText(string(reqBytes))
+		if err != nil {
+			t.Fatalf("SealText %s: %v", method, err)
+		}
+		if err := wsConn.WriteMessage(websocket.TextMessage, []byte(sealed)); err != nil {
+			t.Fatalf("write %s: %v", method, err)
+		}
+		for {
+			_, msg, err := wsConn.ReadMessage()
+			if err != nil {
+				t.Fatalf("read %s: %v", method, err)
+			}
+			plain, err := sess.OpenText(string(msg))
+			if err != nil {
+				t.Fatalf("OpenText %s: %v", method, err)
+			}
+			var resp contracts.RPCResponse
+			if err := json.Unmarshal([]byte(plain), &resp); err == nil && resp.ID == id {
+				return resp
+			}
+		}
+	}
+
+	okResp := sendRPC("m-ok", "status.get")
+	if okResp.OK == nil || !*okResp.OK {
+		t.Fatalf("expected status.get allowed for CallerScopeMobile, got %+v", okResp)
+	}
+	// Non-allowlisted desktop-only RPC must be refused for CallerScopeMobile.
+	deniedResp := sendRPC("m-deny", "pairing.revokeDevice")
+	if deniedResp.OK != nil && *deniedResp.OK {
+		t.Fatalf("expected pairing.revokeDevice refused for CallerScopeMobile, got %+v", deniedResp)
+	}
+	if deniedResp.Error == nil || deniedResp.Error.Code != contracts.ErrMethodNotAllowed.Error() {
+		t.Fatalf("expected ErrMethodNotAllowed for CallerScopeMobile, got %+v", deniedResp.Error)
+	}
+
+	// Verify live EventBus push pump delivers events to authenticated WS client.
+	_ = wsConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	d2.Events().Publish("wave.b1a.ping", map[string]string{"hello": "ws"})
+	gotPush := false
+	for !gotPush {
+		_, msg, err := wsConn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read WS push event: %v", err)
+		}
+		plain, err := sess.OpenText(string(msg))
+		if err != nil {
+			t.Fatalf("OpenText WS push event: %v", err)
+		}
+		var ev contracts.RPCEvent
+		if err := json.Unmarshal([]byte(plain), &ev); err == nil && ev.Event == "wave.b1a.ping" {
+			gotPush = true
+		}
+	}
+	_ = wsConn.SetReadDeadline(time.Time{})
+
+	// Revoke mob-1: persists revocation, removes from paired table, rejects re-registration.
+	if err := d2.RevokePairedDeviceToken("mob-1"); err != nil {
+		t.Fatalf("RevokePairedDeviceToken: %v", err)
+	}
+	if !d2.Auth().IsPairingRevoked("mob-1") {
+		t.Fatal("expected mob-1 marked revoked in AuthManager")
+	}
+	if len(d2.ListPairedDevices()) != 0 {
+		t.Fatalf("expected mob-1 removed from ListPairedDevices, got %+v", d2.ListPairedDevices())
+	}
+	if err := d2.RegisterPairedDeviceToken("mob-1", "new-tok", rpc.CallerScopeMobile); !errors.Is(err, contracts.ErrPairingRevoked) {
+		t.Fatalf("expected ErrPairingRevoked re-registering revoked device, got %v", err)
+	}
+}
+
+func TestDaemonRelayStateBotsUsageRepoIDAndConcurrentStop(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	dataRoot := t.TempDir()
+	cfg := testConfig(t, dataRoot)
+	cfg.DisableRelay = false
+	cfg.RelayBaseURL = "https://relay.example.invalid"
+
+	d, err := daemon.New(cfg)
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+
+	// RelayConnected must reflect actual control connection state (false before dial).
+	if d.RelayConnected() {
+		t.Fatal("expected RelayConnected()==false when cloudRelay has not connected")
+	}
+
+	// Usage scanners registered (Refresh succeeds without error).
+	if _, err := d.Usage().Refresh(ctx, chat.UsageClaude); err != nil {
+		t.Fatalf("usage Refresh claude: %v", err)
+	}
+	if _, err := d.Usage().Refresh(ctx, chat.UsageCodex); err != nil {
+		t.Fatalf("usage Refresh codex: %v", err)
+	}
+
+	// Bot engine executor + scheduler run handler publish live events.
+	evCh, unsub := d.Events().Subscribe(64)
+	defer unsub()
+	if _, err := d.Bots().Create(ctx, botsengine.Bot{ID: "bot-exec", Name: "Runner", Agent: "claude"}); err != nil {
+		t.Fatalf("Bots.Create: %v", err)
+	}
+	if _, err := d.Automations().Create(ctx, botsscheduler.Automation{
+		ID:      "auto-1",
+		Name:    "Manual Run",
+		BotID:   "bot-exec",
+		Trigger: botsscheduler.TriggerManual,
+		Enabled: true,
+		Prompt:  "check status",
+	}); err != nil {
+		t.Fatalf("Automations.Create: %v", err)
+	}
+	rec, err := d.Automations().TriggerManual(ctx, "auto-1")
+	if err != nil || !rec.Success {
+		t.Fatalf("TriggerManual failed: rec=%+v err=%v", rec, err)
+	}
+	var gotBotEv, gotAutoEv bool
+	deadline := time.After(2 * time.Second)
+	for !gotBotEv || !gotAutoEv {
+		select {
+		case ev := <-evCh:
+			if ev.Topic == "bots.taskExecuted" {
+				gotBotEv = true
+			}
+			if ev.Topic == "automation.run" {
+				gotAutoEv = true
+			}
+		case <-deadline:
+			t.Fatalf("expected bots.taskExecuted and automation.run events (gotBot=%v gotAuto=%v)", gotBotEv, gotAutoEv)
+		}
+	}
+
+	// RepoID preservation with symlink normalization in store_adapter.go.
+	realRepoDir := filepath.Join(dataRoot, "real-repo")
+	if err := os.MkdirAll(realRepoDir, 0o700); err != nil {
+		t.Fatalf("mkdir realRepoDir: %v", err)
+	}
+	linkRepoDir := filepath.Join(dataRoot, "repo-link")
+	if err := os.Symlink(realRepoDir, linkRepoDir); err != nil {
+		t.Fatalf("symlink repo-link: %v", err)
+	}
+	wtDir := filepath.Join(linkRepoDir, "wt-sym")
+	if err := os.MkdirAll(wtDir, 0o700); err != nil {
+		t.Fatalf("mkdir wtDir: %v", err)
+	}
+	if err := d.Store().UpsertRepo(ctx, store.RepoRecord{
+		ID:            "repo-sym",
+		Name:          "SymRepo",
+		Path:          realRepoDir,
+		DefaultBranch: "main",
+	}); err != nil {
+		t.Fatalf("UpsertRepo: %v", err)
+	}
+	callOK(t, ctx, d, "worktree.create", map[string]any{"id": "wt-sym", "path": wtDir, "branch": "feat/sym"})
+	rows, err := d.Store().ListWorktrees(ctx, "")
+	if err != nil {
+		t.Fatalf("ListWorktrees: %v", err)
+	}
+	matchedRepo := ""
+	for _, r := range rows {
+		if r.ID == "wt-sym" {
+			matchedRepo = r.RepoID
+		}
+	}
+	if matchedRepo != "repo-sym" {
+		t.Fatalf("expected worktree wt-sym saved with RepoID=repo-sym via symlink match, got %q", matchedRepo)
+	}
+
+	// Concurrent Stop + ManagedStop + Health must NEVER race under -race.
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		_ = d.Stop(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = d.ManagedStop(ctx, "rcpt-concurrent-stop")
+	}()
+	go func() {
+		defer wg.Done()
+		_ = d.Stop(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		_ = d.Health()
+		_ = d.WSPort()
+		_ = d.HookBaseURL()
+		_ = d.RelayConnected()
+	}()
+	wg.Wait()
 }

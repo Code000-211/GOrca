@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,6 +57,22 @@ var (
 	remoteExtStates   = make(map[*Daemon]*remoteExtState)
 )
 
+type forwardRef struct {
+	mgr   *transport.PortForwardManager
+	rawID string
+}
+
+type localTCPForwardBackend struct{}
+
+func (localTCPForwardBackend) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp", addr)
+}
+
+func (localTCPForwardBackend) ListenTCP(addr string) (net.Listener, error) {
+	return net.Listen("tcp", addr)
+}
+
 // remoteExtState holds transient, per-Daemon runtime bookkeeping for the 16
 // remote/extension RPC namespaces. Durable records live in d.store (SQLite).
 //
@@ -66,26 +83,33 @@ var (
 //   - storeMu serializes read-modify-write JSON setting updates against d.store
 //     and is never nested inside mu or daemon.mu.
 type remoteExtState struct {
-	storeMu sync.Mutex
+	storeMu     sync.Mutex
+	cleanupOnce sync.Once
 
-	mu                sync.Mutex
-	seq               uint64
-	pluginLogs        map[string][]pluginLogEntry
-	devPlugins        map[string]*devPluginRecord
-	panelActions      map[string][]panelActionRecord
-	pluginShots       map[string]pluginShotRecord
-	mcpSignIns        map[string]*mcpSignInSession
-	mcpProblems       map[string][]mcpProblemRecord
-	mcpStaleSessions  map[string]uint64
-	skillUploads      map[string]*skillUploadSession
-	skillProgress     map[string]*skillInstallProgress
-	migrations        map[string]*migrationStage
-	activeMigrationID string
-	runtimeSubs       map[string]managedRuntimeSub
-	clientEventSubs   map[string]clientEventSub
-	relayWatches      map[string]map[string]struct{}
-	pairedAsks        map[string]*pairedServerAskRecord
-	browserTunnels    map[string]*browserTunnelRecord
+	mu                  sync.Mutex
+	seq                 uint64
+	pluginsHydrated     bool
+	startedPlugins      map[string]struct{}
+	pluginLogs          map[string][]pluginLogEntry
+	devPlugins          map[string]*devPluginRecord
+	panelActions        map[string][]panelActionRecord
+	pluginShots         map[string]pluginShotRecord
+	mcpSignIns          map[string]*mcpSignInSession
+	mcpProblems         map[string][]mcpProblemRecord
+	mcpStaleSessions    map[string]uint64
+	skillUploads        map[string]*skillUploadSession
+	skillProgress       map[string]*skillInstallProgress
+	sshClients          map[string]*transport.SSHClient
+	localPortForwards   *transport.PortForwardManager
+	sshPortForwards     map[string]*transport.PortForwardManager
+	forwardByExternalID map[string]forwardRef
+	migrations          map[string]*migrationStage
+	activeMigrationID   string
+	runtimeSubs         map[string]managedRuntimeSub
+	clientEventSubs     map[string]clientEventSub
+	relayWatches        map[string]map[string]struct{}
+	pairedAsks          map[string]*pairedServerAskRecord
+	browserTunnels      map[string]*browserTunnelRecord
 }
 
 func (d *Daemon) extState() *remoteExtState {
@@ -94,25 +118,291 @@ func (d *Daemon) extState() *remoteExtState {
 	st, ok := remoteExtStates[d]
 	if !ok {
 		st = &remoteExtState{
-			pluginLogs:       make(map[string][]pluginLogEntry),
-			devPlugins:       make(map[string]*devPluginRecord),
-			panelActions:     make(map[string][]panelActionRecord),
-			pluginShots:      make(map[string]pluginShotRecord),
-			mcpSignIns:       make(map[string]*mcpSignInSession),
-			mcpProblems:      make(map[string][]mcpProblemRecord),
-			mcpStaleSessions: make(map[string]uint64),
-			skillUploads:     make(map[string]*skillUploadSession),
-			skillProgress:    make(map[string]*skillInstallProgress),
-			migrations:       make(map[string]*migrationStage),
-			runtimeSubs:      make(map[string]managedRuntimeSub),
-			clientEventSubs:  make(map[string]clientEventSub),
-			relayWatches:     make(map[string]map[string]struct{}),
-			pairedAsks:       make(map[string]*pairedServerAskRecord),
-			browserTunnels:   make(map[string]*browserTunnelRecord),
+			startedPlugins:      make(map[string]struct{}),
+			pluginLogs:          make(map[string][]pluginLogEntry),
+			devPlugins:          make(map[string]*devPluginRecord),
+			panelActions:        make(map[string][]panelActionRecord),
+			pluginShots:         make(map[string]pluginShotRecord),
+			mcpSignIns:          make(map[string]*mcpSignInSession),
+			mcpProblems:         make(map[string][]mcpProblemRecord),
+			mcpStaleSessions:    make(map[string]uint64),
+			skillUploads:        make(map[string]*skillUploadSession),
+			skillProgress:       make(map[string]*skillInstallProgress),
+			sshClients:          make(map[string]*transport.SSHClient),
+			sshPortForwards:     make(map[string]*transport.PortForwardManager),
+			forwardByExternalID: make(map[string]forwardRef),
+			migrations:          make(map[string]*migrationStage),
+			runtimeSubs:         make(map[string]managedRuntimeSub),
+			clientEventSubs:     make(map[string]clientEventSub),
+			relayWatches:        make(map[string]map[string]struct{}),
+			pairedAsks:          make(map[string]*pairedServerAskRecord),
+			browserTunnels:      make(map[string]*browserTunnelRecord),
 		}
 		remoteExtStates[d] = st
 	}
 	return st
+}
+
+func (d *Daemon) registerRemoteExtCleanup(st *remoteExtState) {
+	st.cleanupOnce.Do(func() {
+		d.AddCleanup(func() {
+			st.mu.Lock()
+			sshClients := st.sshClients
+			st.sshClients = make(map[string]*transport.SSHClient)
+			sshFwdMgrs := st.sshPortForwards
+			st.sshPortForwards = make(map[string]*transport.PortForwardManager)
+			localFwd := st.localPortForwards
+			st.localPortForwards = nil
+			st.forwardByExternalID = make(map[string]forwardRef)
+			startedIDs := make([]string, 0, len(st.startedPlugins))
+			for id := range st.startedPlugins {
+				startedIDs = append(startedIDs, id)
+			}
+			st.startedPlugins = make(map[string]struct{})
+			st.mu.Unlock()
+
+			if localFwd != nil {
+				localFwd.CloseAll()
+			}
+			for _, mgr := range sshFwdMgrs {
+				if mgr != nil {
+					mgr.CloseAll()
+				}
+			}
+			for _, c := range sshClients {
+				if c != nil {
+					_ = c.Close()
+				}
+			}
+			if d.pluginBridge != nil && len(startedIDs) > 0 {
+				stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				for _, id := range startedIDs {
+					if d.pluginBridge.Status(id) == contracts.SupervisorRunning {
+						_ = d.pluginBridge.Stop(stopCtx, id)
+					}
+				}
+			}
+
+			remoteExtStatesMu.Lock()
+			delete(remoteExtStates, d)
+			remoteExtStatesMu.Unlock()
+		})
+	})
+}
+
+func expandSSHPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+func fileExistsRegular(p string) bool {
+	if p == "" {
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && !info.IsDir()
+}
+
+func buildSSHDialOptions(host string, port int, user, identityFile, knownHostsFile string, timeout time.Duration) transport.SSHDialOptions {
+	opts := transport.SSHDialOptions{
+		Host:           host,
+		Port:           port,
+		User:           user,
+		ConnectTimeout: timeout,
+		Auth: transport.SSHAuthConfig{
+			AgentSocketPath: os.Getenv("SSH_AUTH_SOCK"),
+		},
+	}
+
+	seen := make(map[string]struct{})
+	addIdentity := func(raw string) {
+		p := expandSSHPath(raw)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		if fileExistsRegular(p) {
+			seen[p] = struct{}{}
+			opts.Auth.IdentityFiles = append(opts.Auth.IdentityFiles, p)
+		}
+	}
+	addIdentity(identityFile)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		addIdentity(filepath.Join(home, ".ssh", "id_ed25519"))
+		addIdentity(filepath.Join(home, ".ssh", "id_rsa"))
+	}
+
+	if kh := expandSSHPath(knownHostsFile); kh != "" {
+		opts.KnownHostsFiles = []string{kh}
+	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
+		defaultKH := filepath.Join(home, ".ssh", "known_hosts")
+		if fileExistsRegular(defaultKH) {
+			opts.KnownHostsFiles = []string{defaultKH}
+		}
+	}
+	return opts
+}
+
+func hasExecutableEntrypoint(rootDir, entrypoint string) bool {
+	if strings.TrimSpace(rootDir) == "" || strings.TrimSpace(entrypoint) == "" {
+		return false
+	}
+	entryPath, err := plugins.ResolveArtifactPath(rootDir, entrypoint)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(entryPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	return info.Mode()&0o111 != 0
+}
+
+func (d *Daemon) hydratePersistedPlugins(ctx context.Context, st *remoteExtState) {
+	if d.pluginBridge == nil || d.store == nil {
+		return
+	}
+	st.mu.Lock()
+	if st.pluginsHydrated {
+		st.mu.Unlock()
+		return
+	}
+	st.mu.Unlock()
+
+	installed, err := loadExtJSON(ctx, d, extKeyPluginsInstalled, map[string]installedPluginRecord{})
+	if err != nil {
+		return
+	}
+	for id, rec := range installed {
+		if rec.Manifest == nil || strings.TrimSpace(rec.RootDir) == "" {
+			continue
+		}
+		if d.pluginBridge.Status(id) == contracts.SupervisorRunning {
+			continue
+		}
+		if err := d.pluginBridge.Register(*rec.Manifest, rec.RootDir); err != nil {
+			st.appendPluginLog(id, "warn", "failed to hydrate persisted plugin", map[string]any{"error": err.Error()})
+		}
+	}
+	st.mu.Lock()
+	st.pluginsHydrated = true
+	st.mu.Unlock()
+}
+
+func (d *Daemon) maybeStartPlugin(st *remoteExtState, pluginID string, manifest *plugins.PluginManifest, rootDir string) (contracts.SupervisorStatus, string) {
+	if d.pluginBridge == nil || pluginID == "" {
+		return contracts.SupervisorStopped, ""
+	}
+	if manifest != nil && !hasExecutableEntrypoint(rootDir, manifest.Entrypoint) {
+		return d.pluginBridge.Status(pluginID), ""
+	}
+	if d.pluginBridge.Status(pluginID) == contracts.SupervisorRunning {
+		return contracts.SupervisorRunning, ""
+	}
+	liveCtx := d.LiveContext()
+	if err := d.pluginBridge.Start(liveCtx, pluginID); err != nil {
+		st.appendPluginLog(pluginID, "warn", "plugin start failed", map[string]any{"error": err.Error()})
+		return d.pluginBridge.Status(pluginID), err.Error()
+	}
+	st.mu.Lock()
+	st.startedPlugins[pluginID] = struct{}{}
+	st.mu.Unlock()
+	st.appendPluginLog(pluginID, "info", "plugin started", nil)
+	return d.pluginBridge.Status(pluginID), ""
+}
+
+func (d *Daemon) disconnectSSHTarget(st *remoteExtState, id string) bool {
+	st.mu.Lock()
+	client, hadClient := st.sshClients[id]
+	delete(st.sshClients, id)
+	fwdMgr := st.sshPortForwards[id]
+	delete(st.sshPortForwards, id)
+	if fwdMgr != nil {
+		for extID, ref := range st.forwardByExternalID {
+			if ref.mgr == fwdMgr {
+				delete(st.forwardByExternalID, extID)
+			}
+		}
+	}
+	st.mu.Unlock()
+
+	if fwdMgr != nil {
+		fwdMgr.CloseAll()
+	}
+	if client != nil {
+		_ = client.Close()
+	}
+	if d.hostMgr != nil {
+		if hc, ok := d.hostMgr.Get(id); ok && hc != nil && hc != client {
+			_ = hc.Close()
+			hadClient = true
+		}
+		d.hostMgr.SetStatus(id, transport.HostStatusClosed, nil)
+	}
+	return hadClient
+}
+
+func (d *Daemon) localPortForwardManager(st *remoteExtState) *transport.PortForwardManager {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.localPortForwards == nil {
+		st.localPortForwards = transport.NewPortForwardManager(localTCPForwardBackend{}, transport.NewSavedForwardRegistry())
+	}
+	return st.localPortForwards
+}
+
+type mcpInvokeRequest struct {
+	Name       string            `json:"name"`
+	Tool       string            `json:"tool"`
+	Args       any               `json:"args"`
+	URI        string            `json:"uri"`
+	Prompt     string            `json:"prompt"`
+	PromptArgs map[string]string `json:"promptArgs"`
+}
+
+func (d *Daemon) invokeMCPServerOp(ctx context.Context, p mcpInvokeRequest) (map[string]any, error) {
+	if strings.TrimSpace(p.Name) == "" {
+		return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+	}
+	if d.mcpHost == nil {
+		return nil, fmt.Errorf("%w: mcp host unavailable", contracts.ErrUnavailable)
+	}
+	switch {
+	case strings.TrimSpace(p.Tool) != "":
+		res, err := d.mcpHost.CallTool(ctx, p.Name, p.Tool, p.Args)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "name": p.Name, "tool": p.Tool, "result": res}, nil
+	case strings.TrimSpace(p.URI) != "":
+		contents, err := d.mcpHost.ReadResource(ctx, p.Name, p.URI)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "name": p.Name, "uri": p.URI, "contents": contents}, nil
+	case strings.TrimSpace(p.Prompt) != "":
+		res, err := d.mcpHost.GetPrompt(ctx, p.Name, p.Prompt, p.PromptArgs)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "name": p.Name, "prompt": p.Prompt, "result": res}, nil
+	default:
+		return nil, fmt.Errorf("%w: tool, uri, or prompt is required", contracts.ErrInvalidParams)
+	}
 }
 
 func (st *remoteExtState) nextID(prefix string) string {
@@ -375,18 +665,18 @@ type sshTargetRecord struct {
 }
 
 type migrationStage struct {
-	ID             string            `json:"id"`
-	Ref            string            `json:"ref,omitempty"`
-	Phase          string            `json:"phase"`
-	Epoch          uint64            `json:"epoch"`
-	SnapshotChunks int               `json:"snapshotChunks"`
-	SnapshotBytes  int64             `json:"snapshotBytes"`
-	BlobChunks     int               `json:"blobChunks"`
-	BlobBytes      int64             `json:"blobBytes"`
-	Blobs          map[string]int64  `json:"blobs,omitempty"`
-	Metadata       json.RawMessage   `json:"metadata,omitempty"`
-	Reason         string            `json:"reason,omitempty"`
-	UpdatedAt      string            `json:"updatedAt"`
+	ID             string           `json:"id"`
+	Ref            string           `json:"ref,omitempty"`
+	Phase          string           `json:"phase"`
+	Epoch          uint64           `json:"epoch"`
+	SnapshotChunks int              `json:"snapshotChunks"`
+	SnapshotBytes  int64            `json:"snapshotBytes"`
+	BlobChunks     int              `json:"blobChunks"`
+	BlobBytes      int64            `json:"blobBytes"`
+	Blobs          map[string]int64 `json:"blobs,omitempty"`
+	Metadata       json.RawMessage  `json:"metadata,omitempty"`
+	Reason         string           `json:"reason,omitempty"`
+	UpdatedAt      string           `json:"updatedAt"`
 }
 
 type declaredAccountRecord struct {
@@ -495,6 +785,7 @@ type updaterStateRecord struct {
 // runtime, runtimeEnvironment, environment, mobileWeb, mobileRelay,
 // pairedServerAsks, network, and updater namespaces.
 func (d *Daemon) registerRemoteExtDomainFacades(r *rpc.Router) {
+	d.registerRemoteExtCleanup(d.extState())
 	d.registerExtPluginsFacades(r)            // 27
 	d.registerExtMCPServersFacades(r)         // 23
 	d.registerExtSkillsFacades(r)             // 18
@@ -746,7 +1037,8 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 		return resp, nil
 	})
 
-	r.Register("plugins.devLoad", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("plugins.devLoad", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydratePersistedPlugins(ctx, st)
 		var p struct {
 			PluginID string                  `json:"pluginId"`
 			RootDir  string                  `json:"rootDir"`
@@ -756,6 +1048,8 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 			return nil, err
 		}
 		pluginID := strings.TrimSpace(p.PluginID)
+		var status contracts.SupervisorStatus
+		var startErr string
 		if p.Manifest != nil {
 			if err := plugins.ValidateManifest(*p.Manifest); err != nil {
 				return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
@@ -767,10 +1061,14 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 				if err := d.pluginBridge.Register(*p.Manifest, p.RootDir); err != nil {
 					return nil, err
 				}
+				status, startErr = d.maybeStartPlugin(st, pluginID, p.Manifest, p.RootDir)
 			}
 		}
 		if pluginID == "" {
 			return nil, fmt.Errorf("%w: pluginId or manifest is required", contracts.ErrInvalidParams)
+		}
+		if d.pluginBridge != nil && status == "" {
+			status = d.pluginBridge.Status(pluginID)
 		}
 		rec := &devPluginRecord{
 			PluginID: pluginID,
@@ -781,9 +1079,13 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 		st.mu.Lock()
 		st.devPlugins[pluginID] = rec
 		st.mu.Unlock()
-		st.appendPluginLog(pluginID, "info", "dev plugin loaded", map[string]any{"rootDir": p.RootDir})
-		d.publishExtEvent("plugins.dev.loaded", map[string]any{"pluginId": pluginID})
-		return map[string]any{"ok": true, "pluginId": pluginID, "devPlugin": rec}, nil
+		st.appendPluginLog(pluginID, "info", "dev plugin loaded", map[string]any{"rootDir": p.RootDir, "status": status})
+		d.publishExtEvent("plugins.dev.loaded", map[string]any{"pluginId": pluginID, "status": status})
+		resp := map[string]any{"ok": true, "pluginId": pluginID, "devPlugin": rec, "status": status}
+		if startErr != "" {
+			resp["startError"] = startErr
+		}
+		return resp, nil
 	})
 
 	r.Register("plugins.devRequest", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -865,6 +1167,7 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 	})
 
 	r.Register("plugins.install", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydratePersistedPlugins(ctx, st)
 		var p struct {
 			ID       string                  `json:"id"`
 			PluginID string                  `json:"pluginId"`
@@ -878,6 +1181,7 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 			return nil, err
 		}
 		id := extFirstNonEmpty(p.PluginID, p.ID)
+		var registered bool
 		if p.Manifest != nil {
 			if err := plugins.ValidateManifest(*p.Manifest); err != nil {
 				return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
@@ -889,6 +1193,7 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 				if err := d.pluginBridge.Register(*p.Manifest, p.RootDir); err != nil {
 					return nil, err
 				}
+				registered = true
 			}
 		}
 		if id == "" {
@@ -925,9 +1230,26 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
-		st.appendPluginLog(id, "info", "plugin installed", map[string]any{"version": ver, "source": p.Source})
-		d.publishExtEvent("plugins.installed", map[string]any{"pluginId": id, "version": ver})
-		return map[string]any{"ok": true, "plugin": rec}, nil
+		var status contracts.SupervisorStatus
+		var startErr string
+		if registered {
+			sys, sysErr := loadExtJSON(ctx, d, extKeyPluginsSystem, pluginSystemState{Enabled: true})
+			if sysErr == nil && sys.Enabled {
+				status, startErr = d.maybeStartPlugin(st, id, p.Manifest, p.RootDir)
+			} else if d.pluginBridge != nil {
+				status = d.pluginBridge.Status(id)
+			}
+		}
+		st.appendPluginLog(id, "info", "plugin installed", map[string]any{"version": ver, "source": p.Source, "status": status})
+		d.publishExtEvent("plugins.installed", map[string]any{"pluginId": id, "version": ver, "status": status})
+		resp := map[string]any{"ok": true, "plugin": rec}
+		if status != "" {
+			resp["status"] = status
+		}
+		if startErr != "" {
+			resp["startError"] = startErr
+		}
+		return resp, nil
 	})
 
 	r.Register("plugins.invokeCommand", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1119,6 +1441,7 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 	})
 
 	r.Register("plugins.setEnabled", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydratePersistedPlugins(ctx, st)
 		var p struct {
 			PluginID string `json:"pluginId"`
 			Enabled  bool   `json:"enabled"`
@@ -1147,12 +1470,36 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
-		if !p.Enabled && d.pluginBridge != nil && d.pluginBridge.Status(p.PluginID) == contracts.SupervisorRunning {
-			_ = d.pluginBridge.Stop(ctx, p.PluginID)
+		var status contracts.SupervisorStatus
+		var startErr string
+		if d.pluginBridge != nil {
+			if !p.Enabled {
+				if d.pluginBridge.Status(p.PluginID) == contracts.SupervisorRunning {
+					_ = d.pluginBridge.Stop(ctx, p.PluginID)
+				}
+				st.mu.Lock()
+				delete(st.startedPlugins, p.PluginID)
+				st.mu.Unlock()
+				status = d.pluginBridge.Status(p.PluginID)
+			} else {
+				if updated.Manifest != nil && updated.RootDir != "" {
+					if d.pluginBridge.Status(p.PluginID) != contracts.SupervisorRunning {
+						_ = d.pluginBridge.Register(*updated.Manifest, updated.RootDir)
+					}
+				}
+				status, startErr = d.maybeStartPlugin(st, p.PluginID, updated.Manifest, updated.RootDir)
+			}
 		}
-		st.appendPluginLog(p.PluginID, "info", "plugin enabled state changed", map[string]any{"enabled": p.Enabled})
-		d.publishExtEvent("plugins.enabledChanged", map[string]any{"pluginId": p.PluginID, "enabled": p.Enabled})
-		return map[string]any{"ok": true, "plugin": updated}, nil
+		st.appendPluginLog(p.PluginID, "info", "plugin enabled state changed", map[string]any{"enabled": p.Enabled, "status": status})
+		d.publishExtEvent("plugins.enabledChanged", map[string]any{"pluginId": p.PluginID, "enabled": p.Enabled, "status": status})
+		resp := map[string]any{"ok": true, "plugin": updated}
+		if status != "" {
+			resp["status"] = status
+		}
+		if startErr != "" {
+			resp["startError"] = startErr
+		}
+		return resp, nil
 	})
 
 	r.Register("plugins.setSystemEnabled", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1257,6 +1604,7 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 	})
 
 	r.Register("plugins.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydratePersistedPlugins(ctx, st)
 		var p struct {
 			PluginID string                  `json:"pluginId"`
 			Version  string                  `json:"version"`
@@ -1269,14 +1617,22 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 		if strings.TrimSpace(p.PluginID) == "" {
 			return nil, fmt.Errorf("%w: pluginId is required", contracts.ErrInvalidParams)
 		}
+		var registered bool
 		if p.Manifest != nil {
 			if err := plugins.ValidateManifest(*p.Manifest); err != nil {
 				return nil, fmt.Errorf("%w: %v", contracts.ErrInvalidParams, err)
 			}
 			if d.pluginBridge != nil && p.RootDir != "" {
+				if d.pluginBridge.Status(p.PluginID) == contracts.SupervisorRunning {
+					_ = d.pluginBridge.Stop(ctx, p.PluginID)
+					st.mu.Lock()
+					delete(st.startedPlugins, p.PluginID)
+					st.mu.Unlock()
+				}
 				if err := d.pluginBridge.Register(*p.Manifest, p.RootDir); err != nil {
 					return nil, err
 				}
+				registered = true
 			}
 		}
 		var updated installedPluginRecord
@@ -1311,13 +1667,26 @@ func (d *Daemon) registerExtPluginsFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
-		st.appendPluginLog(p.PluginID, "info", "plugin updated", map[string]any{"version": updated.Version})
-		d.publishExtEvent("plugins.updated", map[string]any{"pluginId": p.PluginID, "version": updated.Version})
-		return map[string]any{"ok": true, "plugin": updated}, nil
+		var status contracts.SupervisorStatus
+		var startErr string
+		if registered && updated.Enabled {
+			status, startErr = d.maybeStartPlugin(st, p.PluginID, updated.Manifest, updated.RootDir)
+		}
+		st.appendPluginLog(p.PluginID, "info", "plugin updated", map[string]any{"version": updated.Version, "status": status})
+		d.publishExtEvent("plugins.updated", map[string]any{"pluginId": p.PluginID, "version": updated.Version, "status": status})
+		resp := map[string]any{"ok": true, "plugin": updated}
+		if status != "" {
+			resp["status"] = status
+		}
+		if startErr != "" {
+			resp["startError"] = startErr
+		}
+		return resp, nil
 	})
 }
 
 func (d *Daemon) buildPluginsListPayload(ctx context.Context, st *remoteExtState) (map[string]any, error) {
+	d.hydratePersistedPlugins(ctx, st)
 	installed, err := loadExtJSON(ctx, d, extKeyPluginsInstalled, map[string]installedPluginRecord{})
 	if err != nil {
 		return nil, err
@@ -1560,14 +1929,15 @@ func (d *Daemon) registerExtMCPServersFacades(r *rpc.Router) {
 	})
 
 	r.Register("mcpServers.details", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		var p struct {
-			Name string `json:"name"`
-		}
+		var p mcpInvokeRequest
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(p.Name) == "" {
 			return nil, fmt.Errorf("%w: name is required", contracts.ErrInvalidParams)
+		}
+		if strings.TrimSpace(p.Tool) != "" || strings.TrimSpace(p.URI) != "" || strings.TrimSpace(p.Prompt) != "" {
+			return d.invokeMCPServerOp(ctx, p)
 		}
 		configs, err := loadExtJSON(ctx, d, extKeyMCPServers, map[string]mcpServerRecord{})
 		if err != nil {
@@ -1613,6 +1983,14 @@ func (d *Daemon) registerExtMCPServersFacades(r *rpc.Router) {
 			"signIn":    signIn,
 			"epoch":     epoch,
 		}, nil
+	})
+
+	r.Register("mcpServers.invoke", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p mcpInvokeRequest
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		return d.invokeMCPServerOp(ctx, p)
 	})
 
 	r.Register("mcpServers.discover", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2930,6 +3308,7 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			Host           string `json:"host"`
 			Port           int    `json:"port"`
 			User           string `json:"user"`
+			IdentityFile   string `json:"identityFile"`
 			KnownHostsFile string `json:"knownHostsFile"`
 			TimeoutMs      int    `json:"timeoutMs"`
 		}
@@ -2940,6 +3319,7 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 		host := p.Host
 		port := p.Port
 		user := p.User
+		identityFile := p.IdentityFile
 		knownHosts := p.KnownHostsFile
 		if id != "" {
 			targets, err := loadExtJSON(ctx, d, extKeySSHTargets, map[string]sshTargetRecord{})
@@ -2952,6 +3332,7 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 					port = rec.Port
 				}
 				user = extFirstNonEmpty(user, rec.User)
+				identityFile = extFirstNonEmpty(identityFile, rec.IdentityFile)
 				knownHosts = extFirstNonEmpty(knownHosts, rec.KnownHostsFile)
 			}
 		}
@@ -2971,15 +3352,7 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 		if p.TimeoutMs > 0 {
 			timeout = time.Duration(p.TimeoutMs) * time.Millisecond
 		}
-		dialOpts := transport.SSHDialOptions{
-			Host:           host,
-			Port:           port,
-			User:           user,
-			ConnectTimeout: timeout,
-		}
-		if knownHosts != "" {
-			dialOpts.KnownHostsFiles = []string{knownHosts}
-		}
+		dialOpts := buildSSHDialOptions(host, port, user, identityFile, knownHosts, timeout)
 		client, err := transport.DialSSH(ctx, dialOpts)
 		if err != nil {
 			if d.hostMgr != nil {
@@ -2987,11 +3360,58 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			}
 			return nil, err
 		}
+		fwdMgr := transport.NewPortForwardManager(client, transport.NewSavedForwardRegistry())
+		st.mu.Lock()
+		oldClient := st.sshClients[id]
+		oldFwd := st.sshPortForwards[id]
+		st.sshClients[id] = client
+		st.sshPortForwards[id] = fwdMgr
+		if oldFwd != nil {
+			for extID, ref := range st.forwardByExternalID {
+				if ref.mgr == oldFwd {
+					delete(st.forwardByExternalID, extID)
+				}
+			}
+		}
+		st.mu.Unlock()
+		if oldFwd != nil {
+			oldFwd.CloseAll()
+		}
+		if oldClient != nil {
+			_ = oldClient.Close()
+		}
 		gen := uint64(0)
 		if d.hostMgr != nil {
 			gen = d.hostMgr.Register(id, client)
 		}
-		return map[string]any{"ok": true, "targetId": id, "status": targetStatus(id), "generation": gen}, nil
+		probe, probeErr := client.ProbeRemoteOrcad(ctx, "", "")
+		resp := map[string]any{
+			"ok":         true,
+			"targetId":   id,
+			"status":     targetStatus(id),
+			"generation": gen,
+			"orcadProbe": probe,
+		}
+		if probeErr != nil {
+			resp["orcadProbeError"] = probeErr.Error()
+		}
+		return resp, nil
+	})
+
+	r.Register("ssh.disconnect", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			TargetID string `json:"targetId"`
+			ID       string `json:"id"`
+		}
+		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		id := extFirstNonEmpty(p.TargetID, p.ID)
+		if id == "" {
+			return nil, fmt.Errorf("%w: targetId is required", contracts.ErrInvalidParams)
+		}
+		closed := d.disconnectSSHTarget(st, id)
+		return map[string]any{"ok": true, "targetId": id, "closed": closed, "status": targetStatus(id)}, nil
 	})
 
 	r.Register("ssh.getState", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3138,12 +3558,7 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 				return nil
 			})
 		}
-		if d.hostMgr != nil {
-			if client, ok := d.hostMgr.Get(id); ok && client != nil {
-				_ = client.Close()
-			}
-			d.hostMgr.SetStatus(id, transport.HostStatusClosed, nil)
-		}
+		d.disconnectSSHTarget(st, id)
 		return map[string]any{"ok": true, "targetId": id, "removed": removed}, nil
 	})
 
@@ -3461,7 +3876,7 @@ func (d *Daemon) registerExtHostFacades(r *rpc.Router) {
 		return map[string]any{"distros": []string{}}, nil
 	})
 	r.Register("host.peerDesktops", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		return map[string]any{"peers": []any{}}, nil
+		return map[string]any{"peers": []any{}, "relayConnected": d.RelayConnected()}, nil
 	})
 	r.Register("host.declareAccount", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3556,7 +3971,7 @@ func (d *Daemon) registerExtManagedServerFacades(r *rpc.Router) {
 		if p.ReceiptID == "" {
 			return nil, fmt.Errorf("%w: receiptId is required", contracts.ErrInvalidParams)
 		}
-		if err := d.ManagedStop(ctx, p.ReceiptID); err != nil {
+		if err := d.ManagedStopAsync(ctx, p.ReceiptID); err != nil {
 			return nil, err
 		}
 		return map[string]any{"receiptId": p.ReceiptID, "outcome": d.StopOutcome(p.ReceiptID)}, nil
@@ -4179,7 +4594,9 @@ func (d *Daemon) registerExtMobileRelayFacades(r *rpc.Router) {
 	st := d.extState()
 
 	relayMeta := func() map[string]any {
-		meta := map[string]any{}
+		meta := map[string]any{
+			"connected": d.RelayConnected(),
+		}
 		if d.relayEpochs != nil {
 			meta["epoch"] = d.relayEpochs.Current()
 		}
@@ -4453,6 +4870,8 @@ func (d *Daemon) registerExtNetworkFacades(r *rpc.Router) {
 			Op                 string `json:"op"`
 			Action             string `json:"action"`
 			ID                 string `json:"id"`
+			TargetID           string `json:"targetId"`
+			Target             string `json:"target"`
 			Direction          string `json:"direction"`
 			LocalHost          string `json:"localHost"`
 			LocalPort          int    `json:"localPort"`
@@ -4463,26 +4882,77 @@ func (d *Daemon) registerExtNetworkFacades(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if d.portForwards == nil {
-			return nil, fmt.Errorf("%w: port forward manager unavailable", contracts.ErrUnavailable)
-		}
 		op := strings.ToLower(extFirstNonEmpty(p.Op, p.Action, "list"))
+		targetID := extFirstNonEmpty(p.TargetID, p.Target)
 		switch op {
 		case "list":
-			active := d.portForwards.Active()
-			if active == nil {
-				active = []transport.ForwardEntry{}
+			active := []transport.ForwardEntry{}
+			if d.portForwards != nil {
+				active = append(active, d.portForwards.Active()...)
+			}
+			st.mu.Lock()
+			localMgr := st.localPortForwards
+			sshMgrs := make(map[string]*transport.PortForwardManager, len(st.sshPortForwards))
+			for tid, mgr := range st.sshPortForwards {
+				sshMgrs[tid] = mgr
+			}
+			st.mu.Unlock()
+			if localMgr != nil {
+				active = append(active, localMgr.Active()...)
+			}
+			for tid, mgr := range sshMgrs {
+				if mgr == nil {
+					continue
+				}
+				for _, entry := range mgr.Active() {
+					entry.ID = tid + ":" + entry.ID
+					active = append(active, entry)
+				}
 			}
 			return map[string]any{"forwards": active, "count": len(active)}, nil
 		case "stop", "remove", "close":
 			if strings.TrimSpace(p.ID) == "" {
 				return nil, fmt.Errorf("%w: id is required", contracts.ErrInvalidParams)
 			}
-			if err := d.portForwards.Stop(p.ID); err != nil {
-				return nil, err
+			st.mu.Lock()
+			ref, ok := st.forwardByExternalID[p.ID]
+			if ok {
+				delete(st.forwardByExternalID, p.ID)
 			}
-			return map[string]any{"ok": true, "id": p.ID}, nil
+			st.mu.Unlock()
+			if ok && ref.mgr != nil {
+				if err := ref.mgr.Stop(ref.rawID); err != nil {
+					return nil, err
+				}
+				return map[string]any{"ok": true, "id": p.ID}, nil
+			}
+			if d.portForwards != nil {
+				if err := d.portForwards.Stop(p.ID); err == nil {
+					return map[string]any{"ok": true, "id": p.ID}, nil
+				}
+			}
+			return nil, fmt.Errorf("%w: port forward %q not found", contracts.ErrInvalidState, p.ID)
 		case "start", "create", "add":
+			var mgr *transport.PortForwardManager
+			isRemoteTarget := targetID != "" && !strings.EqualFold(targetID, "local")
+			if isRemoteTarget {
+				st.mu.Lock()
+				mgr = st.sshPortForwards[targetID]
+				st.mu.Unlock()
+				if mgr == nil && d.hostMgr != nil {
+					if client, ok := d.hostMgr.Get(targetID); ok && client != nil {
+						mgr = transport.NewPortForwardManager(client, transport.NewSavedForwardRegistry())
+						st.mu.Lock()
+						st.sshPortForwards[targetID] = mgr
+						st.mu.Unlock()
+					}
+				}
+				if mgr == nil {
+					return nil, fmt.Errorf("%w: ssh target %q is not connected", contracts.ErrUnavailable, targetID)
+				}
+			} else {
+				mgr = d.localPortForwardManager(st)
+			}
 			spec := transport.ForwardSpec{
 				LocalHost:          extFirstNonEmpty(p.LocalHost, "127.0.0.1"),
 				LocalPort:          p.LocalPort,
@@ -4496,14 +4966,21 @@ func (d *Daemon) registerExtNetworkFacades(r *rpc.Router) {
 			)
 			if strings.EqualFold(p.Direction, "remote") || p.Direction == "R" {
 				spec.Direction = transport.ForwardRemote
-				entry, err = d.portForwards.StartRemote(ctx, spec)
+				entry, err = mgr.StartRemote(ctx, spec)
 			} else {
 				spec.Direction = transport.ForwardLocal
-				entry, err = d.portForwards.StartLocal(ctx, spec)
+				entry, err = mgr.StartLocal(ctx, spec)
 			}
 			if err != nil {
 				return nil, err
 			}
+			rawID := entry.ID
+			if isRemoteTarget {
+				entry.ID = targetID + ":" + rawID
+			}
+			st.mu.Lock()
+			st.forwardByExternalID[entry.ID] = forwardRef{mgr: mgr, rawID: rawID}
+			st.mu.Unlock()
 			return map[string]any{"ok": true, "forward": entry}, nil
 		default:
 			return nil, fmt.Errorf("%w: unknown portForward op %q", contracts.ErrInvalidParams, op)

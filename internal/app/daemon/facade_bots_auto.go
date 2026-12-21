@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Code000-211/GORCA/internal/auth"
 	"github.com/Code000-211/GORCA/internal/bots"
 	botschanges "github.com/Code000-211/GORCA/internal/bots/changes"
 	botsengine "github.com/Code000-211/GORCA/internal/bots/engine"
@@ -30,12 +32,18 @@ import (
 	"github.com/Code000-211/GORCA/internal/rpc"
 )
 
+const (
+	botsKeyringService = auth.KeyringServicePrefix + ":bots"
+	botsAutoStateKey   = "bots.auto.state"
+)
+
 // registerBotsAutoDomainFacades wires 100% of the bots (194), automation (8),
 // sharedBots (4), and botShare (2) RPC methods (208 total) to live Go services
 // and per-daemon state so zero catalog methods in those namespaces fall back to
 // not_implemented.
 func (d *Daemon) registerBotsAutoDomainFacades(r *rpc.Router) {
-	st := newBotsAutoState()
+	st := newBotsAutoStateForDaemon(d)
+	d.registerBotsAutoCleanup(st)
 
 	d.registerAutomationDomainMethods(r, st)
 	d.registerSharedBotsDomainMethods(r, st)
@@ -58,11 +66,19 @@ func (d *Daemon) registerBotsAutoDomainFacades(r *rpc.Router) {
 // d.orchestrator, d.agentRegistry, d.mcpHost, d.events, or st.slackHandOff.
 type botsAutoState struct {
 	mu           sync.Mutex
+	storeMu      sync.Mutex
+	cleanupOnce  sync.Once
+	hydrated     atomic.Bool
 	seq          atomic.Uint64
+	keyring      auth.Keyring
 	slackHandOff *slack.HandOffManager
 
 	// Runtime runs for automation.cancelRun.
 	activeRuns map[string]context.CancelFunc
+
+	// Live messaging connector adapters (closed on disconnect and Daemon.Stop).
+	telegramAdapters map[string]*telegram.Adapter
+	larkAdapters     map[string]*lark.Adapter
 
 	// Shared bot / phone share metadata.
 	phoneHosts   map[string]*phoneHostRecord
@@ -139,29 +155,42 @@ type botsAutoState struct {
 	composioState botComposioState
 }
 
+func newBotsAutoStateForDaemon(d *Daemon) *botsAutoState {
+	st := newBotsAutoState()
+	if d != nil && !d.cfg.UseMemoryKeyring {
+		st.keyring = auth.NewOSKeyring()
+	} else {
+		st.keyring = auth.NewMemoryKeyring()
+	}
+	return st
+}
+
 func newBotsAutoState() *botsAutoState {
 	return &botsAutoState{
-		slackHandOff:  slack.NewHandOffManager(5 * time.Minute),
-		activeRuns:    make(map[string]context.CancelFunc),
-		phoneHosts:    make(map[string]*phoneHostRecord),
-		hostPrivKeys:  make(map[string]ed25519.PrivateKey),
-		sessions:      make(map[string]*botSessionRecord),
-		outcomes:      make(map[string]map[string]any),
-		asks:          []map[string]any{},
-		suggestions:   make(map[string]*botSuggestionRecord),
-		takeovers:     make(map[string]*botTakeoverRecord),
-		chats:         make(map[string]*botChatRecord),
-		homeAdopted:   make(map[string]string),
-		avatars:       make(map[string]*botAvatarRecord),
-		accessEntries: make(map[string]*botAccessRecord),
-		connectFlows:  make(map[string]*botConnectFlow),
-		links:         make(map[string]*botLinkRecord),
-		groups:        make(map[string]*botGroupRecord),
-		groupThreads:  make(map[string]*botGroupThread),
-		groupTurns:    make(map[string][]map[string]any),
-		items:         make(map[string]*botItemRecord),
-		ownerItems:    make(map[string]*botOwnerItemRecord),
-		imports:       []map[string]any{},
+		keyring:          auth.NewMemoryKeyring(),
+		slackHandOff:     slack.NewHandOffManager(5 * time.Minute),
+		activeRuns:       make(map[string]context.CancelFunc),
+		telegramAdapters: make(map[string]*telegram.Adapter),
+		larkAdapters:     make(map[string]*lark.Adapter),
+		phoneHosts:       make(map[string]*phoneHostRecord),
+		hostPrivKeys:     make(map[string]ed25519.PrivateKey),
+		sessions:         make(map[string]*botSessionRecord),
+		outcomes:         make(map[string]map[string]any),
+		asks:             []map[string]any{},
+		suggestions:      make(map[string]*botSuggestionRecord),
+		takeovers:        make(map[string]*botTakeoverRecord),
+		chats:            make(map[string]*botChatRecord),
+		homeAdopted:      make(map[string]string),
+		avatars:          make(map[string]*botAvatarRecord),
+		accessEntries:    make(map[string]*botAccessRecord),
+		connectFlows:     make(map[string]*botConnectFlow),
+		links:            make(map[string]*botLinkRecord),
+		groups:           make(map[string]*botGroupRecord),
+		groupThreads:     make(map[string]*botGroupThread),
+		groupTurns:       make(map[string][]map[string]any),
+		items:            make(map[string]*botItemRecord),
+		ownerItems:       make(map[string]*botOwnerItemRecord),
+		imports:          []map[string]any{},
 		lookAround: map[string]any{
 			"enabled": false,
 			"mode":    "idle",
@@ -256,6 +285,233 @@ func botsAutoMaskSecret(s string) string {
 	return "****" + s[len(s)-4:]
 }
 
+type botsAutoPersistedState struct {
+	Chats        map[string]*botChatRecord        `json:"chats,omitempty"`
+	HomeAdopted  map[string]string                `json:"homeAdopted,omitempty"`
+	Offers       map[string]*botOfferRecord       `json:"offers,omitempty"`
+	Reservations map[string]*botReservationRecord `json:"reservations,omitempty"`
+	Telegram     botTelegramState                 `json:"telegram"`
+	Lark         botLarkState                     `json:"lark"`
+	GoogleSetup  botGoogleSetupState              `json:"googleSetup"`
+}
+
+func (d *Daemon) registerBotsAutoCleanup(st *botsAutoState) {
+	st.cleanupOnce.Do(func() {
+		d.AddCleanup(func() {
+			st.mu.Lock()
+			tgAdapters := st.telegramAdapters
+			st.telegramAdapters = make(map[string]*telegram.Adapter)
+			larkAdapters := st.larkAdapters
+			st.larkAdapters = make(map[string]*lark.Adapter)
+			cancels := make([]context.CancelFunc, 0, len(st.activeRuns))
+			for _, cancel := range st.activeRuns {
+				if cancel != nil {
+					cancels = append(cancels, cancel)
+				}
+			}
+			clear(st.activeRuns)
+			clear(st.chats)
+			clear(st.homeAdopted)
+			clear(st.offers)
+			clear(st.reservations)
+			clear(st.sessions)
+			clear(st.outcomes)
+			clear(st.suggestions)
+			clear(st.takeovers)
+			clear(st.accessEntries)
+			clear(st.connectFlows)
+			clear(st.links)
+			clear(st.groups)
+			clear(st.groupThreads)
+			clear(st.groupTurns)
+			clear(st.items)
+			clear(st.ownerItems)
+			clear(st.workItems)
+			clear(st.memoryEntries)
+			clear(st.memoryUndo)
+			clear(st.shares)
+			clear(st.teamShares)
+			clear(st.tools)
+			clear(st.toolSignIns)
+			clear(st.toolProblems)
+			clear(st.hostPrivKeys)
+			clear(st.phoneHosts)
+			st.mu.Unlock()
+
+			for _, cancel := range cancels {
+				cancel()
+			}
+			for _, adapter := range tgAdapters {
+				if adapter != nil {
+					_ = adapter.Close()
+				}
+			}
+			for _, adapter := range larkAdapters {
+				if adapter != nil {
+					_ = adapter.Close()
+				}
+			}
+		})
+	})
+}
+
+func (d *Daemon) hydrateBotsAutoState(ctx context.Context, st *botsAutoState) {
+	if st.hydrated.Load() || d.store == nil {
+		return
+	}
+	st.storeMu.Lock()
+	defer st.storeMu.Unlock()
+	if st.hydrated.Load() {
+		return
+	}
+	rec, ok, err := d.store.GetSetting(ctx, botsAutoStateKey)
+	if err != nil {
+		return
+	}
+	if ok && strings.TrimSpace(rec.ValueJSON) != "" {
+		var snap botsAutoPersistedState
+		if json.Unmarshal([]byte(rec.ValueJSON), &snap) == nil {
+			st.mu.Lock()
+			for id, c := range snap.Chats {
+				if _, exists := st.chats[id]; !exists && c != nil {
+					cp := *c
+					st.chats[id] = &cp
+				}
+			}
+			for k, v := range snap.HomeAdopted {
+				if _, exists := st.homeAdopted[k]; !exists {
+					st.homeAdopted[k] = v
+				}
+			}
+			for id, o := range snap.Offers {
+				if _, exists := st.offers[id]; !exists && o != nil {
+					cp := *o
+					st.offers[id] = &cp
+				}
+			}
+			for id, res := range snap.Reservations {
+				if _, exists := st.reservations[id]; !exists && res != nil {
+					cp := *res
+					st.reservations[id] = &cp
+				}
+			}
+			if st.telegramState.Status == "disconnected" && !st.telegramState.HasToken && snap.Telegram.Status != "" {
+				st.telegramState = snap.Telegram
+				if st.telegramState.Privacy == nil {
+					st.telegramState.Privacy = map[string]any{"checked": false, "canReadAllGroupMessages": false}
+				}
+				if st.telegramState.People == nil {
+					st.telegramState.People = []map[string]any{}
+				}
+			}
+			if st.larkState.Status == "disconnected" && !st.larkState.HasSecret && snap.Lark.Status != "" {
+				st.larkState = snap.Lark
+				if st.larkState.People == nil {
+					st.larkState.People = []map[string]any{}
+				}
+			}
+			if st.googleSetup.Status == "idle" && !st.googleSetup.HasHostKey && (snap.GoogleSetup.Status != "" || snap.GoogleSetup.HasHostKey || len(snap.GoogleSetup.Answers) > 0 || len(snap.GoogleSetup.Config) > 0) {
+				st.googleSetup = snap.GoogleSetup
+				if st.googleSetup.Answers == nil {
+					st.googleSetup.Answers = make(map[string]any)
+				}
+				if st.googleSetup.Config == nil {
+					st.googleSetup.Config = make(map[string]any)
+				}
+			}
+			st.mu.Unlock()
+		}
+	}
+	st.hydrated.Store(true)
+}
+
+func (d *Daemon) persistBotsAutoState(ctx context.Context, st *botsAutoState) {
+	if d.store == nil {
+		return
+	}
+	st.mu.Lock()
+	snap := botsAutoPersistedState{
+		Chats:        make(map[string]*botChatRecord, len(st.chats)),
+		HomeAdopted:  make(map[string]string, len(st.homeAdopted)),
+		Offers:       make(map[string]*botOfferRecord, len(st.offers)),
+		Reservations: make(map[string]*botReservationRecord, len(st.reservations)),
+		Telegram: botTelegramState{
+			Status:       st.telegramState.Status,
+			BotUsername:  st.telegramState.BotUsername,
+			TokenMasked:  st.telegramState.TokenMasked,
+			HasToken:     st.telegramState.HasToken,
+			Claim:        st.telegramState.Claim,
+			WebhookClear: st.telegramState.WebhookClear,
+			Privacy:      botsAutoCloneMapAny(st.telegramState.Privacy),
+			People:       append([]map[string]any(nil), st.telegramState.People...),
+			Retries:      st.telegramState.Retries,
+		},
+		Lark: botLarkState{
+			Region:       st.larkState.Region,
+			Status:       st.larkState.Status,
+			AppID:        st.larkState.AppID,
+			HasSecret:    st.larkState.HasSecret,
+			SecretMasked: st.larkState.SecretMasked,
+			Approved:     st.larkState.Approved,
+			People:       append([]map[string]any(nil), st.larkState.People...),
+		},
+		GoogleSetup: botGoogleSetupState{
+			Status:     st.googleSetup.Status,
+			HasHostKey: st.googleSetup.HasHostKey,
+			Answers:    botsAutoCloneMapAny(st.googleSetup.Answers),
+			Config:     botsAutoCloneMapAny(st.googleSetup.Config),
+		},
+	}
+	for id, c := range st.chats {
+		if c != nil {
+			cp := *c
+			snap.Chats[id] = &cp
+		}
+	}
+	for k, v := range st.homeAdopted {
+		snap.HomeAdopted[k] = v
+	}
+	for id, o := range st.offers {
+		if o != nil {
+			cp := *o
+			snap.Offers[id] = &cp
+		}
+	}
+	for id, res := range st.reservations {
+		if res != nil {
+			cp := *res
+			snap.Reservations[id] = &cp
+		}
+	}
+	st.mu.Unlock()
+
+	st.storeMu.Lock()
+	defer st.storeMu.Unlock()
+	d.persistBotSetting(ctx, botsAutoStateKey, snap)
+}
+
+func (st *botsAutoState) sendTelegram(ctx context.Context, botID string, msg bots.OutboundMessage) (bots.MessageReceipt, error) {
+	id := botsAutoFirstNonEmpty(botID, "default")
+	st.mu.Lock()
+	adapter := st.telegramAdapters[id]
+	st.mu.Unlock()
+	if adapter == nil {
+		return bots.MessageReceipt{}, fmt.Errorf("%w: telegram adapter %q not connected", contracts.ErrUnavailable, id)
+	}
+	return adapter.Send(ctx, msg)
+}
+
+func (st *botsAutoState) pollTelegram(ctx context.Context, botID string) (int, error) {
+	id := botsAutoFirstNonEmpty(botID, "default")
+	st.mu.Lock()
+	adapter := st.telegramAdapters[id]
+	st.mu.Unlock()
+	if adapter == nil {
+		return 0, fmt.Errorf("%w: telegram adapter %q not connected", contracts.ErrUnavailable, id)
+	}
+	return adapter.PollOnce(ctx)
+}
+
 func (d *Daemon) persistBotSetting(ctx context.Context, key string, val any) {
 	if d.store == nil {
 		return
@@ -334,11 +590,11 @@ type botSuggestionRecord struct {
 }
 
 type botTakeoverRecord struct {
-	BotID     string `json:"botId"`
-	ChatID    string `json:"chatId,omitempty"`
-	Owner     string `json:"owner"`
-	TakenAt   int64  `json:"takenAt"`
-	Active    bool   `json:"active"`
+	BotID   string `json:"botId"`
+	ChatID  string `json:"chatId,omitempty"`
+	Owner   string `json:"owner"`
+	TakenAt int64  `json:"takenAt"`
+	Active  bool   `json:"active"`
 }
 
 type botChatRecord struct {
@@ -417,15 +673,15 @@ type botItemRecord struct {
 }
 
 type botOwnerItemRecord struct {
-	ID         string           `json:"id"`
-	Owner      string           `json:"owner,omitempty"`
-	Title      string           `json:"title"`
-	Status     string           `json:"status"`
-	Mark       string           `json:"mark,omitempty"`
-	Opened     bool             `json:"opened"`
-	SnoozedTo  int64            `json:"snoozedUntil,omitempty"`
-	Comments   []map[string]any `json:"comments,omitempty"`
-	UpdatedAt  int64            `json:"updatedAt"`
+	ID        string           `json:"id"`
+	Owner     string           `json:"owner,omitempty"`
+	Title     string           `json:"title"`
+	Status    string           `json:"status"`
+	Mark      string           `json:"mark,omitempty"`
+	Opened    bool             `json:"opened"`
+	SnoozedTo int64            `json:"snoozedUntil,omitempty"`
+	Comments  []map[string]any `json:"comments,omitempty"`
+	UpdatedAt int64            `json:"updatedAt"`
 }
 
 type botWorkRecord struct {
@@ -1289,7 +1545,8 @@ func (d *Daemon) registerBotsCoreMethods(r *rpc.Router, st *botsAutoState) {
 // =====================================================================
 
 func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
-	openChat := func(params json.RawMessage) (any, error) {
+	openChat := func(ctx context.Context, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID       string `json:"id"`
 			ChatID   string `json:"chatId"`
@@ -1331,16 +1588,18 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 		}
 		cp := *rec
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return cp, nil
 	}
 
-	r.Register("bots.chat.open", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		return openChat(params)
+	r.Register("bots.chat.open", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		return openChat(ctx, params)
 	})
-	r.Register("bots.chats.open", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		return openChat(params)
+	r.Register("bots.chats.open", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		return openChat(ctx, params)
 	})
-	r.Register("bots.chat.reset", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.chat.reset", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID     string `json:"id"`
 			ChatID string `json:"chatId"`
@@ -1359,9 +1618,13 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 			rec.UpdatedAt = time.Now().UnixMilli()
 		}
 		st.mu.Unlock()
+		if ok {
+			d.persistBotsAutoState(ctx, st)
+		}
 		return map[string]any{"ok": true, "id": id, "reset": ok}, nil
 	})
-	r.Register("bots.chats", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.chats", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			BotID string `json:"botId"`
 		}
@@ -1379,7 +1642,8 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 		return map[string]any{"chats": out}, nil
 	})
-	r.Register("bots.chatTree", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.chatTree", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		nodes := make([]botChatRecord, 0, len(st.chats))
 		for _, c := range st.chats {
@@ -1389,7 +1653,8 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 		sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
 		return map[string]any{"nodes": nodes}, nil
 	})
-	r.Register("bots.chats.adoptContinuedHome", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.chats.adoptContinuedHome", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			BotID  string `json:"botId"`
 			ChatID string `json:"chatId"`
@@ -1401,10 +1666,12 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 			st.mu.Lock()
 			st.homeAdopted[p.BotID] = p.ChatID
 			st.mu.Unlock()
+			d.persistBotsAutoState(ctx, st)
 		}
 		return map[string]any{"ok": true, "botId": p.BotID, "chatId": p.ChatID}, nil
 	})
-	r.Register("bots.chats.own", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.chats.own", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID     string `json:"id"`
 			ChatID string `json:"chatId"`
@@ -1416,14 +1683,19 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 		id := botsAutoFirstNonEmpty(p.ID, p.ChatID)
 		owner := botsAutoFirstNonEmpty(p.Owner, call.DeviceID, "operator")
 		st.mu.Lock()
-		if rec, ok := st.chats[id]; ok {
-			rec.Owner = owner
-			rec.UpdatedAt = time.Now().UnixMilli()
+		_, ok := st.chats[id]
+		if ok {
+			st.chats[id].Owner = owner
+			st.chats[id].UpdatedAt = time.Now().UnixMilli()
 		}
 		st.mu.Unlock()
+		if ok {
+			d.persistBotsAutoState(ctx, st)
+		}
 		return map[string]any{"ok": true, "id": id, "owner": owner}, nil
 	})
-	r.Register("bots.chats.search", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.chats.search", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			Query string `json:"query"`
 		}
@@ -2548,7 +2820,8 @@ func (d *Daemon) registerBotsMemoryOfferShareMethods(r *rpc.Router, st *botsAuto
 	})
 
 	// Offers (7).
-	r.Register("bots.offer.create", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.offer.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID    string `json:"id"`
 			BotID string `json:"botId"`
@@ -2569,9 +2842,11 @@ func (d *Daemon) registerBotsMemoryOfferShareMethods(r *rpc.Router, st *botsAuto
 		st.mu.Lock()
 		st.offers[rec.ID] = rec
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return *rec, nil
 	})
-	r.Register("bots.offer.lookup", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.offer.lookup", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID string `json:"id"`
 		}
@@ -2586,7 +2861,8 @@ func (d *Daemon) registerBotsMemoryOfferShareMethods(r *rpc.Router, st *botsAuto
 		}
 		return *rec, nil
 	})
-	r.Register("bots.offer.answer", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.offer.answer", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID     string `json:"id"`
 			Answer string `json:"answer"`
@@ -2605,9 +2881,11 @@ func (d *Daemon) registerBotsMemoryOfferShareMethods(r *rpc.Router, st *botsAuto
 		rec.UpdatedAt = time.Now().UnixMilli()
 		cp := *rec
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return cp, nil
 	})
-	r.Register("bots.offer.reserve", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.offer.reserve", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID     string `json:"id"`
 			Holder string `json:"holder"`
@@ -2637,9 +2915,11 @@ func (d *Daemon) registerBotsMemoryOfferShareMethods(r *rpc.Router, st *botsAuto
 		rec.Status = "reserved"
 		rec.UpdatedAt = res.CreatedAt
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return *res, nil
 	})
-	r.Register("bots.offer.reservation", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.offer.reservation", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID string `json:"id"`
 		}
@@ -2659,7 +2939,8 @@ func (d *Daemon) registerBotsMemoryOfferShareMethods(r *rpc.Router, st *botsAuto
 		}
 		return *res, nil
 	})
-	r.Register("bots.offer.settle", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.offer.settle", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID string `json:"id"`
 		}
@@ -2679,9 +2960,11 @@ func (d *Daemon) registerBotsMemoryOfferShareMethods(r *rpc.Router, st *botsAuto
 		}
 		cp := *rec
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return cp, nil
 	})
-	r.Register("bots.offer.abandon", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.offer.abandon", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			ID string `json:"id"`
 		}
@@ -3371,7 +3654,8 @@ func (d *Daemon) registerBotsMessagingConnectorMethods(r *rpc.Router, st *botsAu
 	})
 
 	// --- Telegram (12) ---
-	r.Register("bots.telegram.state", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.telegram.state", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		return map[string]any{
@@ -3383,6 +3667,7 @@ func (d *Daemon) registerBotsMessagingConnectorMethods(r *rpc.Router, st *botsAu
 			"webhookClear": st.telegramState.WebhookClear,
 			"privacy":      botsAutoCloneMapAny(st.telegramState.Privacy),
 			"retries":      st.telegramState.Retries,
+			"liveAdapters": len(st.telegramAdapters),
 		}, nil
 	})
 	r.Register("bots.telegram.startPairing", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -3407,22 +3692,31 @@ func (d *Daemon) registerBotsMessagingConnectorMethods(r *rpc.Router, st *botsAu
 		st.mu.Unlock()
 		return map[string]any{"ok": true, "status": "disconnected"}, nil
 	})
-	connectTG := func(params json.RawMessage, clearWebhook bool) (any, error) {
+	connectTG := func(ctx context.Context, params json.RawMessage, clearWebhook bool) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
+			BotID    string `json:"botId"`
 			BotToken string `json:"botToken"`
 			Token    string `json:"token"`
 			Username string `json:"username"`
+			BaseURL  string `json:"baseUrl"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		botID := botsAutoFirstNonEmpty(p.BotID, "default")
 		tok := botsAutoFirstNonEmpty(p.BotToken, p.Token)
-		adapter, err := telegram.New(telegram.Config{BotToken: tok})
+		adapter, err := telegram.New(telegram.Config{BotToken: tok, BaseURL: p.BaseURL})
 		if err != nil {
 			return nil, err
 		}
-		_ = adapter.Close()
+		if err := st.keyring.Set(botsKeyringService, "telegram:"+botID, tok); err != nil {
+			_ = adapter.Close()
+			return nil, err
+		}
 		st.mu.Lock()
+		prev := st.telegramAdapters[botID]
+		st.telegramAdapters[botID] = adapter
 		st.telegramState.Status = "connected"
 		st.telegramState.HasToken = true
 		st.telegramState.TokenMasked = botsAutoMaskSecret(tok)
@@ -3433,38 +3727,80 @@ func (d *Daemon) registerBotsMessagingConnectorMethods(r *rpc.Router, st *botsAu
 			st.telegramState.WebhookClear = true
 		}
 		st.mu.Unlock()
-		return map[string]any{"ok": true, "status": "connected", "tokenMasked": botsAutoMaskSecret(tok), "webhookCleared": clearWebhook}, nil
+		if prev != nil && prev != adapter {
+			_ = prev.Close()
+		}
+		d.persistBotsAutoState(ctx, st)
+		return map[string]any{"ok": true, "botId": botID, "status": "connected", "tokenMasked": botsAutoMaskSecret(tok), "webhookCleared": clearWebhook}, nil
 	}
-	r.Register("bots.telegram.connectToken", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		return connectTG(params, false)
+	r.Register("bots.telegram.connectToken", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		return connectTG(ctx, params, false)
 	})
-	r.Register("bots.telegram.clearWebhookAndConnect", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		return connectTG(params, true)
+	r.Register("bots.telegram.clearWebhookAndConnect", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		return connectTG(ctx, params, true)
 	})
-	r.Register("bots.telegram.checkPrivacy", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.telegram.checkPrivacy", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		st.telegramState.Privacy["checked"] = true
 		cp := botsAutoCloneMapAny(st.telegramState.Privacy)
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return cp, nil
 	})
-	r.Register("bots.telegram.claimState", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.telegram.claimState", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		claim := st.telegramState.Claim
 		status := st.telegramState.Status
 		st.mu.Unlock()
 		return map[string]any{"claim": claim, "status": status}, nil
 	})
-	r.Register("bots.telegram.disconnect", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.telegram.disconnect", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
+		var p struct {
+			BotID string `json:"botId"`
+		}
+		_ = decodeParams(params, &p)
+		var toClose []*telegram.Adapter
+		var delKeys []string
 		st.mu.Lock()
-		st.telegramState.Status = "disconnected"
-		st.telegramState.HasToken = false
-		st.telegramState.TokenMasked = ""
-		st.telegramState.PairingCode = ""
+		if id := strings.TrimSpace(p.BotID); id != "" {
+			if a, ok := st.telegramAdapters[id]; ok {
+				toClose = append(toClose, a)
+				delete(st.telegramAdapters, id)
+			}
+			delKeys = append(delKeys, "telegram:"+id)
+		} else {
+			for id, a := range st.telegramAdapters {
+				toClose = append(toClose, a)
+				delKeys = append(delKeys, "telegram:"+id)
+			}
+			clear(st.telegramAdapters)
+			delKeys = append(delKeys, "telegram:default")
+		}
+		if len(st.telegramAdapters) == 0 {
+			st.telegramState.Status = "disconnected"
+			st.telegramState.HasToken = false
+			st.telegramState.TokenMasked = ""
+			st.telegramState.PairingCode = ""
+		}
 		st.mu.Unlock()
+		for _, a := range toClose {
+			if a != nil {
+				_ = a.Close()
+			}
+		}
+		for _, key := range delKeys {
+			if err := st.keyring.Delete(botsKeyringService, key); err != nil && !errors.Is(err, auth.ErrSecretNotFound) {
+				// Best-effort keyring cleanup.
+			}
+		}
+		d.persistBotsAutoState(ctx, st)
 		return map[string]any{"ok": true, "status": "disconnected"}, nil
 	})
-	r.Register("bots.telegram.exportDiagnostics", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.telegram.exportDiagnostics", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		return map[string]any{
@@ -3474,44 +3810,67 @@ func (d *Daemon) registerBotsMessagingConnectorMethods(r *rpc.Router, st *botsAu
 			"tokenMasked":  st.telegramState.TokenMasked,
 			"webhookClear": st.telegramState.WebhookClear,
 			"retries":      st.telegramState.Retries,
+			"liveAdapters": len(st.telegramAdapters),
 			"exportedAt":   time.Now().UTC().Format(time.RFC3339),
 		}, nil
 	})
-	r.Register("bots.telegram.people", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.telegram.people", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		people := append([]map[string]any(nil), st.telegramState.People...)
 		st.mu.Unlock()
 		return map[string]any{"people": people}, nil
 	})
-	r.Register("bots.telegram.retry", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.telegram.retry", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
+		var p struct {
+			BotID string `json:"botId"`
+		}
+		_ = decodeParams(params, &p)
+		botID := botsAutoFirstNonEmpty(p.BotID, "default")
 		st.mu.Lock()
 		st.telegramState.Retries++
 		retries := st.telegramState.Retries
 		status := st.telegramState.Status
+		hasAdapter := st.telegramAdapters[botID] != nil
 		st.mu.Unlock()
-		return map[string]any{"ok": true, "retries": retries, "status": status}, nil
+		resp := map[string]any{"ok": true, "retries": retries, "status": status}
+		if hasAdapter {
+			pollCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			polled, pollErr := st.pollTelegram(pollCtx, botID)
+			cancel()
+			resp["polled"] = polled
+			if pollErr != nil {
+				resp["pollError"] = pollErr.Error()
+			}
+		}
+		d.persistBotsAutoState(ctx, st)
+		return resp, nil
 	})
 
 	// --- Lark / Feishu (10) ---
-	r.Register("bots.lark.state", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.lark.state", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		region := lark.Region(st.larkState.Region)
 		status := st.larkState.Status
 		appID := st.larkState.AppID
 		hasSecret := st.larkState.HasSecret
 		approved := st.larkState.Approved
+		liveAdapters := len(st.larkAdapters)
 		st.mu.Unlock()
 		ep := lark.RegionEndpoints(region)
 		return map[string]any{
-			"region":    string(ep.Region),
-			"status":    status,
-			"appId":     appID,
-			"hasSecret": hasSecret,
-			"approved":  approved,
-			"endpoints": ep,
-			"scopes":    lark.BaseTenantScopes,
-			"events":    lark.TenantEvents,
-			"callbacks": lark.Callbacks,
+			"region":       string(ep.Region),
+			"status":       status,
+			"appId":        appID,
+			"hasSecret":    hasSecret,
+			"approved":     approved,
+			"liveAdapters": liveAdapters,
+			"endpoints":    ep,
+			"scopes":       lark.BaseTenantScopes,
+			"events":       lark.TenantEvents,
+			"callbacks":    lark.Callbacks,
 		}, nil
 	})
 	r.Register("bots.lark.startQr", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3569,8 +3928,10 @@ func (d *Daemon) registerBotsMessagingConnectorMethods(r *rpc.Router, st *botsAu
 		st.mu.Unlock()
 		return map[string]any{"ok": true, "status": "connected", "approved": true}, nil
 	})
-	r.Register("bots.lark.connectManual", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.lark.connectManual", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
+			BotID     string `json:"botId"`
 			AppID     string `json:"appId"`
 			AppSecret string `json:"appSecret"`
 			Region    string `json:"region"`
@@ -3578,6 +3939,7 @@ func (d *Daemon) registerBotsMessagingConnectorMethods(r *rpc.Router, st *botsAu
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		botID := botsAutoFirstNonEmpty(p.BotID, "default")
 		region := lark.Region(botsAutoFirstNonEmpty(p.Region, string(lark.RegionLark)))
 		adapter, err := lark.New(lark.Config{
 			AppID:     p.AppID,
@@ -3587,24 +3949,67 @@ func (d *Daemon) registerBotsMessagingConnectorMethods(r *rpc.Router, st *botsAu
 		if err != nil {
 			return nil, err
 		}
-		_ = adapter.Close()
+		if err := st.keyring.Set(botsKeyringService, "lark:"+botID, p.AppSecret); err != nil {
+			_ = adapter.Close()
+			return nil, err
+		}
 		st.mu.Lock()
+		prev := st.larkAdapters[botID]
+		st.larkAdapters[botID] = adapter
 		st.larkState.Region = string(region)
 		st.larkState.AppID = p.AppID
 		st.larkState.HasSecret = true
 		st.larkState.SecretMasked = botsAutoMaskSecret(p.AppSecret)
 		st.larkState.Status = "connected"
 		st.mu.Unlock()
-		return map[string]any{"ok": true, "status": "connected", "appId": p.AppID, "region": string(region)}, nil
+		if prev != nil && prev != adapter {
+			_ = prev.Close()
+		}
+		d.persistBotsAutoState(ctx, st)
+		return map[string]any{"ok": true, "botId": botID, "status": "connected", "appId": p.AppID, "region": string(region)}, nil
 	})
-	r.Register("bots.lark.disconnect", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.lark.disconnect", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
+		var p struct {
+			BotID string `json:"botId"`
+		}
+		_ = decodeParams(params, &p)
+		var toClose []*lark.Adapter
+		var delKeys []string
 		st.mu.Lock()
-		st.larkState.Status = "disconnected"
-		st.larkState.HasSecret = false
-		st.larkState.SecretMasked = ""
-		st.larkState.QrToken = ""
-		st.larkState.Approved = false
+		if id := strings.TrimSpace(p.BotID); id != "" {
+			if a, ok := st.larkAdapters[id]; ok {
+				toClose = append(toClose, a)
+				delete(st.larkAdapters, id)
+			}
+			delKeys = append(delKeys, "lark:"+id)
+		} else {
+			for id, a := range st.larkAdapters {
+				toClose = append(toClose, a)
+				delKeys = append(delKeys, "lark:"+id)
+			}
+			clear(st.larkAdapters)
+			delKeys = append(delKeys, "lark:default")
+		}
+		if len(st.larkAdapters) == 0 {
+			st.larkState.Status = "disconnected"
+			st.larkState.HasSecret = false
+			st.larkState.SecretMasked = ""
+			st.larkState.QrToken = ""
+			st.larkState.Approved = false
+		}
 		st.mu.Unlock()
+		for _, a := range toClose {
+			if a != nil {
+				_ = a.Close()
+			}
+		}
+		for _, key := range delKeys {
+			if err := st.keyring.Delete(botsKeyringService, key); err != nil && !errors.Is(err, auth.ErrSecretNotFound) {
+				// Best-effort keyring cleanup.
+			}
+		}
+		d.persistBotsAutoState(ctx, st)
 		return map[string]any{"ok": true, "status": "disconnected"}, nil
 	})
 	r.Register("bots.lark.exportDiagnostics", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -3789,7 +4194,8 @@ func (d *Daemon) registerBotsIntegrationConnectorMethods(r *rpc.Router, st *bots
 	})
 
 	// --- Google Setup (5) ---
-	r.Register("bots.googleSetup.read", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.googleSetup.read", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		return map[string]any{
@@ -3799,13 +4205,16 @@ func (d *Daemon) registerBotsIntegrationConnectorMethods(r *rpc.Router, st *bots
 			"config":     botsAutoCloneMapAny(st.googleSetup.Config),
 		}, nil
 	})
-	r.Register("bots.googleSetup.start", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.googleSetup.start", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		st.mu.Lock()
 		st.googleSetup.Status = "in_progress"
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return map[string]any{"ok": true, "status": "in_progress"}, nil
 	})
-	r.Register("bots.googleSetup.write", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.googleSetup.write", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p map[string]any
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -3816,9 +4225,11 @@ func (d *Daemon) registerBotsIntegrationConnectorMethods(r *rpc.Router, st *bots
 		}
 		st.googleSetup.Status = "configured"
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return map[string]any{"ok": true, "status": "configured"}, nil
 	})
-	r.Register("bots.googleSetup.answer", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.googleSetup.answer", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			Key   string `json:"key"`
 			Value any    `json:"value"`
@@ -3831,21 +4242,28 @@ func (d *Daemon) registerBotsIntegrationConnectorMethods(r *rpc.Router, st *bots
 			st.googleSetup.Answers[p.Key] = p.Value
 		}
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return map[string]any{"ok": true, "key": p.Key}, nil
 	})
-	r.Register("bots.googleSetup.importHostKey", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("bots.googleSetup.importHostKey", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		d.hydrateBotsAutoState(ctx, st)
 		var p struct {
 			Key string `json:"key"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.Key) == "" {
+		trimmed := strings.TrimSpace(p.Key)
+		if trimmed == "" {
 			return nil, fmt.Errorf("%w: host key is required", contracts.ErrInvalidParams)
+		}
+		if err := st.keyring.Set(botsKeyringService, "googleSetup:hostKey", trimmed); err != nil {
+			return nil, err
 		}
 		st.mu.Lock()
 		st.googleSetup.HasHostKey = true
 		st.mu.Unlock()
+		d.persistBotsAutoState(ctx, st)
 		return map[string]any{"ok": true, "hasHostKey": true}, nil
 	})
 

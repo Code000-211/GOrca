@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -45,6 +46,9 @@ func (r *wailsRuntime) Init(cfg RuntimeConfig) error {
 			services = append(services, application.NewService(bridge))
 		}
 	}
+	// Wails v3's built-in middleware intercepts /wails/runtime.js, /wails/transport.js,
+	// /wails/event, and /wails/stream BEFORE delegating to Assets.Handler, so our
+	// Shell asset handler only serves app HTML roots, static assets, and /__orca_scheme/*.
 	app := application.New(application.Options{
 		Name:        cfg.Name,
 		Description: cfg.Description,
@@ -153,8 +157,9 @@ func (r *wailsRuntime) Tray() TrayController {
 }
 
 type wailsWindow struct {
-	key string
-	win *application.WebviewWindow
+	key     string
+	win     *application.WebviewWindow
+	closing atomic.Bool
 }
 
 func (w *wailsWindow) Key() string           { return w.key }
@@ -162,13 +167,21 @@ func (w *wailsWindow) SetTitle(title string) { w.win.SetTitle(title) }
 func (w *wailsWindow) Show()                 { w.win.Show() }
 func (w *wailsWindow) Hide()                 { w.win.Hide() }
 func (w *wailsWindow) Focus()                { w.win.Focus() }
-func (w *wailsWindow) Close()                { w.win.Close() }
-func (w *wailsWindow) IsFocused() bool       { return w.win.IsFocused() }
+func (w *wailsWindow) Close() {
+	if !w.closing.CompareAndSwap(false, true) {
+		return
+	}
+	w.win.Close()
+}
+func (w *wailsWindow) IsFocused() bool { return w.win.IsFocused() }
 func (w *wailsWindow) EmitEvent(name string, payload any) bool {
 	return w.win.EmitEvent(name, payload)
 }
 func (w *wailsWindow) OnClosing(fn func()) {
 	w.win.OnWindowEvent(events.Common.WindowClosing, func(_ *application.WindowEvent) {
+		if !w.closing.CompareAndSwap(false, true) {
+			return
+		}
 		if fn != nil {
 			fn()
 		}

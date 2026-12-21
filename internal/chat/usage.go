@@ -593,6 +593,106 @@ func (s *UsageService) persist(ctx context.Context, key string, value any) error
 	return err
 }
 
+// HydrateFromStore reloads persisted usage scan states and event batches from SQLite
+// (reading kv_state mutations and any matching settings entries) so usage analytics
+// survive daemon restarts. It is safe and idempotent to call repeatedly.
+func (s *UsageService) HydrateFromStore(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	type kvEntry struct {
+		key     string
+		payload []byte
+	}
+	var entries []kvEntry
+
+	rows, err := s.store.DB().QueryContext(ctx, `SELECT key, payload FROM kv_state WHERE key LIKE 'usage.%' ORDER BY key`)
+	if err != nil {
+		return fmt.Errorf("hydrate usage kv_state: %w", err)
+	}
+	for rows.Next() {
+		var e kvEntry
+		if err := rows.Scan(&e.key, &e.payload); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan usage kv_state: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close usage kv_state rows: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate usage kv_state: %w", err)
+	}
+
+	if settings, err := s.store.ListSettings(ctx); err == nil {
+		for _, rec := range settings {
+			if strings.HasPrefix(rec.Key, "usage.") {
+				entries = append(entries, kvEntry{key: rec.Key, payload: []byte(rec.ValueJSON)})
+			}
+		}
+	}
+
+	states := make(map[UsageProvider]UsageScanState)
+	batches := make(map[UsageProvider][]UsageEventRecord)
+	for _, e := range entries {
+		switch {
+		case strings.HasPrefix(e.key, "usage.state."):
+			p := UsageProvider(strings.TrimPrefix(e.key, "usage.state."))
+			if !IsValidUsageProvider(p) {
+				continue
+			}
+			var st UsageScanState
+			if err := json.Unmarshal(e.payload, &st); err != nil {
+				continue
+			}
+			st.Provider = p
+			st.Scanning = false
+			states[p] = st
+		case strings.HasPrefix(e.key, "usage.batch."):
+			rest := strings.TrimPrefix(e.key, "usage.batch.")
+			dot := strings.IndexByte(rest, '.')
+			if dot <= 0 {
+				continue
+			}
+			p := UsageProvider(rest[:dot])
+			if !IsValidUsageProvider(p) {
+				continue
+			}
+			var recs []UsageEventRecord
+			if err := json.Unmarshal(e.payload, &recs); err != nil {
+				continue
+			}
+			batches[p] = append(batches[p], recs...)
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range allUsageProviders {
+		pd := s.providers[p]
+		for _, r := range batches[p] {
+			r.Provider = p
+			key := BuildUsageDedupeKey(r)
+			if key != "" {
+				if _, exists := pd.dedupe[key]; exists {
+					continue
+				}
+				r.DedupeKey = key
+				pd.dedupe[key] = struct{}{}
+			}
+			pd.records = append(pd.records, r)
+		}
+		if st, ok := states[p]; ok {
+			st.RecordCount = len(pd.records)
+			pd.state = st
+		} else {
+			pd.state.RecordCount = len(pd.records)
+		}
+	}
+	return nil
+}
+
 // BuildUsageDedupeKey produces the canonical per-provider deduplication key matching upstream.
 func BuildUsageDedupeKey(r UsageEventRecord) string {
 	if k := strings.TrimSpace(r.DedupeKey); k != "" {

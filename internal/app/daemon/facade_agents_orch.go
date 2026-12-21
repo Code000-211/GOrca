@@ -28,6 +28,7 @@ import (
 	"github.com/Code000-211/GORCA/internal/agent/registry"
 	"github.com/Code000-211/GORCA/internal/chat"
 	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/pty"
 	"github.com/Code000-211/GORCA/internal/rpc"
 )
 
@@ -59,6 +60,7 @@ const (
 func (d *Daemon) registerAgentsOrchDomainFacades(r *rpc.Router) {
 	st := newAgentsOrchState(d)
 	st.hydrate(context.Background())
+	d.AddCleanup(st.cleanup)
 
 	d.registerAgentNamespace(r, st)
 	d.registerAgentActivityNamespace(r, st)
@@ -78,6 +80,9 @@ type agentsOrchState struct {
 	mu sync.Mutex
 
 	seq atomic.Uint64
+
+	closing  atomic.Bool
+	driverWG sync.WaitGroup
 
 	// agent.* launch replay history
 	launches map[string]*aoLaunchRecord
@@ -103,6 +108,9 @@ type agentsOrchState struct {
 	// agentSession.* metadata keyed by sessionId
 	sessions map[string]*aoSessionMeta
 
+	// agentSession.* live OS agent drivers keyed by sessionId
+	drivers map[string]*aoLiveDriver
+
 	// agentSessionAttachment.* in-flight staged uploads keyed by uploadId
 	uploads map[string]*aoUploadBuffer
 
@@ -113,23 +121,53 @@ type agentsOrchState struct {
 	subs map[string]*aoSubscription
 }
 
+type aoLiveDriver struct {
+	sessionID string
+	agent     string
+	kind      string // claude | codex | pi | acp
+	binary    string
+	cwd       string
+	model     string
+	driver    contracts.AgentDriver
+	ctx       context.Context
+	cancel    context.CancelFunc
+
+	turnMu  sync.Mutex
+	stateMu sync.Mutex
+	started bool
+	stopped bool
+	acpSess string
+	codexID string
+}
+
 type aoLaunchRecord struct {
-	LaunchID      string            `json:"launchId"`
-	ProviderID    string            `json:"providerId"`
-	Kind          string            `json:"kind"` // registry | acp | structured
-	SessionID     string            `json:"sessionId"`
-	PaneKey       string            `json:"paneKey,omitempty"`
-	WorktreeID    string            `json:"worktreeId,omitempty"`
-	IncarnationID uint64            `json:"incarnationId"`
-	Binary        string            `json:"binary"`
-	Args          []string          `json:"args,omitempty"`
-	EnvKeys       []string          `json:"envKeys,omitempty"`
-	Cols          uint16            `json:"cols"`
-	Rows          uint16            `json:"rows"`
-	Spawned       bool              `json:"spawned"`
-	LaunchedAt    string            `json:"launchedAt"`
-	ReplayCount   int               `json:"replayCount"`
-	Meta          map[string]string `json:"meta,omitempty"`
+	LaunchID        string            `json:"launchId"`
+	ProviderID      string            `json:"providerId"`
+	Kind            string            `json:"kind"` // registry | acp | structured | command
+	SessionID       string            `json:"sessionId"`
+	PaneKey         string            `json:"paneKey,omitempty"`
+	WorktreeID      string            `json:"worktreeId,omitempty"`
+	Name            string            `json:"name,omitempty"`
+	RunID           string            `json:"runId,omitempty"`
+	From            string            `json:"from,omitempty"`
+	On              string            `json:"on,omitempty"`
+	CWD             string            `json:"cwd,omitempty"`
+	Shell           string            `json:"shell,omitempty"`
+	Command         string            `json:"command,omitempty"`
+	IncarnationID   uint64            `json:"incarnationId"`
+	Binary          string            `json:"binary"`
+	Args            []string          `json:"args,omitempty"`
+	Env             map[string]string `json:"-"`
+	EnvKeys         []string          `json:"envKeys,omitempty"`
+	Cols            uint16            `json:"cols"`
+	Rows            uint16            `json:"rows"`
+	UseRealPTY      bool              `json:"-"`
+	UsedRealPTY     bool              `json:"usedRealPTY,omitempty"`
+	HookEnvInjected bool              `json:"hookEnvInjected,omitempty"`
+	Spawned         bool              `json:"spawned"`
+	LaunchedAt      string            `json:"launchedAt"`
+	ReplayCount     int               `json:"replayCount"`
+	Meta            map[string]string `json:"meta,omitempty"`
 }
 
 type aoActivityMark struct {
@@ -241,11 +279,13 @@ type aoOperationRecord struct {
 type aoSessionMeta struct {
 	ID                  string                        `json:"id"`
 	Agent               string                        `json:"agent"`
+	Binary              string                        `json:"binary,omitempty"`
 	Title               string                        `json:"title"`
 	WorktreeID          string                        `json:"worktreeId,omitempty"`
 	CWD                 string                        `json:"cwd,omitempty"`
 	Status              string                        `json:"status"` // idle | running | closed | held | interrupted | sleeping
 	Model               string                        `json:"model,omitempty"`
+	LastNotice          string                        `json:"lastNotice,omitempty"`
 	Options             map[string]any                `json:"options,omitempty"`
 	TargetSelection     map[string]any                `json:"targetSelection,omitempty"`
 	ThreadGoal          string                        `json:"threadGoal,omitempty"`
@@ -331,6 +371,7 @@ type aoOrchGate struct {
 
 type aoOrchMessage struct {
 	ID        string `json:"id"`
+	RunID     string `json:"runId,omitempty"`
 	From      string `json:"from,omitempty"`
 	To        string `json:"to"`
 	Subject   string `json:"subject,omitempty"`
@@ -373,12 +414,23 @@ type aoDispatchRecord struct {
 
 type aoOrchWorker struct {
 	ID              string         `json:"id"`
+	Name            string         `json:"name,omitempty"`
 	RunID           string         `json:"runId,omitempty"`
 	TaskID          string         `json:"taskId,omitempty"`
+	DispatchToken   string         `json:"dispatchToken,omitempty"`
 	SessionID       string         `json:"sessionId,omitempty"`
+	WorktreeID      string         `json:"worktreeId,omitempty"`
+	From            string         `json:"from,omitempty"`
+	On              string         `json:"on,omitempty"`
+	CWD             string         `json:"cwd,omitempty"`
+	Shell           string         `json:"shell,omitempty"`
+	Command         string         `json:"command,omitempty"`
 	Agent           string         `json:"agent"`
+	Model           string         `json:"model,omitempty"`
 	PTYID           string         `json:"ptyId,omitempty"`
 	IncarnationID   uint64         `json:"incarnationId,omitempty"`
+	UsedRealPTY     bool           `json:"usedRealPTY,omitempty"`
+	HookEnvInjected bool           `json:"hookEnvInjected,omitempty"`
 	Status          string         `json:"status"` // running | stopped | abandoned
 	Retained        bool           `json:"retained,omitempty"`
 	KeepOpen        bool           `json:"keepOpen,omitempty"`
@@ -455,6 +507,7 @@ func newAgentsOrchState(d *Daemon) *agentsOrchState {
 			Agents: make(map[string]string),
 		},
 		sessions: make(map[string]*aoSessionMeta),
+		drivers:  make(map[string]*aoLiveDriver),
 		uploads:  make(map[string]*aoUploadBuffer),
 		orch: aoOrchSnapshot{
 			Runs:             make(map[string]*aoOrchRun),
@@ -555,7 +608,790 @@ func (s *agentsOrchState) hydrate(ctx context.Context) {
 		s.mu.Lock()
 		s.orch = orchSnap
 		s.mu.Unlock()
+		s.replayOrchIntoCoordinator(ctx, &orchSnap)
 	}
+	if settings, err := s.d.store.ListSettings(ctx); err == nil {
+		for _, rec := range settings {
+			if !strings.HasPrefix(rec.Key, aoKVSessionPref) {
+				continue
+			}
+			raw := []byte(rec.ValueJSON)
+			var probe struct {
+				Deleted bool `json:"deleted"`
+			}
+			if err := json.Unmarshal(raw, &probe); err == nil && probe.Deleted {
+				continue
+			}
+			var meta aoSessionMeta
+			if err := json.Unmarshal(raw, &meta); err != nil {
+				continue
+			}
+			if meta.ID == "" {
+				meta.ID = strings.TrimPrefix(rec.Key, aoKVSessionPref)
+			}
+			if meta.ID == "" {
+				continue
+			}
+			if meta.Options == nil {
+				meta.Options = make(map[string]any)
+			}
+			if meta.Holds == nil {
+				meta.Holds = make(map[string]string)
+			}
+			s.mu.Lock()
+			s.sessions[meta.ID] = &meta
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *agentsOrchState) replayOrchIntoCoordinator(ctx context.Context, snap *aoOrchSnapshot) {
+	if s.d.orchestrator == nil || snap == nil {
+		return
+	}
+	var maxEpoch uint64
+	for _, run := range snap.Runs {
+		if run != nil && run.Epoch > maxEpoch {
+			maxEpoch = run.Epoch
+		}
+	}
+	for _, disp := range snap.Dispatches {
+		if disp != nil && disp.Epoch > maxEpoch {
+			maxEpoch = disp.Epoch
+		}
+	}
+	if maxEpoch > 0 && s.d.orchestrator.LastDispatchedEpoch() < maxEpoch {
+		_ = s.d.orchestrator.CatchUpRun(ctx, maxEpoch)
+	}
+	taskIDs := make([]string, 0, len(snap.Tasks))
+	for id := range snap.Tasks {
+		taskIDs = append(taskIDs, id)
+	}
+	sort.Strings(taskIDs)
+	// Replay non-failing tasks before failed ones so historic failures cannot
+	// trip the circuit breaker and block replaying dispatched/completed tasks.
+	var failedIDs []string
+	for _, id := range taskIDs {
+		t := snap.Tasks[id]
+		if t == nil {
+			continue
+		}
+		target, err := aoParseTaskStatus(t.Status)
+		if err != nil || target == contracts.TaskPending {
+			continue
+		}
+		if target == contracts.TaskFailed {
+			failedIDs = append(failedIDs, id)
+			continue
+		}
+		s.replayTaskStatus(id, target)
+	}
+	for _, id := range failedIDs {
+		s.replayTaskStatus(id, contracts.TaskFailed)
+	}
+}
+
+func (s *agentsOrchState) replayTaskStatus(taskID string, target contracts.TaskStatus) {
+	if s.d.orchestrator == nil {
+		return
+	}
+	cur := orchestration.TaskPending
+	if live, ok := s.d.orchestrator.TaskState(taskID); ok {
+		cur = live
+	}
+	if cur.String() == string(target) {
+		return
+	}
+	step := func(st contracts.TaskStatus) bool {
+		if err := s.d.orchestrator.MarkTaskStatus(taskID, st); err != nil {
+			return false
+		}
+		cur, _ = s.d.orchestrator.TaskState(taskID)
+		return true
+	}
+	switch target {
+	case contracts.TaskReady:
+		if cur == orchestration.TaskPending || cur == orchestration.TaskBlocked {
+			_ = step(contracts.TaskReady)
+		}
+	case contracts.TaskBlocked:
+		if cur == orchestration.TaskPending || cur == orchestration.TaskReady {
+			_ = step(contracts.TaskBlocked)
+		}
+	case contracts.TaskDispatched:
+		if cur == orchestration.TaskPending || cur == orchestration.TaskBlocked {
+			if !step(contracts.TaskReady) {
+				return
+			}
+		}
+		if cur == orchestration.TaskReady {
+			_ = step(contracts.TaskDispatched)
+		}
+	case contracts.TaskCompleted, contracts.TaskFailed:
+		if cur == orchestration.TaskPending || cur == orchestration.TaskBlocked {
+			if !step(contracts.TaskReady) {
+				return
+			}
+		}
+		if cur == orchestration.TaskReady {
+			if !step(contracts.TaskDispatched) {
+				return
+			}
+		}
+		if cur == orchestration.TaskDispatched {
+			_ = step(target)
+		}
+	}
+}
+
+func (s *agentsOrchState) cleanup() {
+	s.closing.Store(true)
+	s.mu.Lock()
+	drivers := make([]*aoLiveDriver, 0, len(s.drivers))
+	for id, ld := range s.drivers {
+		drivers = append(drivers, ld)
+		delete(s.drivers, id)
+	}
+	s.mu.Unlock()
+	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, ld := range drivers {
+		ld.stateMu.Lock()
+		ld.stopped = true
+		ld.stateMu.Unlock()
+		if ld.cancel != nil {
+			ld.cancel()
+		}
+		if ld.driver != nil {
+			_ = ld.driver.Stop(stopCtx)
+		}
+	}
+	s.driverWG.Wait()
+}
+
+func (s *agentsOrchState) stopSessionDriver(sessionID string) {
+	s.mu.Lock()
+	ld := s.drivers[sessionID]
+	delete(s.drivers, sessionID)
+	s.mu.Unlock()
+	if ld == nil {
+		return
+	}
+	ld.stateMu.Lock()
+	ld.stopped = true
+	ld.stateMu.Unlock()
+	if ld.cancel != nil {
+		ld.cancel()
+	}
+	if ld.driver != nil {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = ld.driver.Stop(stopCtx)
+	}
+}
+
+func (s *agentsOrchState) hookEnv() map[string]string {
+	env := make(map[string]string, 2)
+	if u := s.d.HookBaseURL(); u != "" {
+		env["ORCA_HOOK_URL"] = u
+	}
+	if tok := s.d.HookToken(); tok != "" {
+		env["ORCA_HOOK_TOKEN"] = tok
+	}
+	return env
+}
+
+func (s *agentsOrchState) indexSessionVault(ctx context.Context, meta *aoSessionMeta) {
+	if s.d.vault == nil || meta == nil || meta.ID == "" {
+		return
+	}
+	_ = s.d.vault.UpsertSession(ctx, chat.VaultSessionDoc{
+		SessionID:  meta.ID,
+		Title:      meta.Title,
+		WorktreeID: meta.WorktreeID,
+		Agent:      meta.Agent,
+		UpdatedAt:  time.Now().UTC(),
+	})
+}
+
+func (s *agentsOrchState) indexMessageVault(ctx context.Context, meta *aoSessionMeta, seq uint64, role, content string) {
+	if s.d.vault == nil || meta == nil || meta.ID == "" || strings.TrimSpace(content) == "" {
+		return
+	}
+	_, _ = s.d.vault.IndexMessage(ctx, chat.VaultMessageDoc{
+		SessionID:  meta.ID,
+		Seq:        seq,
+		Role:       role,
+		Content:    content,
+		WorktreeID: meta.WorktreeID,
+		Agent:      meta.Agent,
+		Timestamp:  time.Now().UTC(),
+	})
+}
+
+func (s *agentsOrchState) resolveDriverBinary(agent, explicitBin string) (kind, binPath string, dialect *acp.Dialect, found bool) {
+	aid := strings.ToLower(strings.TrimSpace(agent))
+	lookup := func(bin string) (string, bool) {
+		p, err := exec.LookPath(bin)
+		if err != nil || p == "" {
+			return "", false
+		}
+		return p, true
+	}
+	if explicitBin != "" {
+		p, ok := lookup(explicitBin)
+		if !ok {
+			return "", "", nil, false
+		}
+		switch aid {
+		case "claude", "codex", "pi":
+			return aid, p, nil, true
+		default:
+			if dl, isACP := acp.LookupDialect(acp.AgentID(aid)); isACP {
+				cp := *dl
+				cp.Binary = p
+				return "acp", p, &cp, true
+			}
+			return "claude", p, nil, true
+		}
+	}
+	switch aid {
+	case "claude":
+		p, ok := lookup("claude")
+		return "claude", p, nil, ok
+	case "codex":
+		p, ok := lookup("codex")
+		return "codex", p, nil, ok
+	case "pi":
+		p, ok := lookup(pi.DefaultExecutable)
+		return "pi", p, nil, ok
+	}
+	if dl, isACP := acp.LookupDialect(acp.AgentID(aid)); isACP {
+		p, ok := lookup(dl.Binary)
+		if !ok {
+			return "acp", "", dl, false
+		}
+		cp := *dl
+		cp.Binary = p
+		return "acp", p, &cp, true
+	}
+	if s.d.agentRegistry != nil {
+		for _, det := range s.d.agentRegistry.DetectAllCLI() {
+			if strings.EqualFold(det.ProviderID, aid) && det.Found {
+				return "", det.Path, nil, true
+			}
+		}
+	}
+	return "", "", nil, false
+}
+
+func (s *agentsOrchState) recordDriverOutput(sessionID string, role chat.ChatRole, kind chat.JournalEventKind, content, toolName string, raw any) {
+	if s.closing.Load() {
+		return
+	}
+	liveCtx := s.d.LiveContext()
+	if liveCtx.Err() != nil {
+		return
+	}
+	if content == "" && toolName == "" {
+		return
+	}
+	var seq uint64
+	if s.d.journal != nil {
+		var metaMap map[string]string
+		if toolName != "" {
+			metaMap = map[string]string{"toolName": toolName}
+		}
+		ev, err := s.d.journal.AppendEvent(liveCtx, chat.JournalEvent{
+			SessionID: sessionID,
+			Role:      role,
+			Kind:      kind,
+			Content:   content,
+			Metadata:  metaMap,
+		})
+		if err == nil {
+			seq = ev.Seq
+		}
+	}
+	s.mu.Lock()
+	meta := s.sessions[sessionID]
+	var metaCP *aoSessionMeta
+	if meta != nil {
+		metaCP = meta.clone()
+	}
+	s.mu.Unlock()
+	if metaCP != nil && content != "" {
+		s.indexMessageVault(liveCtx, metaCP, seq, string(role), content)
+	}
+	s.publish("agentSession.event", map[string]any{
+		"sessionId": sessionID,
+		"seq":       seq,
+		"role":      string(role),
+		"kind":      string(kind),
+		"content":   content,
+		"toolName":  toolName,
+		"raw":       raw,
+	})
+}
+
+func (s *agentsOrchState) finishDriverTurn(sessionID, status, detail string) {
+	if s.closing.Load() {
+		return
+	}
+	liveCtx := s.d.LiveContext()
+	s.mu.Lock()
+	meta := s.sessions[sessionID]
+	if meta == nil || meta.Status == "closed" || meta.Status != "running" {
+		s.mu.Unlock()
+		return
+	}
+	meta.Status = status
+	if detail != "" {
+		meta.LastNotice = detail
+	}
+	meta.UpdatedAt = nowISO()
+	aoAppendOp(meta, "turn:"+status, truncateStr(firstNonEmpty(detail, status), 80))
+	cp := meta.clone()
+	s.mu.Unlock()
+	if liveCtx.Err() == nil {
+		_ = s.persistSessionMeta(liveCtx, cp)
+	}
+	s.publish("agentSession.event", map[string]any{
+		"sessionId": sessionID,
+		"kind":      "turn_completed",
+		"status":    status,
+		"detail":    detail,
+	})
+	s.publish("agentSession.turn", map[string]any{
+		"sessionId": sessionID,
+		"status":    status,
+	})
+}
+
+func (s *agentsOrchState) removeLiveDriverIfSame(sessionID string, ld *aoLiveDriver) {
+	s.mu.Lock()
+	if s.drivers[sessionID] == ld {
+		delete(s.drivers, sessionID)
+	}
+	s.mu.Unlock()
+}
+
+func (s *agentsOrchState) getOrCreateLiveDriver(meta *aoSessionMeta, kind, binPath string, dialect *acp.Dialect) (*aoLiveDriver, *aoLiveDriver, error) {
+	s.mu.Lock()
+	if existing := s.drivers[meta.ID]; existing != nil {
+		existing.stateMu.Lock()
+		alive := !existing.stopped
+		existing.stateMu.Unlock()
+		if alive && existing.kind == kind && existing.binary == binPath && existing.model == meta.Model && existing.cwd == meta.CWD {
+			s.mu.Unlock()
+			return existing, nil, nil
+		}
+	}
+	s.mu.Unlock()
+
+	drvCtx, cancel := context.WithCancel(s.d.LiveContext())
+	ld := &aoLiveDriver{
+		sessionID: meta.ID,
+		agent:     meta.Agent,
+		kind:      kind,
+		binary:    binPath,
+		cwd:       meta.CWD,
+		model:     meta.Model,
+		ctx:       drvCtx,
+		cancel:    cancel,
+	}
+
+	switch kind {
+	case "claude":
+		ld.driver = claude.NewDriver(claude.DriverOptions{
+			Launch: claude.LaunchConfig{
+				Executable: binPath,
+				Model:      meta.Model,
+				SessionID:  meta.ID,
+				Cwd:        meta.CWD,
+			},
+			OnRow: func(row claude.TimelineRow) {
+				switch row.Kind {
+				case claude.RowKindMessage:
+					if row.Role != "user" && row.Text != "" {
+						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventMessage, row.Text, "", row)
+					}
+				case claude.RowKindToolUse:
+					s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventToolCall, firstNonEmpty(row.Text, row.ToolName), row.ToolName, row)
+				case claude.RowKindToolResult:
+					s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventToolResult, row.Text, row.ToolName, row)
+				case claude.RowKindError:
+					s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventMessage, row.Text, "", row)
+				}
+			},
+			OnEvent: func(ev claude.RawEvent) {
+				if ev.Type == "result" {
+					s.finishDriverTurn(meta.ID, "idle", ev.Subtype)
+				}
+			},
+			OnExit: func(err error, _ bool) {
+				ld.stateMu.Lock()
+				ld.stopped = true
+				ld.stateMu.Unlock()
+				ld.cancel()
+				s.removeLiveDriverIfSame(meta.ID, ld)
+				detail := ""
+				if err != nil {
+					detail = err.Error()
+				}
+				s.finishDriverTurn(meta.ID, "idle", detail)
+			},
+		})
+	case "codex":
+		cfg := codex.DefaultConnectionConfig()
+		cfg.Handlers = codex.ConnectionHandlers{
+			OnNotification: func(method string, params json.RawMessage) {
+				switch method {
+				case codex.AgentMessageDeltaMethod:
+					var d struct {
+						Delta string `json:"delta"`
+					}
+					if err := json.Unmarshal(params, &d); err == nil && d.Delta != "" {
+						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventMessage, d.Delta, "", d)
+					}
+				case "item/completed":
+					text, toolName := extractCodexItemSummary(params)
+					if text != "" || toolName != "" {
+						evKind := chat.EventMessage
+						if toolName != "" {
+							evKind = chat.EventToolCall
+						}
+						s.recordDriverOutput(meta.ID, chat.RoleAssistant, evKind, text, toolName, json.RawMessage(params))
+					}
+				case "turn/completed":
+					s.finishDriverTurn(meta.ID, "idle", method)
+				}
+			},
+			OnClose: func(err error) {
+				ld.stateMu.Lock()
+				ld.stopped = true
+				ld.stateMu.Unlock()
+				ld.cancel()
+				s.removeLiveDriverIfSame(meta.ID, ld)
+				detail := ""
+				if err != nil {
+					detail = err.Error()
+				}
+				s.finishDriverTurn(meta.ID, "idle", detail)
+			},
+		}
+		readOnly, _ := meta.Options["readOnly"].(bool)
+		ld.driver = codex.NewClient(codex.ClientOptions{
+			Command:          binPath,
+			ReadOnly:         readOnly,
+			ConnectionConfig: cfg,
+		})
+	case "pi":
+		ld.driver = pi.NewDriver(pi.DriverConfig{
+			Launch: pi.LaunchConfig{
+				Executable:   binPath,
+				WorktreePath: meta.CWD,
+				Model:        meta.Model,
+				SessionID:    meta.ID,
+			},
+			Approvals:     s.d.approvalBook,
+			WorkerKey:     meta.ID,
+			IncarnationID: 1,
+			OnEvent: func(ev pi.Event) {
+				switch ev.Kind {
+				case pi.EventRecord:
+					switch ev.Record.Type() {
+					case "message_update", "message_end":
+						if txt := extractPiRecordText(ev.Record); txt != "" {
+							s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventMessage, txt, "", ev.Record)
+						}
+					case "tool_execution_start":
+						tool, _ := ev.Record["toolName"].(string)
+						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventToolCall, firstNonEmpty(extractPiRecordText(ev.Record), tool), tool, ev.Record)
+					case "tool_execution_end":
+						tool, _ := ev.Record["toolName"].(string)
+						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventToolResult, extractPiRecordText(ev.Record), tool, ev.Record)
+					case "agent_end", "turn_end":
+						s.finishDriverTurn(meta.ID, "idle", ev.Record.Type())
+					}
+				case pi.EventDiagnostic:
+					if !s.closing.Load() {
+						s.publish("agentSession.event", map[string]any{
+							"sessionId": meta.ID,
+							"kind":      "diagnostic",
+							"message":   ev.Message,
+						})
+					}
+				case pi.EventExit:
+					ld.stateMu.Lock()
+					ld.stopped = true
+					ld.stateMu.Unlock()
+					ld.cancel()
+					s.removeLiveDriverIfSame(meta.ID, ld)
+					s.finishDriverTurn(meta.ID, "idle", ev.Message)
+				}
+			},
+		})
+	case "acp":
+		if dialect == nil {
+			cancel()
+			return nil, nil, fmt.Errorf("%w: missing ACP dialect for %q", contracts.ErrInvalidParams, meta.Agent)
+		}
+		client, err := acp.NewClient(acp.ClientConfig{
+			AgentID:      dialect.ID,
+			Dialect:      dialect,
+			ApprovalBook: s.d.approvalBook,
+			WorkerKey:    meta.ID,
+			LaunchOpts:   acp.LaunchOptions{Model: meta.Model},
+			EventSink: contracts.EventSinkFunc[acp.SessionEvent](func(ev acp.SessionEvent) bool {
+				switch ev.Kind {
+				case acp.EventTextDelta:
+					if ev.Text != "" {
+						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventMessage, ev.Text, "", ev)
+					}
+				case acp.EventToolCall:
+					s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventToolCall, firstNonEmpty(ev.Text, ev.ToolCallID), ev.ToolCallID, ev)
+				case acp.EventError:
+					s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventMessage, ev.Text, "", ev)
+				case acp.EventTurnEnded:
+					s.finishDriverTurn(meta.ID, "idle", ev.StopReason)
+				}
+				return true
+			}),
+		})
+		if err != nil {
+			cancel()
+			return nil, nil, err
+		}
+		ld.driver = client
+	default:
+		cancel()
+		return nil, nil, fmt.Errorf("%w: unsupported driver kind %q", contracts.ErrInvalidParams, kind)
+	}
+
+	s.mu.Lock()
+	replaced := s.drivers[meta.ID]
+	s.drivers[meta.ID] = ld
+	s.mu.Unlock()
+	return ld, replaced, nil
+}
+
+func (s *agentsOrchState) dispatchDriverPromptAsync(meta *aoSessionMeta, kind, binPath string, dialect *acp.Dialect, text string) {
+	if s.closing.Load() {
+		s.finishDriverTurn(meta.ID, "idle", "daemon stopping")
+		return
+	}
+	metaCP := meta.clone()
+	s.driverWG.Add(1)
+	go func() {
+		defer s.driverWG.Done()
+		if s.closing.Load() {
+			return
+		}
+		ld, replaced, err := s.getOrCreateLiveDriver(metaCP, kind, binPath, dialect)
+		if replaced != nil {
+			replaced.stateMu.Lock()
+			replaced.stopped = true
+			replaced.stateMu.Unlock()
+			if replaced.cancel != nil {
+				replaced.cancel()
+			}
+			stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = replaced.driver.Stop(stopCtx)
+			cancel()
+		}
+		if err != nil {
+			s.publish("agentSession.event", map[string]any{
+				"sessionId": metaCP.ID,
+				"kind":      "driver_error",
+				"error":     err.Error(),
+			})
+			s.finishDriverTurn(metaCP.ID, "idle", err.Error())
+			return
+		}
+
+		// Use driver-lifetime context ld.ctx so subprocesses stay alive across async turns
+		// until stopSessionDriver, OnExit/OnClose, or Daemon.Stop cleanup cancels ld.ctx.
+		drvCtx := ld.ctx
+
+		ld.turnMu.Lock()
+		defer ld.turnMu.Unlock()
+
+		ld.stateMu.Lock()
+		if ld.stopped || s.closing.Load() || drvCtx.Err() != nil {
+			ld.stateMu.Unlock()
+			s.finishDriverTurn(metaCP.ID, "idle", "cancelled")
+			return
+		}
+		needStart := !ld.started
+		ld.stateMu.Unlock()
+
+		if needStart {
+			if err := ld.driver.Start(drvCtx, metaCP.CWD, s.hookEnv()); err != nil {
+				ld.stateMu.Lock()
+				ld.stopped = true
+				ld.stateMu.Unlock()
+				ld.cancel()
+				s.removeLiveDriverIfSame(metaCP.ID, ld)
+				if !s.closing.Load() {
+					s.publish("agentSession.event", map[string]any{
+						"sessionId": metaCP.ID,
+						"kind":      "driver_error",
+						"error":     err.Error(),
+					})
+				}
+				s.finishDriverTurn(metaCP.ID, "idle", err.Error())
+				return
+			}
+			ld.stateMu.Lock()
+			ld.started = true
+			ld.stateMu.Unlock()
+		}
+
+		switch kind {
+		case "claude":
+			payload, _ := json.Marshal(map[string]any{
+				"type": "user",
+				"message": map[string]any{
+					"role":    "user",
+					"content": []map[string]any{{"type": "text", "text": text}},
+				},
+			})
+			if err := ld.driver.Send(drvCtx, payload); err != nil {
+				s.publish("agentSession.event", map[string]any{"sessionId": metaCP.ID, "kind": "driver_error", "error": err.Error()})
+				s.finishDriverTurn(metaCP.ID, "idle", err.Error())
+			}
+		case "codex":
+			cc := ld.driver.(*codex.Client)
+			ld.stateMu.Lock()
+			tid := ld.codexID
+			ld.stateMu.Unlock()
+			if tid == "" {
+				ti, err := cc.StartThread(drvCtx, map[string]any{"cwd": metaCP.CWD})
+				if err != nil {
+					s.publish("agentSession.event", map[string]any{"sessionId": metaCP.ID, "kind": "driver_error", "error": err.Error()})
+					s.finishDriverTurn(metaCP.ID, "idle", err.Error())
+					return
+				}
+				tid = ti.ID
+				ld.stateMu.Lock()
+				ld.codexID = tid
+				ld.stateMu.Unlock()
+			}
+			if _, err := cc.StartTurn(drvCtx, tid, []map[string]any{{"type": "text", "text": text}}, nil); err != nil {
+				s.publish("agentSession.event", map[string]any{"sessionId": metaCP.ID, "kind": "driver_error", "error": err.Error()})
+				s.finishDriverTurn(metaCP.ID, "idle", err.Error())
+			}
+		case "pi":
+			payload, _ := json.Marshal(map[string]any{
+				"type":    "prompt",
+				"message": text,
+			})
+			if err := ld.driver.Send(drvCtx, payload); err != nil {
+				s.publish("agentSession.event", map[string]any{"sessionId": metaCP.ID, "kind": "driver_error", "error": err.Error()})
+				s.finishDriverTurn(metaCP.ID, "idle", err.Error())
+			}
+		case "acp":
+			ac := ld.driver.(*acp.Client)
+			ld.stateMu.Lock()
+			asid := ld.acpSess
+			ld.stateMu.Unlock()
+			if asid == "" {
+				sess, err := ac.NewSession(drvCtx, metaCP.CWD, nil)
+				if err != nil {
+					s.publish("agentSession.event", map[string]any{"sessionId": metaCP.ID, "kind": "driver_error", "error": err.Error()})
+					s.finishDriverTurn(metaCP.ID, "idle", err.Error())
+					return
+				}
+				asid = sess.ID
+				ld.stateMu.Lock()
+				ld.acpSess = asid
+				ld.stateMu.Unlock()
+			}
+			ts, err := ac.Prompt(drvCtx, asid, text)
+			if err != nil {
+				s.publish("agentSession.event", map[string]any{"sessionId": metaCP.ID, "kind": "driver_error", "error": err.Error()})
+				s.finishDriverTurn(metaCP.ID, "idle", err.Error())
+				return
+			}
+			s.finishDriverTurn(metaCP.ID, "idle", ts.StopReason)
+		}
+	}()
+}
+
+func extractCodexItemSummary(params json.RawMessage) (text, toolName string) {
+	var env struct {
+		Item struct {
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			Command string `json:"command"`
+			Name    string `json:"name"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"item"`
+	}
+	if err := json.Unmarshal(params, &env); err != nil {
+		return "", ""
+	}
+	if env.Item.Text != "" {
+		return env.Item.Text, env.Item.Name
+	}
+	if len(env.Item.Content) > 0 {
+		var parts []string
+		for _, c := range env.Item.Content {
+			if c.Text != "" {
+				parts = append(parts, c.Text)
+			}
+		}
+		if len(parts) > 0 {
+			return strings.Join(parts, ""), env.Item.Name
+		}
+	}
+	if env.Item.Command != "" {
+		return env.Item.Command, firstNonEmpty(env.Item.Name, env.Item.Type)
+	}
+	return "", ""
+}
+
+func extractPiRecordText(rec map[string]any) string {
+	if s, ok := rec["text"].(string); ok && s != "" {
+		return s
+	}
+	if s, ok := rec["delta"].(string); ok && s != "" {
+		return s
+	}
+	if ame, ok := rec["assistantMessageEvent"].(map[string]any); ok {
+		if d, ok := ame["delta"].(string); ok && d != "" {
+			return d
+		}
+	}
+	if msg, ok := rec["message"].(map[string]any); ok {
+		if s, ok := msg["content"].(string); ok && s != "" {
+			return s
+		}
+		if arr, ok := msg["content"].([]any); ok {
+			var parts []string
+			for _, item := range arr {
+				if m, ok := item.(map[string]any); ok {
+					if t, ok := m["text"].(string); ok && t != "" {
+						parts = append(parts, t)
+					}
+				}
+			}
+			return strings.Join(parts, "")
+		}
+	}
+	return ""
+}
+
+func optionString(opts map[string]any, key string) string {
+	if opts == nil {
+		return ""
+	}
+	s, _ := opts[key].(string)
+	return strings.TrimSpace(s)
 }
 
 func ensureOrchMaps(o *aoOrchSnapshot) {
@@ -609,6 +1445,15 @@ func (s *agentsOrchState) persistOrch(ctx context.Context) error {
 }
 
 func (s *agentsOrchState) persistSessionMeta(ctx context.Context, meta *aoSessionMeta) error {
+	if s.d.store != nil {
+		raw, err := json.Marshal(meta)
+		if err != nil {
+			return err
+		}
+		if err := s.d.store.SetSetting(ctx, aoKVSessionPref+meta.ID, string(raw)); err != nil {
+			return err
+		}
+	}
 	return s.persistKV(ctx, aoKVSessionPref+meta.ID, meta)
 }
 
@@ -622,8 +1467,39 @@ func (s *agentsOrchState) getOrLoadSession(ctx context.Context, sessionID string
 	if existing != nil {
 		return existing, nil
 	}
+	if s.d.store != nil {
+		if rec, ok, err := s.d.store.GetSetting(ctx, aoKVSessionPref+sessionID); err == nil && ok && rec.ValueJSON != "" {
+			var probe struct {
+				Deleted bool `json:"deleted"`
+			}
+			if json.Unmarshal([]byte(rec.ValueJSON), &probe) == nil && !probe.Deleted {
+				var loaded aoSessionMeta
+				if err := json.Unmarshal([]byte(rec.ValueJSON), &loaded); err == nil && loaded.ID != "" {
+					if loaded.Options == nil {
+						loaded.Options = make(map[string]any)
+					}
+					if loaded.Holds == nil {
+						loaded.Holds = make(map[string]string)
+					}
+					s.mu.Lock()
+					if s.sessions[sessionID] == nil {
+						s.sessions[sessionID] = &loaded
+					}
+					res := s.sessions[sessionID]
+					s.mu.Unlock()
+					return res, nil
+				}
+			}
+		}
+	}
 	var loaded aoSessionMeta
 	if ok, err := s.loadKV(ctx, aoKVSessionPref+sessionID, &loaded); err == nil && ok && loaded.ID != "" {
+		if loaded.Options == nil {
+			loaded.Options = make(map[string]any)
+		}
+		if loaded.Holds == nil {
+			loaded.Holds = make(map[string]string)
+		}
 		s.mu.Lock()
 		if s.sessions[sessionID] == nil {
 			s.sessions[sessionID] = &loaded
@@ -882,7 +1758,66 @@ func (s *agentsOrchState) spawnPTYForLaunch(ctx context.Context, rec *aoLaunchRe
 	if s.d.ptyMux == nil || rec.SessionID == "" {
 		return nil
 	}
-	inc, err := s.d.ptyMux.Spawn(ctx, rec.SessionID, rec.Cols, rec.Rows)
+	cols := rec.Cols
+	if cols == 0 {
+		cols = aoDefaultCols
+	}
+	rows := rec.Rows
+	if rows == 0 {
+		rows = aoDefaultRows
+	}
+	rec.Cols = cols
+	rec.Rows = rows
+
+	cmdPath := ""
+	useOpts := rec.UseRealPTY || rec.Command != "" || rec.Shell != "" || rec.CWD != ""
+	switch {
+	case rec.Command != "":
+		cmdPath = rec.Command
+		useOpts = true
+	case rec.Shell != "":
+		cmdPath = rec.Shell
+		useOpts = true
+	case rec.Binary != "":
+		if p, err := exec.LookPath(rec.Binary); err == nil && p != "" {
+			cmdPath = p
+			useOpts = true
+		}
+	}
+
+	var (
+		inc uint64
+		err error
+	)
+	if useOpts {
+		extraEnv := make(map[string]string, len(rec.Env)+2)
+		for k, v := range rec.Env {
+			extraEnv[k] = v
+		}
+		hookEnv := s.hookEnv()
+		for k, v := range hookEnv {
+			extraEnv[k] = v
+		}
+		opts := pty.SpawnOptions{
+			Cwd:      rec.CWD,
+			Command:  cmdPath,
+			Args:     rec.Args,
+			Cols:     cols,
+			Rows:     rows,
+			ExtraEnv: extraEnv,
+		}
+		if rec.Command == "" && rec.Shell != "" {
+			opts.Command = ""
+			opts.Shell = rec.Shell
+		}
+		inc, err = s.d.ptyMux.SpawnWithOptions(s.d.LiveContext(), rec.SessionID, opts)
+		if err == nil {
+			rec.UsedRealPTY = true
+			rec.HookEnvInjected = len(hookEnv) > 0
+		}
+	} else {
+		inc, err = s.d.ptyMux.Spawn(ctx, rec.SessionID, cols, rows)
+	}
 	if err != nil {
 		return err
 	}
@@ -1159,16 +2094,28 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 
 	r.Register("agent.launch", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ProviderID string   `json:"providerId"`
-			Agent      string   `json:"agent"`
-			SessionID  string   `json:"sessionId"`
-			PaneKey    string   `json:"paneKey"`
-			WorktreeID string   `json:"worktreeId"`
-			Model      string   `json:"model"`
-			ExtraArgs  []string `json:"extraArgs"`
-			Cols       uint16   `json:"cols"`
-			Rows       uint16   `json:"rows"`
-			DryRun     bool     `json:"dryRun"`
+			ProviderID string            `json:"providerId"`
+			Agent      string            `json:"agent"`
+			SessionID  string            `json:"sessionId"`
+			PaneKey    string            `json:"paneKey"`
+			WorktreeID string            `json:"worktreeId"`
+			Worktree   string            `json:"worktree"`
+			On         string            `json:"on"`
+			Name       string            `json:"name"`
+			Run        string            `json:"run"`
+			RunID      string            `json:"runId"`
+			From       string            `json:"from"`
+			CWD        string            `json:"cwd"`
+			Shell      string            `json:"shell"`
+			Command    string            `json:"command"`
+			Args       []string          `json:"args"`
+			Env        map[string]string `json:"env"`
+			Model      string            `json:"model"`
+			ExtraArgs  []string          `json:"extraArgs"`
+			Cols       uint16            `json:"cols"`
+			Rows       uint16            `json:"rows"`
+			UseRealPTY bool              `json:"useRealPTY"`
+			DryRun     bool              `json:"dryRun"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -1178,9 +2125,53 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 		if sid == "" {
 			sid = st.nextID("agent")
 		}
-		rec, err := st.resolveLaunch(provider, sid, p.PaneKey, p.WorktreeID, p.Model, p.ExtraArgs, p.Cols, p.Rows)
-		if err != nil {
-			return nil, err
+		wtID := firstNonEmpty(p.WorktreeID, p.Worktree)
+		runID := firstNonEmpty(p.RunID, p.Run)
+		mergedArgs := append([]string(nil), p.Args...)
+		mergedArgs = append(mergedArgs, p.ExtraArgs...)
+
+		var (
+			rec aoLaunchRecord
+			err error
+		)
+		if p.Command != "" || p.Shell != "" {
+			cols, rows := p.Cols, p.Rows
+			if cols == 0 {
+				cols = aoDefaultCols
+			}
+			if rows == 0 {
+				rows = aoDefaultRows
+			}
+			rec = aoLaunchRecord{
+				LaunchID:   st.nextID("launch"),
+				ProviderID: firstNonEmpty(strings.ToLower(provider), "custom"),
+				Kind:       "command",
+				SessionID:  sid,
+				PaneKey:    p.PaneKey,
+				WorktreeID: wtID,
+				Binary:     firstNonEmpty(p.Command, p.Shell),
+				Args:       mergedArgs,
+				Cols:       cols,
+				Rows:       rows,
+				LaunchedAt: nowISO(),
+			}
+		} else {
+			rec, err = st.resolveLaunch(provider, sid, p.PaneKey, wtID, p.Model, mergedArgs, p.Cols, p.Rows)
+			if err != nil {
+				return nil, err
+			}
+		}
+		rec.Name = p.Name
+		rec.RunID = runID
+		rec.From = p.From
+		rec.On = p.On
+		rec.CWD = p.CWD
+		rec.Shell = p.Shell
+		rec.Command = p.Command
+		rec.UseRealPTY = p.UseRealPTY
+		if len(p.Env) > 0 {
+			rec.Env = p.Env
+			rec.EnvKeys = sortedMapKeys(p.Env)
 		}
 		if !p.DryRun {
 			if err := st.spawnPTYForLaunch(ctx, &rec); err != nil {
@@ -1237,6 +2228,7 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 
 	r.Register("agent.send", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID            string `json:"id"`
 			SessionID     string `json:"sessionId"`
 			IncarnationID uint64 `json:"incarnationId"`
 			Data          string `json:"data"`
@@ -1245,7 +2237,8 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.SessionID == "" {
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		if sid == "" {
 			return nil, fmt.Errorf("%w: sessionId is required", contracts.ErrInvalidParams)
 		}
 		payload := p.Data
@@ -1255,23 +2248,24 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 		if d.ptyMux == nil {
 			return nil, contracts.ErrUnavailable
 		}
-		inc := st.lookupIncarnation(p.SessionID, p.IncarnationID)
-		if err := d.ptyMux.Write(p.SessionID, inc, []byte(payload)); err != nil {
+		inc := st.lookupIncarnation(sid, p.IncarnationID)
+		if err := d.ptyMux.Write(sid, inc, []byte(payload)); err != nil {
 			return nil, err
 		}
 		if d.journal != nil {
 			_, _ = d.journal.AppendEvent(ctx, chat.JournalEvent{
-				SessionID: p.SessionID,
+				SessionID: sid,
 				Role:      chat.RoleUser,
 				Kind:      chat.EventMessage,
 				Content:   payload,
 			})
 		}
-		return map[string]any{"ok": true, "sessionId": p.SessionID, "incarnationId": inc, "bytes": len(payload)}, nil
+		return map[string]any{"ok": true, "sessionId": sid, "incarnationId": inc, "bytes": len(payload)}, nil
 	})
 
 	r.Register("agent.read", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID            string `json:"id"`
 			SessionID     string `json:"sessionId"`
 			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
@@ -1281,12 +2275,13 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.SessionID == "" {
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		if sid == "" {
 			return nil, fmt.Errorf("%w: sessionId is required", contracts.ErrInvalidParams)
 		}
 		var status any
 		if d.agentStatus != nil {
-			pk := firstNonEmpty(p.PaneKey, p.SessionID)
+			pk := firstNonEmpty(p.PaneKey, sid)
 			if e, ok := d.agentStatus.Get(pk); ok {
 				status = e
 			}
@@ -1294,7 +2289,7 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 		if d.ptyMux == nil {
 			return nil, contracts.ErrUnavailable
 		}
-		inc := st.lookupIncarnation(p.SessionID, p.IncarnationID)
+		inc := st.lookupIncarnation(sid, p.IncarnationID)
 		readCtx := ctx
 		var cancel context.CancelFunc
 		if p.TimeoutMs > 0 {
@@ -1303,11 +2298,11 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 			readCtx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
 		}
 		defer cancel()
-		frame, err := d.ptyMux.NextFrame(readCtx, p.SessionID, inc, p.AfterSeq)
+		frame, err := d.ptyMux.NextFrame(readCtx, sid, inc, p.AfterSeq)
 		if err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 				return map[string]any{
-					"sessionId":     p.SessionID,
+					"sessionId":     sid,
 					"incarnationId": inc,
 					"seq":           p.AfterSeq,
 					"data":          "",
@@ -1331,6 +2326,7 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 
 	r.Register("agent.wait", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			RequestID string   `json:"requestId"`
 			SessionID string   `json:"sessionId"`
 			PaneKey   string   `json:"paneKey"`
 			States    []string `json:"states"`
@@ -1339,7 +2335,7 @@ func (d *Daemon) registerAgentNamespace(r *rpc.Router, st *agentsOrchState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		pk := firstNonEmpty(p.PaneKey, p.SessionID)
+		pk := firstNonEmpty(p.PaneKey, p.SessionID, p.RequestID)
 		if pk == "" {
 			return nil, fmt.Errorf("%w: paneKey or sessionId is required", contracts.ErrInvalidParams)
 		}
@@ -1621,15 +2617,58 @@ func cloneConsent(c aoCliUpdateConsent) aoCliUpdateConsent {
 func (d *Daemon) registerAgentHooksNamespace(r *rpc.Router, st *agentsOrchState) {
 	r.Register("agentHooks.status", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ClaudeVersion string `json:"claudeVersion"`
-			HomeDir       string `json:"homeDir"`
-			ScriptDir     string `json:"scriptDir"`
-			EndpointURL   string `json:"endpointUrl"`
+			ClaudeVersion     string `json:"claudeVersion"`
+			HomeDir           string `json:"homeDir"`
+			ConfigDir         string `json:"configDir"`
+			DefaultHome       string `json:"defaultHome"`
+			ScriptDir         string `json:"scriptDir"`
+			EndpointURL       string `json:"endpointUrl"`
+			Install           bool   `json:"install"`
+			Uninstall         bool   `json:"uninstall"`
+			RefuseDefaultHome *bool  `json:"refuseDefaultHome"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		hookBaseURL := d.HookBaseURL()
+		enabled := d.HookServer() != nil
+		endpoint := firstNonEmpty(p.EndpointURL, hookBaseURL)
+		cfgDir := firstNonEmpty(p.ConfigDir, p.HomeDir)
+
 		claudePlan := claude.BuildManagedHookPlan(p.ClaudeVersion)
+		claudePlan.EndpointURL = endpoint
+		claudePlan.DefaultHomeDir = p.DefaultHome
+		claudePlan.RefuseDefaultHome = true
+		if p.RefuseDefaultHome != nil {
+			claudePlan.RefuseDefaultHome = *p.RefuseDefaultHome
+		}
+
+		var (
+			installed     bool
+			uninstalled   bool
+			installResult *claude.InstalledHookResult
+		)
+		if p.Install {
+			if cfgDir == "" {
+				return nil, fmt.Errorf("%w: configDir or homeDir is required when install=true", contracts.ErrInvalidParams)
+			}
+			res, err := claude.InstallManagedHooks(cfgDir, claudePlan)
+			if err != nil {
+				return nil, err
+			}
+			installed = true
+			installResult = &res
+		}
+		if p.Uninstall {
+			if cfgDir == "" {
+				return nil, fmt.Errorf("%w: configDir or homeDir is required when uninstall=true", contracts.ErrInvalidParams)
+			}
+			if err := claude.UninstallManagedHooks(cfgDir); err != nil {
+				return nil, err
+			}
+			uninstalled = true
+		}
+
 		providerHooks := make([]map[string]any, 0)
 		if d.agentRegistry != nil {
 			for _, spec := range d.agentRegistry.List() {
@@ -1638,8 +2677,8 @@ func (d *Daemon) registerAgentHooksNamespace(r *rpc.Router, st *agentsOrchState)
 					"hookProtocol": string(spec.HookProtocol),
 					"events":       spec.Hook.Events,
 				}
-				if p.HomeDir != "" && spec.HookProtocol != registry.HookProtocolNone {
-					if plan, err := d.agentRegistry.PlanHookInstall(spec.ID, p.HomeDir, p.ScriptDir, p.EndpointURL); err == nil {
+				if cfgDir != "" && spec.HookProtocol != registry.HookProtocolNone {
+					if plan, err := d.agentRegistry.PlanHookInstall(spec.ID, cfgDir, p.ScriptDir, endpoint); err == nil {
 						entry["configPath"] = plan.ConfigPath
 						entry["scriptPath"] = plan.ScriptPath
 					}
@@ -1651,8 +2690,16 @@ func (d *Daemon) registerAgentHooksNamespace(r *rpc.Router, st *agentsOrchState)
 		if d.approvalBook != nil {
 			openApprovals = d.approvalBook.OpenCount()
 		}
-		return map[string]any{
-			"providers": providerHooks,
+		statuses := make([]registry.StatusEntry, 0)
+		if d.agentStatus != nil {
+			statuses = d.agentStatus.ListAll()
+		}
+		resp := map[string]any{
+			"enabled":       enabled,
+			"hookBaseUrl":   hookBaseURL,
+			"statuses":      statuses,
+			"providers":     providerHooks,
+			"openApprovals": openApprovals,
 			"claude": map[string]any{
 				"version":               claude.ParseCLIVersion(p.ClaudeVersion),
 				"installCount":          len(claudePlan.Install),
@@ -1663,8 +2710,15 @@ func (d *Daemon) registerAgentHooksNamespace(r *rpc.Router, st *agentsOrchState)
 				"preToolUseTimeoutSec":  claude.PreToolUseHookTimeoutSeconds,
 				"managedHookTimeoutSec": claude.ManagedHookTimeoutSeconds,
 			},
-			"openApprovals": openApprovals,
-		}, nil
+		}
+		if installed {
+			resp["installed"] = true
+			resp["installResult"] = installResult
+		}
+		if uninstalled {
+			resp["uninstalled"] = true
+		}
+		return resp, nil
 	})
 
 	r.Register("agentHooks.getClaudeSideloadPolicy", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2220,7 +3274,7 @@ func (d *Daemon) registerPreflightNamespace(r *rpc.Router, st *agentsOrchState) 
 // ============================================================================
 
 func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchState) {
-	createSession := func(ctx context.Context, id, agent, title, worktreeID, cwd, model string) (*aoSessionMeta, error) {
+	createSession := func(ctx context.Context, id, agent, binary, title, worktreeID, cwd, model string) (*aoSessionMeta, error) {
 		if id == "" {
 			id = st.nextID("sess")
 		}
@@ -2234,6 +3288,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		meta := &aoSessionMeta{
 			ID:         id,
 			Agent:      agent,
+			Binary:     strings.TrimSpace(binary),
 			Title:      title,
 			WorktreeID: worktreeID,
 			CWD:        cwd,
@@ -2258,17 +3313,18 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		}
 		aoAppendOp(meta, "create", "session created")
 		st.mu.Lock()
+		st.sessions[id] = meta
 		cp := meta.clone()
-		st.sessions[id] = cp
 		st.mu.Unlock()
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
-		st.publish("agentSession.created", cp)
+		st.indexSessionVault(ctx, cp)
+		st.publish("agentSession.created", cp.clone())
 		return cp, nil
 	}
 
-	appendSessionMsg := func(ctx context.Context, sessionID, text, recordKey string) (map[string]any, error) {
+	appendSessionMsg := func(ctx context.Context, sessionID, text, recordKey, explicitBinary string, dryRun bool) (map[string]any, error) {
 		meta, err := st.getOrLoadSession(ctx, sessionID)
 		if err != nil {
 			return nil, err
@@ -2300,6 +3356,8 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			}
 			return map[string]any{"sessionId": sessionID, "queued": true, "message": qm}, nil
 		}
+		agentName := meta.Agent
+		binOverride := firstNonEmpty(explicitBinary, meta.Binary, optionString(meta.Options, "binary"))
 		st.mu.Unlock()
 
 		var seq uint64
@@ -2315,8 +3373,24 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			}
 			seq = ev.Seq
 		}
+
+		drvKind, binPath, dialect, cliFound := st.resolveDriverBinary(agentName, binOverride)
+		launchDriver := cliFound && !dryRun && drvKind != ""
+		nextStatus := "idle"
+		if launchDriver {
+			nextStatus = "running"
+		}
+
 		st.mu.Lock()
-		meta.Status = "running"
+		meta.Status = nextStatus
+		if explicitBinary != "" {
+			meta.Binary = strings.TrimSpace(explicitBinary)
+		}
+		if !cliFound && !dryRun {
+			meta.LastNotice = fmt.Sprintf("agent CLI %q is not installed on host", agentName)
+		} else {
+			meta.LastNotice = ""
+		}
 		if seq > 0 && recordKey != "" {
 			if meta.RecordedKeys == nil {
 				meta.RecordedKeys = make(map[string]uint64)
@@ -2327,11 +3401,47 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		meta.UpdatedAt = nowISO()
 		cp := meta.clone()
 		st.mu.Unlock()
+
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
-		st.publish("agentSession.turn", map[string]any{"sessionId": sessionID, "seq": seq, "status": "running"})
-		return map[string]any{"sessionId": sessionID, "seq": seq, "status": "running", "recordedKey": recordKey}, nil
+		st.indexSessionVault(ctx, cp)
+		st.indexMessageVault(ctx, cp, seq, string(chat.RoleUser), text)
+		st.publish("agentSession.message", map[string]any{
+			"sessionId":   sessionID,
+			"seq":         seq,
+			"role":        string(chat.RoleUser),
+			"content":     text,
+			"recordedKey": recordKey,
+		})
+		st.publish("agentSession.turn", map[string]any{"sessionId": sessionID, "seq": seq, "status": nextStatus})
+
+		resp := map[string]any{
+			"sessionId":    sessionID,
+			"seq":          seq,
+			"status":       nextStatus,
+			"cliAvailable": cliFound,
+			"recordedKey":  recordKey,
+		}
+		if dryRun {
+			resp["dryRun"] = true
+		}
+		if launchDriver {
+			resp["driver"] = drvKind
+			resp["binary"] = binPath
+			st.dispatchDriverPromptAsync(cp, drvKind, binPath, dialect, text)
+		} else if !cliFound && !dryRun {
+			resp["notice"] = cp.LastNotice
+			st.publish("agentSession.event", map[string]any{
+				"sessionId":    sessionID,
+				"kind":         "cli_unavailable",
+				"agent":        agentName,
+				"cliAvailable": false,
+				"status":       "idle",
+				"notice":       cp.LastNotice,
+			})
+		}
+		return resp, nil
 	}
 
 	cancelSessionHolds := func(sessionID string) int {
@@ -2358,6 +3468,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			ID         string `json:"id"`
 			SessionID  string `json:"sessionId"`
 			Agent      string `json:"agent"`
+			Binary     string `json:"binary"`
 			Title      string `json:"title"`
 			WorktreeID string `json:"worktreeId"`
 			CWD        string `json:"cwd"`
@@ -2366,7 +3477,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return createSession(ctx, firstNonEmpty(p.SessionID, p.ID), p.Agent, p.Title, p.WorktreeID, p.CWD, p.Model)
+		return createSession(ctx, firstNonEmpty(p.SessionID, p.ID), p.Agent, p.Binary, p.Title, p.WorktreeID, p.CWD, p.Model)
 	})
 
 	r.Register("agentSession.createSupport", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -2386,6 +3497,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			ID         string `json:"id"`
 			SessionID  string `json:"sessionId"`
 			Agent      string `json:"agent"`
+			Binary     string `json:"binary"`
 			Title      string `json:"title"`
 			WorktreeID string `json:"worktreeId"`
 			CWD        string `json:"cwd"`
@@ -2400,7 +3512,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 				return existing.clone(), nil
 			}
 		}
-		return createSession(ctx, sid, p.Agent, p.Title, p.WorktreeID, p.CWD, p.Model)
+		return createSession(ctx, sid, p.Agent, p.Binary, p.Title, p.WorktreeID, p.CWD, p.Model)
 	})
 
 	r.Register("agentSession.find", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2444,16 +3556,19 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 
 	r.Register("agentSession.close", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID        string `json:"id"`
 			SessionID string `json:"sessionId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		meta, err := st.getOrLoadSession(ctx, p.SessionID)
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		meta, err := st.getOrLoadSession(ctx, sid)
 		if err != nil {
 			return nil, err
 		}
-		cancelled := cancelSessionHolds(p.SessionID)
+		st.stopSessionDriver(sid)
+		cancelled := cancelSessionHolds(sid)
 		st.mu.Lock()
 		meta.Status = "closed"
 		meta.UpdatedAt = nowISO()
@@ -2463,58 +3578,69 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
-		st.publish("agentSession.closed", map[string]any{"sessionId": p.SessionID, "cancelledHolds": cancelled})
-		return map[string]any{"ok": true, "sessionId": p.SessionID, "cancelledHolds": cancelled}, nil
+		st.publish("agentSession.closed", map[string]any{"sessionId": sid, "cancelledHolds": cancelled})
+		return map[string]any{"ok": true, "sessionId": sid, "cancelledHolds": cancelled}, nil
 	})
 
 	r.Register("agentSession.delete", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID        string `json:"id"`
 			SessionID string `json:"sessionId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.SessionID) == "" {
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		if strings.TrimSpace(sid) == "" {
 			return nil, fmt.Errorf("%w: sessionId is required", contracts.ErrInvalidParams)
 		}
-		_ = cancelSessionHolds(p.SessionID)
+		st.stopSessionDriver(sid)
+		_ = cancelSessionHolds(sid)
 		if d.journal != nil {
-			if err := d.journal.DeleteSession(ctx, p.SessionID); err != nil && !errors.Is(err, chat.ErrSessionNotFound) {
+			if err := d.journal.DeleteSession(ctx, sid); err != nil && !errors.Is(err, chat.ErrSessionNotFound) {
 				return nil, err
 			}
 		}
 		st.mu.Lock()
-		delete(st.sessions, p.SessionID)
+		delete(st.sessions, sid)
 		for uid, up := range st.uploads {
-			if up.SessionID == p.SessionID {
+			if up.SessionID == sid {
 				delete(st.uploads, uid)
 			}
 		}
 		st.mu.Unlock()
-		if err := st.persistKV(ctx, aoKVSessionPref+p.SessionID, map[string]any{"deleted": true, "deletedAt": nowISO()}); err != nil {
+		if d.store != nil {
+			if err := d.store.DeleteSetting(ctx, aoKVSessionPref+sid); err != nil {
+				return nil, err
+			}
+		}
+		if err := st.persistKV(ctx, aoKVSessionPref+sid, map[string]any{"deleted": true, "deletedAt": nowISO()}); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "sessionId": p.SessionID}, nil
+		return map[string]any{"ok": true, "sessionId": sid}, nil
 	})
 
 	r.Register("agentSession.rename", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID        string `json:"id"`
 			SessionID string `json:"sessionId"`
 			Title     string `json:"title"`
+			Name      string `json:"name"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		title := strings.TrimSpace(p.Title)
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		title := firstNonEmpty(p.Name, p.Title)
 		if title == "" {
-			return nil, fmt.Errorf("%w: title is required", contracts.ErrInvalidParams)
+			return nil, fmt.Errorf("%w: name/title is required", contracts.ErrInvalidParams)
 		}
-		meta, err := st.getOrLoadSession(ctx, p.SessionID)
+		meta, err := st.getOrLoadSession(ctx, sid)
 		if err != nil {
 			return nil, err
 		}
 		if d.journal != nil {
-			if _, err := d.journal.RenameSession(ctx, p.SessionID, title); err != nil && !errors.Is(err, chat.ErrSessionNotFound) {
+			if _, err := d.journal.RenameSession(ctx, sid, title); err != nil && !errors.Is(err, chat.ErrSessionNotFound) {
 				return nil, err
 			}
 		}
@@ -2527,7 +3653,18 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
-		return cp, nil
+		st.indexSessionVault(ctx, cp)
+		return map[string]any{
+			"id":         cp.ID,
+			"sessionId":  cp.ID,
+			"name":       cp.Title,
+			"title":      cp.Title,
+			"applied":    true,
+			"agent":      cp.Agent,
+			"status":     cp.Status,
+			"worktreeId": cp.WorktreeID,
+			"updatedAt":  cp.UpdatedAt,
+		}, nil
 	})
 
 	r.Register("agentSession.regenerateName", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2561,7 +3698,8 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
-		return map[string]any{"sessionId": p.SessionID, "title": newTitle}, nil
+		st.indexSessionVault(ctx, cp)
+		return map[string]any{"sessionId": p.SessionID, "name": newTitle, "title": newTitle}, nil
 	})
 
 	r.Register("agentSession.reveal", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2642,25 +3780,31 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 
 	r.Register("agentSession.send", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID        string `json:"id"`
 			SessionID string `json:"sessionId"`
 			Text      string `json:"text"`
 			Content   string `json:"content"`
 			Prompt    string `json:"prompt"`
+			Binary    string `json:"binary"`
+			DryRun    bool   `json:"dryRun"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return appendSessionMsg(ctx, p.SessionID, firstNonEmpty(p.Text, p.Content, p.Prompt), "")
+		return appendSessionMsg(ctx, firstNonEmpty(p.SessionID, p.ID), firstNonEmpty(p.Text, p.Content, p.Prompt), "", p.Binary, p.DryRun)
 	})
 
 	r.Register("agentSession.sendRecorded", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID          string `json:"id"`
 			SessionID   string `json:"sessionId"`
 			RecordedKey string `json:"recordedKey"`
 			ClientKey   string `json:"clientKey"`
 			Text        string `json:"text"`
 			Content     string `json:"content"`
 			Prompt      string `json:"prompt"`
+			Binary      string `json:"binary"`
+			DryRun      bool   `json:"dryRun"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -2669,21 +3813,24 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if key == "" {
 			key = st.nextID("rec")
 		}
-		return appendSessionMsg(ctx, p.SessionID, firstNonEmpty(p.Text, p.Content, p.Prompt), key)
+		return appendSessionMsg(ctx, firstNonEmpty(p.SessionID, p.ID), firstNonEmpty(p.Text, p.Content, p.Prompt), key, p.Binary, p.DryRun)
 	})
 
 	r.Register("agentSession.cancel", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID        string `json:"id"`
 			SessionID string `json:"sessionId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		meta, err := st.getOrLoadSession(ctx, p.SessionID)
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		meta, err := st.getOrLoadSession(ctx, sid)
 		if err != nil {
 			return nil, err
 		}
-		cancelled := cancelSessionHolds(p.SessionID)
+		st.stopSessionDriver(sid)
+		cancelled := cancelSessionHolds(sid)
 		st.mu.Lock()
 		meta.Status = "idle"
 		meta.UpdatedAt = nowISO()
@@ -2693,40 +3840,29 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "sessionId": p.SessionID, "cancelledHolds": cancelled}, nil
+		return map[string]any{"ok": true, "sessionId": sid, "cancelledHolds": cancelled}, nil
 	})
 
 	r.Register("agentSession.continueInterrupted", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID        string `json:"id"`
 			SessionID string `json:"sessionId"`
 			Prompt    string `json:"prompt"`
+			Text      string `json:"text"`
+			Binary    string `json:"binary"`
+			DryRun    bool   `json:"dryRun"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		meta, err := st.getOrLoadSession(ctx, p.SessionID)
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		prompt := firstNonEmpty(p.Prompt, p.Text, "continue")
+		res, err := appendSessionMsg(ctx, sid, prompt, "", p.Binary, p.DryRun)
 		if err != nil {
 			return nil, err
 		}
-		prompt := firstNonEmpty(p.Prompt, "continue")
-		if d.journal != nil {
-			_, _ = d.journal.AppendEvent(ctx, chat.JournalEvent{
-				SessionID: p.SessionID,
-				Role:      chat.RoleUser,
-				Kind:      chat.EventMessage,
-				Content:   prompt,
-			})
-		}
-		st.mu.Lock()
-		meta.Status = "running"
-		meta.UpdatedAt = nowISO()
-		aoAppendOp(meta, "continueInterrupted", truncateStr(prompt, 80))
-		cp := meta.clone()
-		st.mu.Unlock()
-		if err := st.persistSessionMeta(ctx, cp); err != nil {
-			return nil, err
-		}
-		return map[string]any{"continued": true, "sessionId": p.SessionID, "status": "running"}, nil
+		res["continued"] = true
+		return res, nil
 	})
 
 	r.Register("agentSession.continuationContext", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3007,6 +4143,10 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if p.Key == "model" {
 			if s, ok := p.Value.(string); ok {
 				meta.Model = s
+			}
+		} else if p.Key == "binary" {
+			if s, ok := p.Value.(string); ok {
+				meta.Binary = strings.TrimSpace(s)
 			}
 		}
 		meta.UpdatedAt = nowISO()
@@ -3312,19 +4452,23 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		}, nil
 	})
 
-	r.Register("agentSession.respondToApproval", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("agentSession.respondToApproval", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			ID                 string `json:"id"`
 			HoldID             string `json:"holdId"`
+			ApprovalID         string `json:"approvalId"`
+			Dispatch           string `json:"dispatch"`
+			Prompt             string `json:"prompt"`
 			CurrentIncarnation uint64 `json:"currentIncarnation"`
 			Incarnation        uint64 `json:"incarnation"`
 			Decision           string `json:"decision"`
+			Reason             string `json:"reason"`
 			ByPerson           bool   `json:"byPerson"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		holdID := firstNonEmpty(p.ID, p.HoldID)
+		holdID := firstNonEmpty(p.ID, p.HoldID, p.ApprovalID, p.Dispatch, p.Prompt)
 		if holdID == "" {
 			return nil, fmt.Errorf("%w: approval hold id is required", contracts.ErrInvalidParams)
 		}
@@ -3339,11 +4483,21 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if d.approvalsContract == nil {
 			return nil, contracts.ErrUnavailable
 		}
-		eff, err := d.approvalsContract.Answer(holdID, inc, dec, p.ByPerson)
+		isPerson := !call.DelegatedMobile && (p.ByPerson || call.Scope == rpc.CallerScopeDesktop)
+		var eff contracts.ApprovalDecision
+		if isPerson {
+			eff, err = d.approvalsContract.AnswerAsPerson(holdID, inc, dec)
+		} else {
+			eff, err = d.approvalsContract.Answer(holdID, inc, dec, false)
+		}
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"id": holdID, "decision": eff}, nil
+		resp := map[string]any{"id": holdID, "decision": eff, "byPerson": isPerson}
+		if p.Reason != "" {
+			resp["reason"] = p.Reason
+		}
+		return resp, nil
 	})
 
 	r.Register("agentSession.approveAutoReviewDenial", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3659,6 +4813,8 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
+		st.indexSessionVault(ctx, cp)
+		st.indexMessageVault(ctx, cp, seq, string(chat.RoleUser), msg.Content)
 		return map[string]any{"sent": true, "messageId": msg.ID, "seq": seq}, nil
 	})
 
@@ -3686,17 +4842,24 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		cp := meta.clone()
 		st.mu.Unlock()
 		sentCount := 0
+		if len(send) > 0 {
+			st.indexSessionVault(ctx, cp)
+		}
 		for _, msg := range send {
+			var seq uint64
 			if d.journal != nil {
-				if _, err := d.journal.AppendEvent(ctx, chat.JournalEvent{
+				ev, err := d.journal.AppendEvent(ctx, chat.JournalEvent{
 					SessionID: p.SessionID,
 					Role:      chat.RoleUser,
 					Kind:      chat.EventMessage,
 					Content:   msg.Content,
-				}); err != nil {
+				})
+				if err != nil {
 					return nil, err
 				}
+				seq = ev.Seq
 			}
+			st.indexMessageVault(ctx, cp, seq, string(chat.RoleUser), msg.Content)
 			sentCount++
 		}
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
@@ -4045,7 +5208,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			return nil, err
 		}
 		if p.Prompt != "" {
-			return appendSessionMsg(ctx, p.SessionID, p.Prompt, "")
+			return appendSessionMsg(ctx, p.SessionID, p.Prompt, "", "", false)
 		}
 		meta, err := st.getOrLoadSession(ctx, p.SessionID)
 		if err != nil {
@@ -4371,31 +5534,123 @@ func (d *Daemon) registerAgentSessionAttachmentNamespace(r *rpc.Router, st *agen
 
 func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchState) {
 	// --- Core T-08 & T-09 ---
-	r.Register("orchestration.approvalAnswer", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("orchestration.approvalAnswer", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			ID                 string `json:"id"`
+			HoldID             string `json:"holdId"`
+			ApprovalID         string `json:"approvalId"`
+			Dispatch           string `json:"dispatch"`
+			Prompt             string `json:"prompt"`
 			CurrentIncarnation uint64 `json:"currentIncarnation"`
+			Incarnation        uint64 `json:"incarnation"`
 			Decision           string `json:"decision"`
+			Reason             string `json:"reason"`
 			ByPerson           bool   `json:"byPerson"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		holdID := firstNonEmpty(p.ID, p.HoldID, p.ApprovalID, p.Dispatch, p.Prompt)
+		if holdID == "" {
+			return nil, fmt.Errorf("%w: approval hold id is required", contracts.ErrInvalidParams)
+		}
 		dec, err := aoExtractApprovalDecision(p.Decision)
 		if err != nil {
 			return nil, err
 		}
+		inc := p.CurrentIncarnation
+		if inc == 0 {
+			inc = p.Incarnation
+		}
 		if d.approvalsContract == nil {
 			return nil, contracts.ErrUnavailable
 		}
-		eff, err := d.approvalsContract.Answer(p.ID, p.CurrentIncarnation, dec, p.ByPerson)
+		isPerson := !call.DelegatedMobile && (p.ByPerson || call.Scope == rpc.CallerScopeDesktop)
+		var eff contracts.ApprovalDecision
+		if isPerson {
+			eff, err = d.approvalsContract.AnswerAsPerson(holdID, inc, dec)
+		} else {
+			eff, err = d.approvalsContract.Answer(holdID, inc, dec, false)
+		}
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"id": p.ID, "decision": eff}, nil
+		resp := map[string]any{"id": holdID, "decision": eff, "byPerson": isPerson}
+		if p.Reason != "" {
+			resp["reason"] = p.Reason
+		}
+		return resp, nil
 	})
 
-	r.Register("orchestration.check", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("orchestration.check", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Terminal   string `json:"terminal"`
+			To         string `json:"to"`
+			Address    string `json:"address"`
+			Unread     bool   `json:"unread"`
+			UnreadOnly bool   `json:"unreadOnly"`
+			Wait       bool   `json:"wait"`
+			TimeoutMs  int    `json:"timeoutMs"`
+		}
+		if len(params) > 0 {
+			if err := decodeParams(params, &p); err != nil {
+				return nil, err
+			}
+		}
+		target := firstNonEmpty(p.Terminal, p.To, p.Address)
+		unreadOnly := p.Unread || p.UnreadOnly
+		wantMail := target != "" || unreadOnly || p.Wait
+
+		collectMessages := func() []aoOrchMessage {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			out := make([]aoOrchMessage, 0)
+			for _, msg := range st.orch.Messages {
+				if target != "" && msg.To != target {
+					continue
+				}
+				if unreadOnly && msg.Read {
+					continue
+				}
+				out = append(out, msg)
+			}
+			return out
+		}
+
+		var msgs []aoOrchMessage
+		if wantMail {
+			msgs = collectMessages()
+			if p.Wait && len(msgs) == 0 && d.events != nil {
+				waitMs := p.TimeoutMs
+				if waitMs <= 0 {
+					waitMs = aoDefaultWaitMs
+				}
+				if waitMs > aoMaxWaitMs {
+					waitMs = aoMaxWaitMs
+				}
+				ch, unsub := d.events.Subscribe(16)
+				defer unsub()
+				timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+				defer timer.Stop()
+				for len(msgs) == 0 {
+					select {
+					case ev, ok := <-ch:
+						if !ok {
+							goto doneWait
+						}
+						if ev.Topic == "orchestration.message" {
+							msgs = collectMessages()
+						}
+					case <-timer.C:
+						goto doneWait
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				}
+			}
+		}
+	doneWait:
+
 		var conv orchestration.DagConvergence
 		var epoch uint64
 		var state orchestration.State
@@ -4413,7 +5668,7 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		tasks := len(st.orch.Tasks)
 		workers := len(st.orch.Workers)
 		st.mu.Unlock()
-		return map[string]any{
+		resp := map[string]any{
 			"convergence":         conv,
 			"convergenceName":     conv.String(),
 			"lastDispatchedEpoch": epoch,
@@ -4423,7 +5678,20 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 			"runs":                runs,
 			"tasks":               tasks,
 			"workers":             workers,
-		}, nil
+		}
+		if wantMail {
+			unreadCount := 0
+			for _, m := range msgs {
+				if !m.Read {
+					unreadCount++
+				}
+			}
+			resp["terminal"] = target
+			resp["messages"] = msgs
+			resp["count"] = len(msgs)
+			resp["unreadCount"] = unreadCount
+		}
+		return resp, nil
 	})
 
 	r.Register("orchestration.reset", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4792,12 +6060,14 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 
 	r.Register("orchestration.taskList", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Run    string `json:"run"`
 			RunID  string `json:"runId"`
 			Status string `json:"status"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		targetRun := firstNonEmpty(p.RunID, p.Run)
 		st.mu.Lock()
 		raw := make([]aoOrchTask, 0, len(st.orch.Tasks))
 		for _, t := range st.orch.Tasks {
@@ -4811,7 +6081,7 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 					cp.Status = live.String()
 				}
 			}
-			if p.RunID != "" && cp.RunID != p.RunID {
+			if targetRun != "" && cp.RunID != targetRun {
 				continue
 			}
 			if p.Status != "" && !strings.EqualFold(cp.Status, p.Status) {
@@ -4973,6 +6243,8 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 	// --- Messaging, Brief, Identity & Parties ---
 	r.Register("orchestration.send", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Run     string `json:"run"`
+			RunID   string `json:"runId"`
 			From    string `json:"from"`
 			To      string `json:"to"`
 			Subject string `json:"subject"`
@@ -4985,8 +6257,11 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		if strings.TrimSpace(p.To) == "" {
 			return nil, fmt.Errorf("%w: to is required", contracts.ErrInvalidParams)
 		}
+		st.mu.Lock()
+		runID := firstNonEmpty(p.RunID, p.Run, st.orch.CurrentRunID)
 		msg := aoOrchMessage{
 			ID:        st.nextID("msg"),
+			RunID:     runID,
 			From:      p.From,
 			To:        p.To,
 			Subject:   p.Subject,
@@ -4994,7 +6269,6 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 			Kind:      "send",
 			CreatedAt: nowISO(),
 		}
-		st.mu.Lock()
 		st.orch.Messages = append(st.orch.Messages, msg)
 		st.mu.Unlock()
 		if err := st.persistOrch(ctx); err != nil {
@@ -5006,6 +6280,8 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 
 	r.Register("orchestration.ask", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Run    string `json:"run"`
+			RunID  string `json:"runId"`
 			From   string `json:"from"`
 			To     string `json:"to"`
 			Prompt string `json:"prompt"`
@@ -5020,6 +6296,8 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		reqID := st.nextID("req")
 		ts := nowISO()
 		prompt := firstNonEmpty(p.Prompt, p.Body)
+		st.mu.Lock()
+		runID := firstNonEmpty(p.RunID, p.Run, st.orch.CurrentRunID)
 		req := aoOrchRequest{
 			ID:        reqID,
 			From:      p.From,
@@ -5030,6 +6308,7 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		}
 		msg := aoOrchMessage{
 			ID:        st.nextID("msg"),
+			RunID:     runID,
 			From:      p.From,
 			To:        p.To,
 			Body:      prompt,
@@ -5037,7 +6316,6 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 			RequestID: reqID,
 			CreatedAt: ts,
 		}
-		st.mu.Lock()
 		cp := req
 		st.orch.Requests[reqID] = &cp
 		st.orch.Messages = append(st.orch.Messages, msg)
@@ -5045,74 +6323,91 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		if err := st.persistOrch(ctx); err != nil {
 			return nil, err
 		}
+		st.publish("orchestration.message", msg)
 		return req, nil
 	})
 
 	r.Register("orchestration.reply", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			ID        string `json:"id"`
 			RequestID string `json:"requestId"`
 			From      string `json:"from"`
 			Reply     string `json:"reply"`
+			Answer    string `json:"answer"`
 			Body      string `json:"body"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		reqID := firstNonEmpty(p.RequestID, p.ID)
 		st.mu.Lock()
-		req := st.orch.Requests[p.RequestID]
+		req := st.orch.Requests[reqID]
 		if req == nil {
 			st.mu.Unlock()
-			return nil, fmt.Errorf("%w: request %q not found", contracts.ErrInvalidState, p.RequestID)
+			return nil, fmt.Errorf("%w: request %q not found", contracts.ErrInvalidState, reqID)
 		}
 		if req.Status == "replied" {
 			st.mu.Unlock()
-			return nil, fmt.Errorf("%w: request %q already replied", contracts.ErrInvalidState, p.RequestID)
+			return nil, fmt.Errorf("%w: request %q already replied", contracts.ErrInvalidState, reqID)
 		}
-		body := firstNonEmpty(p.Reply, p.Body)
+		body := firstNonEmpty(p.Reply, p.Body, p.Answer)
 		ts := nowISO()
 		req.Status = "replied"
 		req.Reply = body
 		req.RepliedAt = ts
 		cp := *req
-		st.orch.Messages = append(st.orch.Messages, aoOrchMessage{
+		replyMsg := aoOrchMessage{
 			ID:        st.nextID("msg"),
+			RunID:     st.orch.CurrentRunID,
 			From:      firstNonEmpty(p.From, req.To),
 			To:        req.From,
 			Body:      body,
 			Kind:      "reply",
 			RequestID: req.ID,
 			CreatedAt: ts,
-		})
+		}
+		st.orch.Messages = append(st.orch.Messages, replyMsg)
 		st.mu.Unlock()
 		if err := st.persistOrch(ctx); err != nil {
 			return nil, err
 		}
+		st.publish("orchestration.message", replyMsg)
 		return cp, nil
 	})
 
 	r.Register("orchestration.inbox", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Run        string `json:"run"`
+			RunID      string `json:"runId"`
+			Terminal   string `json:"terminal"`
 			To         string `json:"to"`
 			Address    string `json:"address"`
+			Unread     bool   `json:"unread"`
 			UnreadOnly bool   `json:"unreadOnly"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		target := firstNonEmpty(p.Address, p.To)
+		target := firstNonEmpty(p.Address, p.Terminal, p.To)
+		targetRun := firstNonEmpty(p.RunID, p.Run)
+		unreadOnly := p.Unread || p.UnreadOnly
 		st.mu.Lock()
+		curRunID := st.orch.CurrentRunID
 		out := make([]aoOrchMessage, 0)
 		for _, msg := range st.orch.Messages {
 			if target != "" && msg.To != target {
 				continue
 			}
-			if p.UnreadOnly && msg.Read {
+			if targetRun != "" && msg.RunID != targetRun {
+				continue
+			}
+			if unreadOnly && msg.Read {
 				continue
 			}
 			out = append(out, msg)
 		}
 		st.mu.Unlock()
-		return map[string]any{"messages": out, "count": len(out)}, nil
+		return map[string]any{"run_id": firstNonEmpty(targetRun, curRunID), "messages": out, "count": len(out)}, nil
 	})
 
 	r.Register("orchestration.brief", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -5404,45 +6699,213 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		return map[string]any{"workers": out, "count": len(out)}, nil
 	})
 
+	findWorkerLocked := func(ref string) *aoOrchWorker {
+		if ref == "" {
+			return nil
+		}
+		if w := st.orch.Workers[ref]; w != nil {
+			return w
+		}
+		for _, w := range st.orch.Workers {
+			if w != nil && w.DispatchToken != "" && w.DispatchToken == ref {
+				return w
+			}
+		}
+		return nil
+	}
+
 	r.Register("orchestration.workerStart", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID        string         `json:"id"`
-			RunID     string         `json:"runId"`
-			TaskID    string         `json:"taskId"`
-			SessionID string         `json:"sessionId"`
-			Agent     string         `json:"agent"`
-			Model     string         `json:"model"`
-			Cols      uint16         `json:"cols"`
-			Rows      uint16         `json:"rows"`
-			Meta      map[string]any `json:"meta"`
+			ID            string            `json:"id"`
+			Name          string            `json:"name"`
+			Run           string            `json:"run"`
+			RunID         string            `json:"runId"`
+			TaskID        string            `json:"taskId"`
+			Dispatch      string            `json:"dispatch"`
+			DispatchToken string            `json:"dispatchToken"`
+			Epoch         uint64            `json:"epoch"`
+			SessionID     string            `json:"sessionId"`
+			Worktree      string            `json:"worktree"`
+			WorktreeID    string            `json:"worktreeId"`
+			From          string            `json:"from"`
+			On            string            `json:"on"`
+			CWD           string            `json:"cwd"`
+			Shell         string            `json:"shell"`
+			Command       string            `json:"command"`
+			Args          []string          `json:"args"`
+			Env           map[string]string `json:"env"`
+			Agent         string            `json:"agent"`
+			Model         string            `json:"model"`
+			Cols          uint16            `json:"cols"`
+			Rows          uint16            `json:"rows"`
+			UseRealPTY    bool              `json:"useRealPTY"`
+			Meta          map[string]any    `json:"meta"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		wid := firstNonEmpty(p.ID, st.nextID("worker"))
+		wtID := firstNonEmpty(p.WorktreeID, p.Worktree)
 		agent := firstNonEmpty(p.Agent, "claude")
 		ptyID := wid
-		rec, err := st.resolveLaunch(agent, ptyID, wid, "", p.Model, nil, p.Cols, p.Rows)
-		if err != nil {
-			return nil, err
+
+		st.mu.Lock()
+		runID := firstNonEmpty(p.RunID, p.Run, st.orch.CurrentRunID)
+		var runEpoch uint64
+		if run := st.orch.Runs[runID]; run != nil {
+			runEpoch = run.Epoch
 		}
+		st.mu.Unlock()
+
+		// Pre-validate task state before spawning any OS PTY so terminal tasks fail closed cleanly.
+		if p.TaskID != "" && d.orchestrator != nil {
+			if cur, ok := d.orchestrator.TaskState(p.TaskID); ok && cur.IsTerminal() {
+				return nil, orchestration.ErrTaskAlreadyTerminal
+			}
+		}
+
+		var (
+			rec aoLaunchRecord
+			err error
+		)
+		if p.Command != "" || p.Shell != "" {
+			cols, rows := p.Cols, p.Rows
+			if cols == 0 {
+				cols = aoDefaultCols
+			}
+			if rows == 0 {
+				rows = aoDefaultRows
+			}
+			rec = aoLaunchRecord{
+				LaunchID:   st.nextID("launch"),
+				ProviderID: firstNonEmpty(strings.ToLower(agent), "custom"),
+				Kind:       "command",
+				SessionID:  ptyID,
+				PaneKey:    wid,
+				WorktreeID: wtID,
+				Binary:     firstNonEmpty(p.Command, p.Shell),
+				Args:       append([]string(nil), p.Args...),
+				Cols:       cols,
+				Rows:       rows,
+				LaunchedAt: nowISO(),
+			}
+		} else {
+			rec, err = st.resolveLaunch(agent, ptyID, wid, wtID, p.Model, p.Args, p.Cols, p.Rows)
+			if err != nil {
+				return nil, err
+			}
+		}
+		rec.Name = p.Name
+		rec.RunID = runID
+		rec.From = p.From
+		rec.On = p.On
+		rec.CWD = p.CWD
+		rec.Shell = p.Shell
+		rec.Command = p.Command
+		rec.UseRealPTY = p.UseRealPTY
+		if len(p.Env) > 0 {
+			rec.Env = p.Env
+			rec.EnvKeys = sortedMapKeys(p.Env)
+		}
+
 		if err := st.spawnPTYForLaunch(ctx, &rec); err != nil {
 			return nil, err
 		}
+
+		dispatchToken := ""
+		var consumedRec *aoDispatchRecord
+		if p.TaskID != "" && d.orchestrator != nil {
+			epoch := p.Epoch
+			if epoch == 0 {
+				epoch = runEpoch
+			}
+			if epoch == 0 {
+				epoch = d.orchestrator.LastDispatchedEpoch() + 1
+			}
+			cur, ok := d.orchestrator.TaskState(p.TaskID)
+			if !ok || cur == orchestration.TaskPending || cur == orchestration.TaskBlocked {
+				if err := d.orchestrator.MarkTaskStatus(p.TaskID, contracts.TaskReady); err != nil {
+					if d.ptyMux != nil {
+						_ = d.ptyMux.BeginTermination(ptyID, rec.IncarnationID)
+					}
+					return nil, err
+				}
+			}
+			explicitTok := firstNonEmpty(p.DispatchToken, p.Dispatch)
+			if explicitTok != "" {
+				if err := d.orchestrator.ConsumeToken(explicitTok); err != nil {
+					if d.ptyMux != nil {
+						_ = d.ptyMux.BeginTermination(ptyID, rec.IncarnationID)
+					}
+					return nil, err
+				}
+				dispatchToken = explicitTok
+			} else {
+				tok, err := d.orchestrator.IssueToken(p.TaskID, epoch)
+				if err != nil {
+					if d.ptyMux != nil {
+						_ = d.ptyMux.BeginTermination(ptyID, rec.IncarnationID)
+					}
+					return nil, err
+				}
+				if err := d.orchestrator.ConsumeToken(tok.Token); err != nil {
+					if d.ptyMux != nil {
+						_ = d.ptyMux.BeginTermination(ptyID, rec.IncarnationID)
+					}
+					return nil, err
+				}
+				dispatchToken = tok.Token
+			}
+			consumedRec = &aoDispatchRecord{
+				Token:     dispatchToken,
+				TaskID:    p.TaskID,
+				Epoch:     epoch,
+				Consumed:  true,
+				CreatedAt: nowISO(),
+			}
+		}
+
 		st.mu.Lock()
 		ts := nowISO()
+		if consumedRec != nil {
+			st.orch.Dispatches[consumedRec.Token] = consumedRec
+			if t := st.orch.Tasks[p.TaskID]; t != nil {
+				t.Status = string(contracts.TaskDispatched)
+				t.UpdatedAt = ts
+			} else {
+				st.orch.Tasks[p.TaskID] = &aoOrchTask{
+					ID:        p.TaskID,
+					RunID:     runID,
+					Title:     p.TaskID,
+					Status:    string(contracts.TaskDispatched),
+					CreatedAt: ts,
+					UpdatedAt: ts,
+				}
+			}
+		}
 		w := aoOrchWorker{
-			ID:            wid,
-			RunID:         firstNonEmpty(p.RunID, st.orch.CurrentRunID),
-			TaskID:        p.TaskID,
-			SessionID:     p.SessionID,
-			Agent:         rec.ProviderID,
-			PTYID:         ptyID,
-			IncarnationID: rec.IncarnationID,
-			Status:        "running",
-			Meta:          p.Meta,
-			CreatedAt:     ts,
-			UpdatedAt:     ts,
+			ID:              wid,
+			Name:            p.Name,
+			RunID:           runID,
+			TaskID:          p.TaskID,
+			DispatchToken:   dispatchToken,
+			SessionID:       p.SessionID,
+			WorktreeID:      wtID,
+			From:            p.From,
+			On:              p.On,
+			CWD:             p.CWD,
+			Shell:           p.Shell,
+			Command:         p.Command,
+			Agent:           rec.ProviderID,
+			Model:           p.Model,
+			PTYID:           ptyID,
+			IncarnationID:   rec.IncarnationID,
+			UsedRealPTY:     rec.UsedRealPTY,
+			HookEnvInjected: rec.HookEnvInjected,
+			Status:          "running",
+			Meta:            p.Meta,
+			CreatedAt:       ts,
+			UpdatedAt:       ts,
 		}
 		cp := w
 		st.orch.Workers[wid] = &cp
@@ -5454,12 +6917,12 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		return w, nil
 	})
 
-	stopWorker := func(ctx context.Context, wid, targetStatus string) (aoOrchWorker, error) {
+	stopWorker := func(ctx context.Context, ref, targetStatus string) (aoOrchWorker, error) {
 		st.mu.Lock()
-		w := st.orch.Workers[wid]
+		w := findWorkerLocked(ref)
 		if w == nil {
 			st.mu.Unlock()
-			return aoOrchWorker{}, fmt.Errorf("%w: worker %q not found", contracts.ErrInvalidState, wid)
+			return aoOrchWorker{}, fmt.Errorf("%w: worker %q not found", contracts.ErrInvalidState, ref)
 		}
 		w.Status = targetStatus
 		w.UpdatedAt = nowISO()
@@ -5483,28 +6946,31 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 
 	r.Register("orchestration.workerStop", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Dispatch string `json:"dispatch"`
 			ID       string `json:"id"`
 			WorkerID string `json:"workerId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return stopWorker(ctx, firstNonEmpty(p.WorkerID, p.ID), "stopped")
+		return stopWorker(ctx, firstNonEmpty(p.WorkerID, p.ID, p.Dispatch), "stopped")
 	})
 
 	r.Register("orchestration.workerAbandon", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Dispatch string `json:"dispatch"`
 			ID       string `json:"id"`
 			WorkerID string `json:"workerId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return stopWorker(ctx, firstNonEmpty(p.WorkerID, p.ID), "abandoned")
+		return stopWorker(ctx, firstNonEmpty(p.WorkerID, p.ID, p.Dispatch), "abandoned")
 	})
 
 	r.Register("orchestration.workerList", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Run       string `json:"run"`
 			RunID     string `json:"runId"`
 			SessionID string `json:"sessionId"`
 			Status    string `json:"status"`
@@ -5512,10 +6978,11 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		targetRun := firstNonEmpty(p.RunID, p.Run)
 		st.mu.Lock()
 		out := make([]aoOrchWorker, 0, len(st.orch.Workers))
 		for _, w := range st.orch.Workers {
-			if p.RunID != "" && w.RunID != p.RunID {
+			if targetRun != "" && w.RunID != targetRun {
 				continue
 			}
 			if p.SessionID != "" && w.SessionID != p.SessionID {
@@ -5533,44 +7000,55 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 
 	r.Register("orchestration.workerShow", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Dispatch string `json:"dispatch"`
 			ID       string `json:"id"`
 			WorkerID string `json:"workerId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wid := firstNonEmpty(p.WorkerID, p.ID)
+		ref := firstNonEmpty(p.WorkerID, p.ID, p.Dispatch)
 		st.mu.Lock()
-		w := st.orch.Workers[wid]
+		w := findWorkerLocked(ref)
+		var cp aoOrchWorker
+		if w != nil {
+			cp = *w
+		}
 		st.mu.Unlock()
 		if w == nil {
-			return nil, fmt.Errorf("%w: worker %q not found", contracts.ErrInvalidState, wid)
+			return nil, fmt.Errorf("%w: worker %q not found", contracts.ErrInvalidState, ref)
 		}
-		return *w, nil
+		return cp, nil
 	})
 
 	r.Register("orchestration.workerRead", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID       string `json:"id"`
-			WorkerID string `json:"workerId"`
-			AfterSeq uint64 `json:"afterSeq"`
+			Dispatch  string `json:"dispatch"`
+			ID        string `json:"id"`
+			WorkerID  string `json:"workerId"`
+			AfterSeq  uint64 `json:"afterSeq"`
+			TimeoutMs int    `json:"timeoutMs"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wid := firstNonEmpty(p.WorkerID, p.ID)
+		ref := firstNonEmpty(p.WorkerID, p.ID, p.Dispatch)
 		st.mu.Lock()
-		w := st.orch.Workers[wid]
+		w := findWorkerLocked(ref)
 		if w == nil {
 			st.mu.Unlock()
-			return nil, fmt.Errorf("%w: worker %q not found", contracts.ErrInvalidState, wid)
+			return nil, fmt.Errorf("%w: worker %q not found", contracts.ErrInvalidState, ref)
 		}
 		cp := *w
 		st.mu.Unlock()
 		data := ""
 		seq := p.AfterSeq
 		if d.ptyMux != nil && cp.PTYID != "" {
-			rctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			timeout := 50 * time.Millisecond
+			if p.TimeoutMs > 0 {
+				timeout = time.Duration(min(p.TimeoutMs, aoMaxWaitMs)) * time.Millisecond
+			}
+			rctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			if frame, err := d.ptyMux.NextFrame(rctx, cp.PTYID, cp.IncarnationID, p.AfterSeq); err == nil {
 				data = string(frame.Data)

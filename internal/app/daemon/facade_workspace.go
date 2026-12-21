@@ -184,6 +184,11 @@ type wsSaveSession struct {
 	Buf           bytes.Buffer
 }
 
+type wsWatchEntry struct {
+	watcher *workfs.Watcher
+	cancel  context.CancelFunc
+}
+
 // workspaceDomainState holds mutex-guarded auxiliary state for the 13 workspace,
 // git, files, repo, and project RPC namespaces.
 // Lock discipline: ws.mu is a leaf lock — never held across disk, git, network,
@@ -201,13 +206,14 @@ type workspaceDomainState struct {
 	repoMeta         map[string]wsRepoMeta
 	wtSortOrder      []string
 	wtRetiredNames   []string
+	wtRepoPaths      map[string]string
 	cleanupRules     wsCleanupRules
 	cleanupReport    *wsCleanupReportJSON
 	markdownTabs     map[string]wsMarkdownTab
 	references       map[string]wsReference
 	autoNameJobs     map[string]wsAutoNameJob
 
-	watches       map[string]*workfs.Watcher
+	watches       map[string]wsWatchEntry
 	uploads       map[string]*wsUploadSession
 	saves         map[string]*wsSaveSession
 	clones        map[string]context.CancelFunc
@@ -228,10 +234,11 @@ func newWorkspaceDomainState(d *Daemon) *workspaceDomainState {
 		secretBindings:   make(map[string]map[string]wsSecretBinding),
 		sparsePresets:    make(map[string][]wsSparsePreset),
 		repoMeta:         make(map[string]wsRepoMeta),
+		wtRepoPaths:      make(map[string]string),
 		markdownTabs:     make(map[string]wsMarkdownTab),
 		references:       make(map[string]wsReference),
 		autoNameJobs:     make(map[string]wsAutoNameJob),
-		watches:          make(map[string]*workfs.Watcher),
+		watches:          make(map[string]wsWatchEntry),
 		uploads:          make(map[string]*wsUploadSession),
 		saves:            make(map[string]*wsSaveSession),
 		clones:           make(map[string]context.CancelFunc),
@@ -706,6 +713,220 @@ func wsFallbackSearch(ctx context.Context, opts workfs.SearchOptions) workfs.Sea
 	return res
 }
 
+func wsRejectFlagValue(name, val string) error {
+	if strings.HasPrefix(val, "-") {
+		return fmt.Errorf("%w: %s must not start with '-'", contracts.ErrInvalidParams, name)
+	}
+	if strings.ContainsRune(val, 0) {
+		return fmt.Errorf("%w: %s contains NUL byte", contracts.ErrInvalidParams, name)
+	}
+	return nil
+}
+
+// wsResolveGitDir resolves a repo or linked worktree's git directory, supporting
+// both standard `.git/` directories and linked worktree `.git` files (`gitdir: ...`).
+func wsResolveGitDir(dir string) (string, error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+	}
+	dotGit := filepath.Join(dir, ".git")
+	fi, err := os.Lstat(dotGit)
+	if err != nil {
+		return "", err
+	}
+	if fi.IsDir() {
+		return dotGit, nil
+	}
+	if fi.Mode().IsRegular() {
+		data, err := os.ReadFile(dotGit)
+		if err != nil {
+			return "", err
+		}
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if rest, ok := strings.CutPrefix(line, "gitdir:"); ok {
+				gd := strings.TrimSpace(rest)
+				if gd == "" {
+					return "", fmt.Errorf("%w: empty gitdir in %s", contracts.ErrInvalidState, dotGit)
+				}
+				if !filepath.IsAbs(gd) {
+					gd = filepath.Join(dir, gd)
+				}
+				return filepath.Clean(gd), nil
+			}
+		}
+		return "", fmt.Errorf("%w: invalid .git file at %s", contracts.ErrInvalidState, dotGit)
+	}
+	return "", fmt.Errorf("%w: unexpected .git entry type at %s", contracts.ErrInvalidState, dotGit)
+}
+
+func wsResolveGitCommonDir(dir string) (string, error) {
+	gitDir, err := wsResolveGitDir(dir)
+	if err != nil {
+		return "", err
+	}
+	if data, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		cd := strings.TrimSpace(string(data))
+		if cd != "" {
+			if !filepath.IsAbs(cd) {
+				cd = filepath.Join(gitDir, cd)
+			}
+			return filepath.Clean(cd), nil
+		}
+	}
+	return gitDir, nil
+}
+
+func wsRepoRootFromWorktree(wtPath string) string {
+	commonDir, err := wsResolveGitCommonDir(wtPath)
+	if err != nil {
+		return ""
+	}
+	if filepath.Base(commonDir) == ".git" {
+		return filepath.Dir(commonDir)
+	}
+	return commonDir
+}
+
+func wsIsGitRepoRoot(ctx context.Context, dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() {
+		return false
+	}
+	if wsFileExists(filepath.Join(dir, ".git")) {
+		return true
+	}
+	out, err := wsRunGit(ctx, dir, true, "rev-parse", "--is-bare-repository")
+	return err == nil && strings.TrimSpace(out) == "true"
+}
+
+func wsIsRegisteredGitWorktree(ctx context.Context, repoPath, wtPath string) bool {
+	out, err := wsRunGit(ctx, repoPath, true, "worktree", "list", "--porcelain")
+	if err != nil {
+		return false
+	}
+	target := normalizeWorktreePath(wtPath)
+	for _, line := range strings.Split(out, "\n") {
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "worktree "); ok {
+			if normalizeWorktreePath(strings.TrimSpace(rest)) == target {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func wsBranchExists(ctx context.Context, repoPath, branch string) bool {
+	if branch == "" || strings.HasPrefix(branch, "-") {
+		return false
+	}
+	_, err := wsRunGit(ctx, repoPath, true, "show-ref", "--verify", "--quiet", "--", "refs/heads/"+branch)
+	return err == nil
+}
+
+func (d *Daemon) wsResolveWorktreeID(ctx context.Context, idOrPath string) string {
+	if idOrPath == "" {
+		return ""
+	}
+	if d.worktrees != nil {
+		if _, err := d.worktrees.Get(idOrPath); err == nil {
+			return idOrPath
+		}
+	}
+	if d.store != nil {
+		if rows, err := d.store.ListWorktrees(ctx, ""); err == nil {
+			norm := normalizeWorktreePath(idOrPath)
+			for _, row := range rows {
+				if row.ID == idOrPath {
+					return row.ID
+				}
+				if row.Path != "" && normalizeWorktreePath(row.Path) == norm {
+					return row.ID
+				}
+			}
+		}
+	}
+	return idOrPath
+}
+
+func (d *Daemon) wsResolveWorktreeOrDir(ctx context.Context, direct, worktreeRef, missingErr string) (string, error) {
+	if direct != "" {
+		return direct, nil
+	}
+	ref := strings.TrimSpace(worktreeRef)
+	if ref == "" {
+		return "", fmt.Errorf("%w: %s", contracts.ErrInvalidParams, missingErr)
+	}
+	if d.worktrees != nil {
+		if rec, err := d.worktrees.Get(ref); err == nil && rec.Path != "" {
+			return rec.Path, nil
+		}
+	}
+	if d.store != nil {
+		if rows, err := d.store.ListWorktrees(ctx, ""); err == nil {
+			normRef := normalizeWorktreePath(ref)
+			for _, row := range rows {
+				if row.ID == ref && row.Path != "" {
+					return row.Path, nil
+				}
+				if row.Path != "" && normalizeWorktreePath(row.Path) == normRef {
+					return row.Path, nil
+				}
+			}
+		}
+	}
+	if fi, err := os.Stat(ref); err == nil && fi.IsDir() {
+		return ref, nil
+	}
+	return "", fmt.Errorf("%w: unknown worktree %q", contracts.ErrInvalidParams, ref)
+}
+
+func (d *Daemon) wsResolveRepoPathForWorktree(ctx context.Context, ws *workspaceDomainState, wtID, wtPath string) string {
+	if d.store != nil && wtID != "" {
+		if rows, err := d.store.ListWorktrees(ctx, ""); err == nil {
+			for _, row := range rows {
+				if row.ID == wtID && row.RepoID != "" && row.RepoID != defaultRepoID {
+					if repo, ok, err := d.store.GetRepo(ctx, row.RepoID); err == nil && ok && repo.Path != "" && repo.Path != "." {
+						return repo.Path
+					}
+				}
+			}
+		}
+	}
+	if wtPath != "" {
+		if rp := wsRepoRootFromWorktree(wtPath); rp != "" {
+			return rp
+		}
+	}
+	ws.mu.Lock()
+	rp := ws.wtRepoPaths[wtID]
+	ws.mu.Unlock()
+	return rp
+}
+
+func (d *Daemon) wsFindRepoIDByPath(ctx context.Context, repoPath string) string {
+	if d.store == nil || repoPath == "" {
+		return ""
+	}
+	norm := normalizeWorktreePath(repoPath)
+	repos, err := d.store.ListRepos(ctx)
+	if err != nil {
+		return ""
+	}
+	for _, repo := range repos {
+		if repo.ID == "" || repo.ID == defaultRepoID || repo.Path == "" || repo.Path == "." {
+			continue
+		}
+		if normalizeWorktreePath(repo.Path) == norm {
+			return repo.ID
+		}
+	}
+	return ""
+}
+
 func wsArtifactDir(d *Daemon) string {
 	return filepath.Join(d.cfg.DataRoot, "terminal-artifacts")
 }
@@ -714,6 +935,50 @@ func wsArtifactDir(d *Daemon) string {
 // 13 workspace, git, files, repo, and project namespaces in contracts.RPCMethods.
 func (d *Daemon) registerWorkspaceDomainFacades(r *rpc.Router) {
 	ws := newWorkspaceDomainState(d)
+	d.AddCleanup(func() {
+		ws.mu.Lock()
+		watches := ws.watches
+		ws.watches = make(map[string]wsWatchEntry)
+		ws.saves = make(map[string]*wsSaveSession)
+		uploads := ws.uploads
+		ws.uploads = make(map[string]*wsUploadSession)
+		clones := ws.clones
+		ws.clones = make(map[string]context.CancelFunc)
+		gitCancels := ws.gitGenCancels
+		ws.gitGenCancels = make(map[string]context.CancelFunc)
+		spaceCancels := ws.spaceCancels
+		ws.spaceCancels = make(map[string]context.CancelFunc)
+		ws.mu.Unlock()
+
+		for _, entry := range watches {
+			if entry.cancel != nil {
+				entry.cancel()
+			}
+			if entry.watcher != nil {
+				_ = entry.watcher.Close()
+			}
+		}
+		for _, cancel := range clones {
+			if cancel != nil {
+				cancel()
+			}
+		}
+		for _, cancel := range gitCancels {
+			if cancel != nil {
+				cancel()
+			}
+		}
+		for _, cancel := range spaceCancels {
+			if cancel != nil {
+				cancel()
+			}
+		}
+		for _, up := range uploads {
+			if up != nil && up.TempPath != "" {
+				_ = os.Remove(up.TempPath)
+			}
+		}
+	})
 	d.registerWorktreeDomain(r, ws)
 	d.registerGitDomain(r, ws)
 	d.registerFilesDomain(r, ws)
@@ -763,53 +1028,200 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 
 	r.Register("worktree.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID     string `json:"id"`
-			Path   string `json:"path"`
-			Branch string `json:"branch"`
+			ID                 string `json:"id"`
+			Path               string `json:"path"`
+			Branch             string `json:"branch"`
+			RepoID             string `json:"repoId"`
+			Repo               string `json:"repo"`
+			RepoPath           string `json:"repoPath"`
+			Name               string `json:"name"`
+			BaseBranch         string `json:"baseBranch"`
+			BranchNameOverride string `json:"branchNameOverride"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.ID == "" || p.Path == "" {
+		repoID := wsFirstNonEmpty(p.RepoID, p.Repo)
+		repoPath := p.RepoPath
+		if repoPath == "" && repoID != "" && d.store != nil {
+			if rec, ok, err := d.store.GetRepo(ctx, repoID); err == nil && ok && rec.Path != "" && rec.Path != "." {
+				repoPath = rec.Path
+			}
+		}
+		if repoPath == "" && p.Repo != "" && wsIsGitRepoRoot(ctx, p.Repo) {
+			repoPath = p.Repo
+			repoID = d.wsFindRepoIDByPath(ctx, repoPath)
+		}
+		if repoID == "" && repoPath != "" {
+			repoID = d.wsFindRepoIDByPath(ctx, repoPath)
+		}
+
+		branch := wsFirstNonEmpty(p.BranchNameOverride, p.Branch, p.Name)
+		if err := wsRejectFlagValue("branch", branch); err != nil {
+			return nil, err
+		}
+		if err := wsRejectFlagValue("baseBranch", p.BaseBranch); err != nil {
+			return nil, err
+		}
+
+		id := wsFirstNonEmpty(p.ID)
+		if id == "" && p.Name != "" {
+			id = wsSlugify(p.Name)
+		}
+		wtPath := p.Path
+		if wtPath == "" && repoPath != "" && id != "" {
+			wtPath = filepath.Join(d.cfg.DataRoot, "worktrees", wsSlugify(id))
+		}
+		if id == "" || wtPath == "" {
 			return nil, fmt.Errorf("%w: id and path are required", contracts.ErrInvalidParams)
 		}
-		return d.worktrees.Create(ctx, p.ID, p.Path, p.Branch)
+
+		if d.wtStore != nil && repoID != "" {
+			d.wtStore.SetRepoID(id, repoID)
+		}
+		if _, err := d.worktrees.Create(ctx, id, wtPath, branch); err != nil {
+			return nil, err
+		}
+
+		if repoPath != "" && wsIsGitRepoRoot(ctx, repoPath) {
+			absPath, err := filepath.Abs(wtPath)
+			if err != nil {
+				_, _ = d.worktrees.FailCreate(ctx, id)
+				return nil, err
+			}
+			if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+				_, _ = d.worktrees.FailCreate(ctx, id)
+				return nil, err
+			}
+			var args []string
+			switch {
+			case branch == "":
+				args = []string{"worktree", "add", "--detach", absPath}
+				if p.BaseBranch != "" {
+					args = append(args, p.BaseBranch)
+				}
+			case wsBranchExists(ctx, repoPath, branch):
+				args = []string{"worktree", "add", absPath, branch}
+			default:
+				args = []string{"worktree", "add", "-b", branch, absPath}
+				if p.BaseBranch != "" {
+					args = append(args, p.BaseBranch)
+				}
+			}
+			if _, err := d.wsRunGitMutation(ctx, repoPath, args...); err != nil {
+				_, _ = d.worktrees.FailCreate(ctx, id)
+				return nil, err
+			}
+			ws.mu.Lock()
+			ws.wtRepoPaths[id] = repoPath
+			ws.mu.Unlock()
+		}
+
+		if d.wtStore != nil && repoID != "" {
+			d.wtStore.SetRepoID(id, repoID)
+		}
+		rec, err := d.worktrees.FinishCreate(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		return rec, nil
 	})
 
 	r.Register("worktree.archive", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			ID       string `json:"id"`
+			Worktree string `json:"worktree"`
 			BranchID uint64 `json:"branchId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.ID == "" {
+		id := d.wsResolveWorktreeID(ctx, wsFirstNonEmpty(p.ID, p.Worktree))
+		if id == "" {
 			return nil, fmt.Errorf("%w: id is required", contracts.ErrInvalidParams)
 		}
 		if p.BranchID == 0 {
 			p.BranchID = 1
 		}
-		return d.worktrees.ArchiveCheckout(ctx, p.ID, p.BranchID)
+		prevRec, _ := d.worktrees.Get(id)
+		repoPath := d.wsResolveRepoPathForWorktree(ctx, ws, id, prevRec.Path)
+		archived, err := d.worktrees.ArchiveCheckout(ctx, id, p.BranchID)
+		if err != nil {
+			return nil, err
+		}
+		if repoPath != "" && wsIsGitRepoRoot(ctx, repoPath) && prevRec.Path != "" &&
+			normalizeWorktreePath(prevRec.Path) != normalizeWorktreePath(repoPath) &&
+			wsFileExists(prevRec.Path) && wsIsRegisteredGitWorktree(ctx, repoPath, prevRec.Path) {
+			absPath, err := filepath.Abs(prevRec.Path)
+			if err != nil {
+				_, _ = d.worktrees.RestoreArchived(ctx, id, prevRec.Path)
+				return nil, err
+			}
+			if _, err := d.wsRunGitMutation(ctx, repoPath, "worktree", "remove", absPath); err != nil {
+				_, _ = d.worktrees.RestoreArchived(ctx, id, prevRec.Path)
+				return nil, err
+			}
+			ws.mu.Lock()
+			ws.wtRepoPaths[id] = repoPath
+			ws.mu.Unlock()
+		}
+		return archived, nil
 	})
 
 	r.Register("worktree.restore", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID   string `json:"id"`
-			Path string `json:"path"`
+			ID       string `json:"id"`
+			Worktree string `json:"worktree"`
+			Path     string `json:"path"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.ID == "" {
+		id := d.wsResolveWorktreeID(ctx, wsFirstNonEmpty(p.ID, p.Worktree))
+		if id == "" {
 			return nil, fmt.Errorf("%w: id is required", contracts.ErrInvalidParams)
 		}
-		return d.worktrees.RestoreArchived(ctx, p.ID, p.Path)
+		prevRec, err := d.worktrees.Get(id)
+		if err != nil {
+			return nil, err
+		}
+		if prevRec.Status != contracts.WorktreeArchivedCheckout {
+			return d.worktrees.RestoreArchived(ctx, id, p.Path)
+		}
+		restorePath := wsFirstNonEmpty(p.Path, prevRec.Path)
+		branch := wsFirstNonEmpty(prevRec.ArchivedBranch, prevRec.Branch)
+		if err := wsRejectFlagValue("branch", branch); err != nil {
+			return nil, err
+		}
+		repoPath := d.wsResolveRepoPathForWorktree(ctx, ws, id, prevRec.Path)
+		if repoPath != "" && wsIsGitRepoRoot(ctx, repoPath) && restorePath != "" && !wsFileExists(restorePath) {
+			absPath, err := filepath.Abs(restorePath)
+			if err != nil {
+				return nil, err
+			}
+			if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+				return nil, err
+			}
+			var args []string
+			switch {
+			case branch == "":
+				args = []string{"worktree", "add", "--detach", absPath}
+			case wsBranchExists(ctx, repoPath, branch):
+				args = []string{"worktree", "add", absPath, branch}
+			default:
+				args = []string{"worktree", "add", "-b", branch, absPath}
+			}
+			if _, err := d.wsRunGitMutation(ctx, repoPath, args...); err != nil {
+				return nil, err
+			}
+		}
+		return d.worktrees.RestoreArchived(ctx, id, restorePath)
 	})
 
 	r.Register("worktree.rm", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			ID               string `json:"id"`
+			Worktree         string `json:"worktree"`
 			DeleteBranch     bool   `json:"deleteBranch"`
 			Force            bool   `json:"force"`
 			AllowHookFailure bool   `json:"allowHookFailure"`
@@ -817,11 +1229,16 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.ID == "" {
+		id := d.wsResolveWorktreeID(ctx, wsFirstNonEmpty(p.ID, p.Worktree))
+		if id == "" {
 			return nil, fmt.Errorf("%w: id is required", contracts.ErrInvalidParams)
 		}
+		prevRec, _ := d.worktrees.Get(id)
+		repoPath := d.wsResolveRepoPathForWorktree(ctx, ws, id, prevRec.Path)
+		branch := prevRec.Branch
+
 		rec, err := d.worktrees.RequestDelete(ctx, contracts.WorktreeDeleteRequest{
-			WorktreeID:       p.ID,
+			WorktreeID:       id,
 			DeleteBranch:     p.DeleteBranch,
 			Force:            p.Force,
 			AllowHookFailure: p.AllowHookFailure,
@@ -829,15 +1246,62 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		if err != nil {
 			return nil, err
 		}
+
+		var branchErr error
+		if rec.Status == contracts.WorktreeDraining &&
+			rec.LivePtys == 0 && rec.LiveBrowsers == 0 && rec.StructuredSessionsLive == 0 {
+			if repoPath != "" && wsIsGitRepoRoot(ctx, repoPath) && rec.Path != "" &&
+				normalizeWorktreePath(rec.Path) != normalizeWorktreePath(repoPath) &&
+				wsFileExists(rec.Path) && wsIsRegisteredGitWorktree(ctx, repoPath, rec.Path) {
+				absPath, err := filepath.Abs(rec.Path)
+				if err != nil {
+					_ = d.worktrees.FinalizeDeleteFail(ctx, id)
+					return nil, err
+				}
+				args := []string{"worktree", "remove"}
+				if p.Force {
+					args = append(args, "--force")
+				}
+				args = append(args, absPath)
+				if _, err := d.wsRunGitMutation(ctx, repoPath, args...); err != nil {
+					_ = d.worktrees.FinalizeDeleteFail(ctx, id)
+					return nil, err
+				}
+				if p.DeleteBranch && branch != "" {
+					if err := wsRejectFlagValue("branch", branch); err != nil {
+						branchErr = err
+					} else {
+						delFlag := "-d"
+						if p.Force {
+							delFlag = "-D"
+						}
+						if _, err := d.wsRunGitMutation(ctx, repoPath, "branch", delFlag, "--", branch); err != nil {
+							branchErr = err
+						}
+					}
+				}
+			}
+			if err := d.worktrees.FinalizeDelete(ctx, id, true); err != nil {
+				return nil, err
+			}
+			if updated, err := d.worktrees.Get(id); err == nil {
+				rec = updated
+			}
+		}
+
 		ws.ensureLoaded(ctx)
 		ws.mu.Lock()
-		ws.wtRetiredNames = append(ws.wtRetiredNames, p.ID)
+		delete(ws.wtRepoPaths, id)
+		ws.wtRetiredNames = append(ws.wtRetiredNames, id)
 		if len(ws.wtRetiredNames) > 256 {
 			ws.wtRetiredNames = ws.wtRetiredNames[len(ws.wtRetiredNames)-256:]
 		}
 		retired := append([]string(nil), ws.wtRetiredNames...)
 		ws.mu.Unlock()
 		_ = ws.saveKV(ctx, wsKVWorktreeRetired, retired)
+		if branchErr != nil {
+			return nil, fmt.Errorf("worktree %q removed, but delete branch %q failed: %w", id, branch, branchErr)
+		}
 		return rec, nil
 	})
 
@@ -1307,13 +1771,10 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 	type wtPathParams struct {
 		WorktreePath string `json:"worktreePath"`
 		Path         string `json:"path"`
+		Worktree     string `json:"worktree"`
 	}
-	getPath := func(p wtPathParams) (string, error) {
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return "", fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
-		}
-		return wtPath, nil
+	getPath := func(ctx context.Context, p wtPathParams) (string, error) {
+		return d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
 	}
 
 	r.Register("git.status", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1321,14 +1782,18 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
 		cache := d.gitCacheFor(wtPath)
 		snap, err := cache.Scan(ctx, gitcache.PriorityInteractive, gitcache.NewExecGitRunner())
 		if err != nil {
-			return nil, err
+			if errors.Is(err, gitcache.ErrCacheAlreadyFresh) {
+				snap = cache.Snapshot()
+			} else {
+				return nil, err
+			}
 		}
 		var status, branch string
 		var gen, epoch uint64
@@ -1363,15 +1828,16 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			FilePath     string `json:"filePath"`
 			Staged       bool   `json:"staged"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		if p.FilePath != "" || p.Staged {
 			args := []string{"diff"}
@@ -1390,7 +1856,11 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		cache := d.gitCacheFor(wtPath)
 		snap, err := cache.Scan(ctx, gitcache.PriorityInteractive, gitcache.NewExecGitRunner())
 		if err != nil {
-			return nil, err
+			if errors.Is(err, gitcache.ErrCacheAlreadyFresh) {
+				snap = cache.Snapshot()
+			} else {
+				return nil, err
+			}
 		}
 		var diff, branch string
 		var gen, epoch uint64
@@ -1412,18 +1882,16 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"diff": diff, "branch": branch, "gen": gen, "catalogEpoch": epoch, "stale": stale}, nil
 	})
 
-	r.Register("git.mutationInFlight", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		var p struct {
-			WorktreePath string `json:"worktreePath"`
-		}
+	r.Register("git.mutationInFlight", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p wtPathParams
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		stats := d.gitScheduler.Stats()
 		inFlight := false
-		if p.WorktreePath != "" {
+		if wtPath, err := getPath(ctx, p); err == nil {
 			d.gitCachesMu.Lock()
-			c, ok := d.gitCaches[p.WorktreePath]
+			c, ok := d.gitCaches[normalizeWorktreePath(wtPath)]
 			d.gitCachesMu.Unlock()
 			if ok {
 				inFlight = c.Snapshot().State.MutationInFlight
@@ -1437,7 +1905,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -1465,7 +1933,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -1490,24 +1958,29 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Limit        int    `json:"limit"`
 			Ref          string `json:"ref"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		limit := p.Limit
 		if limit <= 0 || limit > 500 {
 			limit = 50
 		}
 		args := []string{"log", fmt.Sprintf("-n%d", limit), "--pretty=format:%H%x1f%h%x1f%an%x1f%aI%x1f%s"}
-		if p.Ref != "" && !strings.HasPrefix(p.Ref, "-") {
+		if p.Ref != "" {
+			if err := wsRejectFlagValue("ref", p.Ref); err != nil {
+				return nil, err
+			}
 			args = append(args, p.Ref)
 		}
+		args = append(args, "--")
 		out, err := wsRunGit(ctx, wtPath, true, args...)
 		if err != nil {
 			return nil, err
@@ -1535,13 +2008,14 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			FilePath     string `json:"filePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || p.FilePath == "" {
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and filePath are required")
+		if err != nil || p.FilePath == "" {
 			return nil, fmt.Errorf("%w: worktreePath and filePath are required", contracts.ErrInvalidParams)
 		}
 		out, err := wsRunGit(ctx, wtPath, true, "blame", "--line-porcelain", "--", p.FilePath)
@@ -1555,18 +2029,28 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Base         string `json:"base"`
 			Head         string `json:"head"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || p.Base == "" {
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and base are required")
+		if err != nil {
+			return nil, err
+		}
+		if p.Base == "" {
 			return nil, fmt.Errorf("%w: worktreePath and base are required", contracts.ErrInvalidParams)
 		}
 		head := wsFirstNonEmpty(p.Head, "HEAD")
-		out, err := wsRunGit(ctx, wtPath, true, "rev-list", "--left-right", "--count", p.Base+"..."+head)
+		if err := wsRejectFlagValue("base", p.Base); err != nil {
+			return nil, err
+		}
+		if err := wsRejectFlagValue("head", head); err != nil {
+			return nil, err
+		}
+		out, err := wsRunGit(ctx, wtPath, true, "rev-list", "--left-right", "--count", p.Base+"..."+head, "--")
 		if err != nil {
 			return nil, err
 		}
@@ -1583,18 +2067,28 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Base         string `json:"base"`
 			Head         string `json:"head"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || p.Base == "" {
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and base are required")
+		if err != nil {
+			return nil, err
+		}
+		if p.Base == "" {
 			return nil, fmt.Errorf("%w: worktreePath and base are required", contracts.ErrInvalidParams)
 		}
 		head := wsFirstNonEmpty(p.Head, "HEAD")
-		out, err := wsRunGit(ctx, wtPath, true, "diff", p.Base+"..."+head)
+		if err := wsRejectFlagValue("base", p.Base); err != nil {
+			return nil, err
+		}
+		if err := wsRejectFlagValue("head", head); err != nil {
+			return nil, err
+		}
+		out, err := wsRunGit(ctx, wtPath, true, "diff", p.Base+"..."+head, "--")
 		if err != nil {
 			return nil, err
 		}
@@ -1605,17 +2099,27 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			From         string `json:"from"`
 			To           string `json:"to"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || p.From == "" || p.To == "" {
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath, from, and to are required")
+		if err != nil {
+			return nil, err
+		}
+		if p.From == "" || p.To == "" {
 			return nil, fmt.Errorf("%w: worktreePath, from, and to are required", contracts.ErrInvalidParams)
 		}
-		out, err := wsRunGit(ctx, wtPath, true, "diff", "--stat", p.From, p.To)
+		if err := wsRejectFlagValue("from", p.From); err != nil {
+			return nil, err
+		}
+		if err := wsRejectFlagValue("to", p.To); err != nil {
+			return nil, err
+		}
+		out, err := wsRunGit(ctx, wtPath, true, "diff", "--stat", p.From, p.To, "--")
 		if err != nil {
 			return nil, err
 		}
@@ -1626,18 +2130,22 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			SHA          string `json:"sha"`
 			Commit       string `json:"commit"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and sha are required")
+		if err != nil {
+			return nil, err
+		}
 		sha := wsFirstNonEmpty(p.SHA, p.Commit)
-		if wtPath == "" || sha == "" || strings.HasPrefix(sha, "-") {
+		if sha == "" || strings.HasPrefix(sha, "-") {
 			return nil, fmt.Errorf("%w: worktreePath and sha are required", contracts.ErrInvalidParams)
 		}
-		out, err := wsRunGit(ctx, wtPath, true, "show", "--patch", sha)
+		out, err := wsRunGit(ctx, wtPath, true, "show", "--patch", sha, "--")
 		if err != nil {
 			return nil, err
 		}
@@ -1648,14 +2156,15 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string   `json:"worktreePath"`
 			Path         string   `json:"path"`
+			Worktree     string   `json:"worktree"`
 			Paths        []string `json:"paths"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		ignored := make([]string, 0)
 		for _, target := range p.Paths {
@@ -1671,7 +2180,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -1688,11 +2197,17 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
-		gitDir := filepath.Join(wtPath, ".git")
+		gitDir, err := wsResolveGitDir(wtPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return map[string]any{"operation": "", "inProgress": false}, nil
+			}
+			return nil, err
+		}
 		op := ""
 		checks := []struct{ file, name string }{
 			{"MERGE_HEAD", "merge"},
@@ -1716,7 +2231,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -1732,7 +2247,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -1740,7 +2255,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err != nil {
 			return map[string]any{"hasUpstream": false, "ahead": 0, "behind": 0}, nil
 		}
-		cnt, _ := wsRunGit(ctx, wtPath, true, "rev-list", "--left-right", "--count", "@{u}...HEAD")
+		cnt, _ := wsRunGit(ctx, wtPath, true, "rev-list", "--left-right", "--count", "@{u}...HEAD", "--")
 		parts := strings.Fields(cnt)
 		behind, ahead := 0, 0
 		if len(parts) == 2 {
@@ -1759,17 +2274,21 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			BaseBranch   string `json:"baseBranch"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		base := wsFirstNonEmpty(p.BaseBranch, "main")
-		cnt, err := wsRunGit(ctx, wtPath, true, "rev-list", "--left-right", "--count", base+"...HEAD")
+		if err := wsRejectFlagValue("baseBranch", base); err != nil {
+			return nil, err
+		}
+		cnt, err := wsRunGit(ctx, wtPath, true, "rev-list", "--left-right", "--count", base+"...HEAD", "--")
 		if err != nil {
 			return map[string]any{"baseBranch": base, "synced": false, "ahead": 0, "behind": 0}, nil
 		}
@@ -1786,18 +2305,28 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			SHA          string `json:"sha"`
 			Remote       string `json:"remote"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || p.SHA == "" {
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and sha are required")
+		if err != nil {
+			return nil, err
+		}
+		if p.SHA == "" {
 			return nil, fmt.Errorf("%w: worktreePath and sha are required", contracts.ErrInvalidParams)
 		}
+		if err := wsRejectFlagValue("sha", p.SHA); err != nil {
+			return nil, err
+		}
 		remName := wsFirstNonEmpty(p.Remote, "origin")
-		rawURL, err := wsRunGit(ctx, wtPath, true, "remote", "get-url", remName)
+		if err := wsRejectFlagValue("remote", remName); err != nil {
+			return nil, err
+		}
+		rawURL, err := wsRunGit(ctx, wtPath, true, "remote", "get-url", "--", remName)
 		if err != nil {
 			return nil, err
 		}
@@ -1809,6 +2338,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			FilePath     string `json:"filePath"`
 			Ref          string `json:"ref"`
 			Remote       string `json:"remote"`
@@ -1816,16 +2346,25 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || p.FilePath == "" {
-			return nil, fmt.Errorf("%w: worktreePath and filePath are required", contracts.ErrInvalidParams)
-		}
-		remName := wsFirstNonEmpty(p.Remote, "origin")
-		rawURL, err := wsRunGit(ctx, wtPath, true, "remote", "get-url", remName)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and filePath are required")
 		if err != nil {
 			return nil, err
 		}
+		if p.FilePath == "" {
+			return nil, fmt.Errorf("%w: worktreePath and filePath are required", contracts.ErrInvalidParams)
+		}
+		remName := wsFirstNonEmpty(p.Remote, "origin")
+		if err := wsRejectFlagValue("remote", remName); err != nil {
+			return nil, err
+		}
 		ref := wsFirstNonEmpty(p.Ref, "HEAD")
+		if err := wsRejectFlagValue("ref", ref); err != nil {
+			return nil, err
+		}
+		rawURL, err := wsRunGit(ctx, wtPath, true, "remote", "get-url", "--", remName)
+		if err != nil {
+			return nil, err
+		}
 		base := wsGitRemoteToHTTPS(rawURL)
 		return map[string]any{"url": base + "/blob/" + ref + "/" + strings.TrimPrefix(filepath.ToSlash(p.FilePath), "/")}, nil
 	})
@@ -1835,15 +2374,16 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string   `json:"worktreePath"`
 			Path         string   `json:"path"`
+			Worktree     string   `json:"worktree"`
 			FilePath     string   `json:"filePath"`
 			Paths        []string `json:"paths"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		targets := p.Paths
 		if len(targets) == 0 && p.FilePath != "" {
@@ -1869,15 +2409,16 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string   `json:"worktreePath"`
 			Path         string   `json:"path"`
+			Worktree     string   `json:"worktree"`
 			FilePath     string   `json:"filePath"`
 			Paths        []string `json:"paths"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		targets := p.Paths
 		if len(targets) == 0 && p.FilePath != "" {
@@ -1900,18 +2441,22 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string   `json:"worktreePath"`
 			Path         string   `json:"path"`
+			Worktree     string   `json:"worktree"`
 			FilePath     string   `json:"filePath"`
 			Paths        []string `json:"paths"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and filePath/paths are required")
+		if err != nil {
+			return nil, err
+		}
 		targets := p.Paths
 		if len(targets) == 0 && p.FilePath != "" {
 			targets = []string{p.FilePath}
 		}
-		if wtPath == "" || len(targets) == 0 {
+		if len(targets) == 0 {
 			return nil, fmt.Errorf("%w: worktreePath and filePath/paths are required", contracts.ErrInvalidParams)
 		}
 		args := append([]string{"checkout", "--"}, targets...)
@@ -1927,14 +2472,18 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Message      string `json:"message"`
 			Amend        bool   `json:"amend"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || strings.TrimSpace(p.Message) == "" {
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and message are required")
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(p.Message) == "" {
 			return nil, fmt.Errorf("%w: worktreePath and message are required", contracts.ErrInvalidParams)
 		}
 		args := []string{"commit", "-m", p.Message}
@@ -1952,15 +2501,19 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Branch       string `json:"branch"`
 			Ref          string `json:"ref"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and branch are required")
+		if err != nil {
+			return nil, err
+		}
 		target := wsFirstNonEmpty(p.Branch, p.Ref)
-		if wtPath == "" || target == "" || strings.HasPrefix(target, "-") {
+		if target == "" || strings.HasPrefix(target, "-") {
 			return nil, fmt.Errorf("%w: worktreePath and branch are required", contracts.ErrInvalidParams)
 		}
 		out, err := d.wsRunGitMutation(ctx, wtPath, "checkout", target)
@@ -1976,6 +2529,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Branch       string `json:"branch"`
 			Name         string `json:"name"`
 			Base         string `json:"base"`
@@ -1984,9 +2538,12 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and branch name are required")
+		if err != nil {
+			return nil, err
+		}
 		name := wsFirstNonEmpty(p.Branch, p.Name)
-		if wtPath == "" || name == "" || strings.HasPrefix(name, "-") {
+		if name == "" || strings.HasPrefix(name, "-") {
 			return nil, fmt.Errorf("%w: worktreePath and branch name are required", contracts.ErrInvalidParams)
 		}
 		var args []string
@@ -1995,7 +2552,10 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		} else {
 			args = []string{"branch", name}
 		}
-		if p.Base != "" && !strings.HasPrefix(p.Base, "-") {
+		if p.Base != "" {
+			if err := wsRejectFlagValue("base", p.Base); err != nil {
+				return nil, err
+			}
 			args = append(args, p.Base)
 		}
 		out, err := d.wsRunGitMutation(ctx, wtPath, args...)
@@ -2010,7 +2570,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
@@ -2031,6 +2591,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Remote       string `json:"remote"`
 			Branch       string `json:"branch"`
 			SetUpstream  bool   `json:"setUpstream"`
@@ -2038,19 +2599,32 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		args := []string{"push"}
 		if p.SetUpstream {
 			args = append(args, "-u")
 		}
-		if p.Remote != "" && !strings.HasPrefix(p.Remote, "-") {
-			args = append(args, p.Remote)
+		if p.Remote != "" {
+			if err := wsRejectFlagValue("remote", p.Remote); err != nil {
+				return nil, err
+			}
 		}
-		if p.Branch != "" && !strings.HasPrefix(p.Branch, "-") {
-			args = append(args, p.Branch)
+		if p.Branch != "" {
+			if err := wsRejectFlagValue("branch", p.Branch); err != nil {
+				return nil, err
+			}
+		}
+		if p.Remote != "" || p.Branch != "" {
+			args = append(args, "--")
+			if p.Remote != "" {
+				args = append(args, p.Remote)
+			}
+			if p.Branch != "" {
+				args = append(args, p.Branch)
+			}
 		}
 		out, err := d.wsRunGitMutation(ctx, wtPath, args...)
 		if err != nil {
@@ -2080,15 +2654,19 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Base         string `json:"base"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
+		}
 		base := wsFirstNonEmpty(p.Base, "origin/main")
-		if wtPath == "" || strings.HasPrefix(base, "-") {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		if err := wsRejectFlagValue("base", base); err != nil {
+			return nil, err
 		}
 		out, err := d.wsRunGitMutation(ctx, wtPath, "rebase", "--autostash", base)
 		if err != nil {
@@ -2100,15 +2678,19 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Base         string `json:"base"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
+		}
 		base := wsFirstNonEmpty(p.Base, "main")
-		if wtPath == "" || strings.HasPrefix(base, "-") {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		if err := wsRejectFlagValue("base", base); err != nil {
+			return nil, err
 		}
 		out, err := d.wsRunGitMutation(ctx, wtPath, "rebase", base)
 		if err != nil {
@@ -2120,15 +2702,19 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Commit       string `json:"commit"`
 			SHA          string `json:"sha"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and commit are required")
+		if err != nil {
+			return nil, err
+		}
 		commit := wsFirstNonEmpty(p.Commit, p.SHA)
-		if wtPath == "" || commit == "" || strings.HasPrefix(commit, "-") {
+		if commit == "" || strings.HasPrefix(commit, "-") {
 			return nil, fmt.Errorf("%w: worktreePath and commit are required", contracts.ErrInvalidParams)
 		}
 		out, err := d.wsRunGitMutation(ctx, wtPath, "cherry-pick", commit)
@@ -2141,15 +2727,19 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			Commit       string `json:"commit"`
 			SHA          string `json:"sha"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and commit are required")
+		if err != nil {
+			return nil, err
+		}
 		commit := wsFirstNonEmpty(p.Commit, p.SHA)
-		if wtPath == "" || commit == "" || strings.HasPrefix(commit, "-") {
+		if commit == "" || strings.HasPrefix(commit, "-") {
 			return nil, fmt.Errorf("%w: worktreePath and commit are required", contracts.ErrInvalidParams)
 		}
 		out, err := d.wsRunGitMutation(ctx, wtPath, "revert", "--no-edit", commit)
@@ -2162,14 +2752,18 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			FilePath     string `json:"filePath"`
 			Strategy     string `json:"strategy"` // ours | theirs | mark
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || p.FilePath == "" {
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath and filePath are required")
+		if err != nil {
+			return nil, err
+		}
+		if p.FilePath == "" {
 			return nil, fmt.Errorf("%w: worktreePath and filePath are required", contracts.ErrInvalidParams)
 		}
 		switch p.Strategy {
@@ -2193,18 +2787,24 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath, err := getPath(p)
+		wtPath, err := getPath(ctx, p)
 		if err != nil {
 			return nil, err
 		}
-		gitDir := filepath.Join(wtPath, ".git")
+		gitDir, err := wsResolveGitDir(wtPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, fmt.Errorf("%w: no active git sequencer operation", contracts.ErrInvalidState)
+			}
+			return nil, err
+		}
 		var args []string
 		switch {
 		case wsFileExists(filepath.Join(gitDir, "CHERRY_PICK_HEAD")):
 			args = []string{"cherry-pick", flag}
 		case wsFileExists(filepath.Join(gitDir, "REVERT_HEAD")):
 			args = []string{"revert", flag}
-		case wsFileExists(filepath.Join(gitDir, "REBASE_HEAD")) || wsFileExists(filepath.Join(gitDir, "rebase-merge")):
+		case wsFileExists(filepath.Join(gitDir, "REBASE_HEAD")) || wsFileExists(filepath.Join(gitDir, "rebase-merge")) || wsFileExists(filepath.Join(gitDir, "rebase-apply")):
 			args = []string{"rebase", flag}
 		case wsFileExists(filepath.Join(gitDir, "MERGE_HEAD")):
 			if flag == "--abort" {
@@ -2232,17 +2832,21 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			BaseBranch   string `json:"baseBranch"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		base := wsFirstNonEmpty(p.BaseBranch, "main")
-		if wtPath == "" || strings.HasPrefix(base, "-") {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
-		out, err := d.wsRunGitMutation(ctx, wtPath, "fetch", "origin", base+":"+base)
+		base := wsFirstNonEmpty(p.BaseBranch, "main")
+		if err := wsRejectFlagValue("baseBranch", base); err != nil {
+			return nil, err
+		}
+		out, err := d.wsRunGitMutation(ctx, wtPath, "fetch", "--", "origin", base+":"+base)
 		if err != nil {
 			return nil, err
 		}
@@ -2252,17 +2856,30 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			BaseBranch   string `json:"baseBranch"`
 			TargetSHA    string `json:"targetSha"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" || p.BaseBranch == "" || p.TargetSHA == "" {
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath, baseBranch, and targetSha are required")
+		if err != nil {
+			return nil, err
+		}
+		if p.BaseBranch == "" || p.TargetSHA == "" {
 			return nil, fmt.Errorf("%w: worktreePath, baseBranch, and targetSha are required", contracts.ErrInvalidParams)
 		}
-		out, err := d.wsRunGitMutation(ctx, wtPath, "update-ref", "refs/heads/"+p.BaseBranch, p.TargetSHA)
+		if err := wsRejectFlagValue("baseBranch", p.BaseBranch); err != nil {
+			return nil, err
+		}
+		if err := wsRejectFlagValue("targetSha", p.TargetSHA); err != nil {
+			return nil, err
+		}
+		if strings.Contains(p.BaseBranch, "..") {
+			return nil, fmt.Errorf("%w: invalid baseBranch", contracts.ErrInvalidParams)
+		}
+		out, err := d.wsRunGitMutation(ctx, wtPath, "update-ref", "--", "refs/heads/"+p.BaseBranch, p.TargetSHA)
 		if err != nil {
 			return nil, err
 		}
@@ -2362,14 +2979,15 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			RequestID    string `json:"requestId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		stat, _ := wsRunGit(ctx, wtPath, true, "diff", "--cached", "--stat")
 		if strings.TrimSpace(stat) == "" {
@@ -2401,14 +3019,15 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			WorktreePath string `json:"worktreePath"`
 			Path         string `json:"path"`
+			Worktree     string `json:"worktree"`
 			RequestID    string `json:"requestId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		wtPath := wsFirstNonEmpty(p.WorktreePath, p.Path)
-		if wtPath == "" {
-			return nil, fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
+		wtPath, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.WorktreePath, p.Path), p.Worktree, "worktreePath is required")
+		if err != nil {
+			return nil, err
 		}
 		branch, _ := wsRunGit(ctx, wtPath, true, "branch", "--show-current")
 		title := strings.TrimSpace(branch)
@@ -2449,23 +3068,54 @@ func wsFileExists(p string) bool {
 // =============================================================================
 
 func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
-	readRel := func(root, relPath, path string) (string, string) {
-		return root, wsFirstNonEmpty(relPath, path)
+	readRel := func(ctx context.Context, root, worktreeRef, relPath, relativePath, path string) (string, string, error) {
+		resolvedRoot, err := d.wsResolveWorktreeOrDir(ctx, root, worktreeRef, "root or worktree is required")
+		if err != nil {
+			return "", "", err
+		}
+		return resolvedRoot, wsFirstNonEmpty(relativePath, relPath, path), nil
+	}
+	checkWriteLimit := func(n int) error {
+		if n > wsDefaultMaxWriteBytes {
+			return fmt.Errorf("%w: payload size %d exceeds max write size %d", contracts.ErrInvalidParams, n, wsDefaultMaxWriteBytes)
+		}
+		return nil
+	}
+	decodeBoundedBase64 := func(rawB64 string) ([]byte, error) {
+		maxEncoded := (wsDefaultMaxWriteBytes*4)/3 + 4
+		if len(rawB64) > maxEncoded {
+			return nil, fmt.Errorf("%w: encoded payload exceeds max write size %d", contracts.ErrInvalidParams, wsDefaultMaxWriteBytes)
+		}
+		raw, err := base64.StdEncoding.DecodeString(rawB64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid base64: %v", contracts.ErrInvalidParams, err)
+		}
+		if err := checkWriteLimit(len(raw)); err != nil {
+			return nil, err
+		}
+		return raw, nil
 	}
 
-	r.Register("files.read", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.read", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
-			Limit   int64  `json:"limit"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
+			Limit        int64  `json:"limit"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		if p.Limit <= 0 {
 			p.Limit = wsDefaultMaxReadBytes
+		} else if p.Limit > wsDefaultMaxWriteBytes {
+			return nil, fmt.Errorf("%w: limit %d exceeds max read size %d", contracts.ErrInvalidParams, p.Limit, wsDefaultMaxWriteBytes)
 		}
 		data, info, err := workfs.ReadRegularFileBounded(root, rel, p.Limit)
 		if err != nil {
@@ -2474,18 +3124,23 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"content": string(data), "size": info.Size()}, nil
 	})
 
-	readChunkHandler := func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	readChunkHandler := func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root     string `json:"root"`
-			Path     string `json:"path"`
-			RelPath  string `json:"relPath"`
-			Offset   int64  `json:"offset"`
-			MaxBytes int    `json:"maxBytes"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
+			Offset       int64  `json:"offset"`
+			MaxBytes     int    `json:"maxBytes"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		chunk, err := workfs.ReadFileChunk(root, rel, p.Offset, p.MaxBytes)
 		if err != nil {
 			return nil, err
@@ -2505,17 +3160,22 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 	r.Register("files.readChunk", readChunkHandler)
 	r.Register("files.readDocPreviewChunk", readChunkHandler)
 
-	readPreviewHandler := func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	readPreviewHandler := func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root     string `json:"root"`
-			Path     string `json:"path"`
-			RelPath  string `json:"relPath"`
-			MaxBytes int    `json:"maxBytes"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
+			MaxBytes     int    `json:"maxBytes"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		if p.MaxBytes <= 0 || p.MaxBytes > 256*1024 {
 			p.MaxBytes = 64 * 1024
 		}
@@ -2534,16 +3194,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 	r.Register("files.readPreview", readPreviewHandler)
 	r.Register("files.readDocPreview", readPreviewHandler)
 
-	r.Register("files.readChatImage", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.readChatImage", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		data, info, err := workfs.ReadRegularFileBounded(root, rel, wsDefaultMaxWriteBytes)
 		if err != nil {
 			return nil, err
@@ -2555,16 +3220,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		}, nil
 	})
 
-	r.Register("files.stat", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.stat", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		safe, err := workfs.ResolveSafePath(root, rel)
 		if err != nil {
 			return nil, err
@@ -2581,16 +3251,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		}, nil
 	})
 
-	listDirHandler := func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	listDirHandler := func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		safe, err := wsResolveDir(root, rel)
 		if err != nil {
 			return nil, err
@@ -2640,15 +3315,20 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"path": clean, "parent": filepath.Dir(clean), "entries": out}, nil
 	})
 
-	r.Register("files.listAll", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.listAll", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root  string `json:"root"`
-			Limit int    `json:"limit"`
+			Root     string `json:"root"`
+			Worktree string `json:"worktree"`
+			Limit    int    `json:"limit"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		safeRoot, err := wsResolveDir(p.Root, "")
+		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
+		if err != nil {
+			return nil, err
+		}
+		safeRoot, err := wsResolveDir(root, "")
 		if err != nil {
 			return nil, err
 		}
@@ -2682,14 +3362,19 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"files": paths, "truncated": truncated}, nil
 	})
 
-	r.Register("files.listMarkdownDocuments", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.listMarkdownDocuments", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root string `json:"root"`
+			Root     string `json:"root"`
+			Worktree string `json:"worktree"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		safeRoot, err := wsResolveDir(p.Root, "")
+		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
+		if err != nil {
+			return nil, err
+		}
+		safeRoot, err := wsResolveDir(root, "")
 		if err != nil {
 			return nil, err
 		}
@@ -2715,17 +3400,25 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"documents": docs}, nil
 	})
 
-	r.Register("files.write", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.write", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
-			Content string `json:"content"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
+			Content      string `json:"content"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		if err := checkWriteLimit(len(p.Content)); err != nil {
+			return nil, err
+		}
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
 			return nil, err
@@ -2736,18 +3429,26 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"ok": true, "path": target, "bytesWritten": len(p.Content)}, nil
 	})
 
-	r.Register("files.writeIfUnchanged", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.writeIfUnchanged", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			Root            string `json:"root"`
+			Worktree        string `json:"worktree"`
 			Path            string `json:"path"`
 			RelPath         string `json:"relPath"`
+			RelativePath    string `json:"relativePath"`
 			Content         string `json:"content"`
 			ExpectedMtimeMs int64  `json:"expectedMtimeMs"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		if err := checkWriteLimit(len(p.Content)); err != nil {
+			return nil, err
+		}
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
 			return nil, err
@@ -2763,28 +3464,39 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"ok": true, "path": target}, nil
 	})
 
-	writeB64 := func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	writeB64 := func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
-			Data    string `json:"data"`
-			Base64  string `json:"base64"`
-			Append  bool   `json:"append"`
+			Root          string `json:"root"`
+			Worktree      string `json:"worktree"`
+			Path          string `json:"path"`
+			RelPath       string `json:"relPath"`
+			RelativePath  string `json:"relativePath"`
+			Data          string `json:"data"`
+			Base64        string `json:"base64"`
+			ContentBase64 string `json:"contentBase64"`
+			Append        bool   `json:"append"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
 			return nil, err
 		}
-		raw, err := base64.StdEncoding.DecodeString(wsFirstNonEmpty(p.Data, p.Base64))
+		raw, err := decodeBoundedBase64(wsFirstNonEmpty(p.ContentBase64, p.Base64, p.Data))
 		if err != nil {
-			return nil, fmt.Errorf("%w: invalid base64: %v", contracts.ErrInvalidParams, err)
+			return nil, err
 		}
 		if p.Append {
+			if info, statErr := os.Stat(target); statErr == nil {
+				if info.Size()+int64(len(raw)) > wsDefaultMaxWriteBytes {
+					return nil, fmt.Errorf("%w: appended file exceeds max write size %d", contracts.ErrInvalidParams, wsDefaultMaxWriteBytes)
+				}
+			}
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return nil, err
 			}
@@ -2807,17 +3519,25 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 	r.Register("files.writeBase64", writeB64)
 	r.Register("files.writeBase64Chunk", writeB64)
 
-	r.Register("files.createFile", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.createFile", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
-			Content string `json:"content"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
+			Content      string `json:"content"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		if err := checkWriteLimit(len(p.Content)); err != nil {
+			return nil, err
+		}
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
 			return nil, err
@@ -2840,16 +3560,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"ok": true, "path": target}, nil
 	})
 
-	r.Register("files.createDir", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.createDir", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
 			return nil, err
@@ -2860,16 +3585,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"ok": true, "path": target}, nil
 	})
 
-	r.Register("files.createDirNoClobber", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.createDirNoClobber", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
 			return nil, err
@@ -2880,17 +3610,22 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"ok": true, "path": target}, nil
 	})
 
-	r.Register("files.delete", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.delete", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root      string `json:"root"`
-			Path      string `json:"path"`
-			RelPath   string `json:"relPath"`
-			Recursive bool   `json:"recursive"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
+			Recursive    bool   `json:"recursive"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		safe, err := workfs.ResolveSafePath(root, rel)
 		if err != nil {
 			return nil, err
@@ -2906,20 +3641,29 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"ok": true, "path": safe}, nil
 	})
 
-	r.Register("files.rename", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.rename", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root string `json:"root"`
-			From string `json:"from"`
-			To   string `json:"to"`
+			Root            string `json:"root"`
+			Worktree        string `json:"worktree"`
+			From            string `json:"from"`
+			To              string `json:"to"`
+			OldRelativePath string `json:"oldRelativePath"`
+			NewRelativePath string `json:"newRelativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		src, err := workfs.ResolveSafePath(p.Root, p.From)
+		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
 		if err != nil {
 			return nil, err
 		}
-		dst, err := wsResolveSafeWritePath(p.Root, p.To)
+		from := wsFirstNonEmpty(p.OldRelativePath, p.From)
+		to := wsFirstNonEmpty(p.NewRelativePath, p.To)
+		src, err := workfs.ResolveSafePath(root, from)
+		if err != nil {
+			return nil, err
+		}
+		dst, err := wsResolveSafeWritePath(root, to)
 		if err != nil {
 			return nil, err
 		}
@@ -2932,20 +3676,29 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"ok": true, "from": src, "to": dst}, nil
 	})
 
-	r.Register("files.copy", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.copy", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root string `json:"root"`
-			From string `json:"from"`
-			To   string `json:"to"`
+			Root            string `json:"root"`
+			Worktree        string `json:"worktree"`
+			From            string `json:"from"`
+			To              string `json:"to"`
+			OldRelativePath string `json:"oldRelativePath"`
+			NewRelativePath string `json:"newRelativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		src, err := workfs.ResolveSafePath(p.Root, p.From)
+		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
 		if err != nil {
 			return nil, err
 		}
-		dst, err := wsResolveSafeWritePath(p.Root, p.To)
+		from := wsFirstNonEmpty(p.OldRelativePath, p.From)
+		to := wsFirstNonEmpty(p.NewRelativePath, p.To)
+		src, err := workfs.ResolveSafePath(root, from)
+		if err != nil {
+			return nil, err
+		}
+		dst, err := wsResolveSafeWritePath(root, to)
 		if err != nil {
 			return nil, err
 		}
@@ -2977,18 +3730,25 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"text": formatted, "changed": formatted != p.Text}, nil
 	})
 
-	pathsExistHandler := func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	pathsExistHandler := func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root  string   `json:"root"`
-			Paths []string `json:"paths"`
+			Root     string   `json:"root"`
+			Worktree string   `json:"worktree"`
+			Paths    []string `json:"paths"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		root := p.Root
+		if root == "" && p.Worktree != "" {
+			if resolved, err := d.wsResolveWorktreeOrDir(ctx, "", p.Worktree, ""); err == nil {
+				root = resolved
+			}
+		}
 		exists := make(map[string]bool, len(p.Paths))
 		for _, target := range p.Paths {
-			if p.Root != "" {
-				safe, err := workfs.ResolveSafePath(p.Root, target)
+			if root != "" {
+				safe, err := workfs.ResolveSafePath(root, target)
 				exists[target] = err == nil && wsFileExists(safe)
 			} else {
 				exists[target] = wsFileExists(target)
@@ -2999,16 +3759,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 	r.Register("files.pathsExist", pathsExistHandler)
 	r.Register("files.hostPathsExist", pathsExistHandler)
 
-	r.Register("files.open", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.open", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		safe, err := workfs.ResolveSafePath(root, rel)
 		if err != nil {
 			return nil, err
@@ -3022,14 +3787,19 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 
 	r.Register("files.openDiff", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		if _, err := workfs.ResolveSafePath(root, rel); err != nil {
 			return nil, err
 		}
@@ -3044,6 +3814,7 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		var p struct {
 			Root            string   `json:"root"`
 			RootPath        string   `json:"rootPath"`
+			Worktree        string   `json:"worktree"`
 			Query           string   `json:"query"`
 			CaseSensitive   bool     `json:"caseSensitive"`
 			WholeWord       bool     `json:"wholeWord"`
@@ -3055,8 +3826,11 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root := wsFirstNonEmpty(p.Root, p.RootPath)
-		if root == "" || p.Query == "" {
+		root, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.Root, p.RootPath), p.Worktree, "root and query are required")
+		if err != nil {
+			return nil, err
+		}
+		if p.Query == "" {
 			return nil, fmt.Errorf("%w: root and query are required", contracts.ErrInvalidParams)
 		}
 		opts := workfs.SearchOptions{
@@ -3084,16 +3858,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		}, nil
 	})
 
-	r.Register("files.searchPaths", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.searchPaths", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			Root       string `json:"root"`
+			Worktree   string `json:"worktree"`
 			Query      string `json:"query"`
 			MaxResults int    `json:"maxResults"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		safeRoot, err := wsResolveDir(p.Root, "")
+		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
+		if err != nil {
+			return nil, err
+		}
+		safeRoot, err := wsResolveDir(root, "")
 		if err != nil {
 			return nil, err
 		}
@@ -3129,10 +3908,11 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"paths": matches}, nil
 	})
 
-	r.Register("files.resolveTerminalPath", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.resolveTerminalPath", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root string `json:"root"`
-			Path string `json:"path"`
+			Root     string `json:"root"`
+			Worktree string `json:"worktree"`
+			Path     string `json:"path"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -3140,8 +3920,14 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if p.Path == "" {
 			return nil, fmt.Errorf("%w: path is required", contracts.ErrInvalidParams)
 		}
-		if p.Root != "" && !filepath.IsAbs(p.Path) {
-			safe, err := workfs.ResolveSafePath(p.Root, p.Path)
+		root := p.Root
+		if root == "" && p.Worktree != "" {
+			if resolved, err := d.wsResolveWorktreeOrDir(ctx, "", p.Worktree, ""); err == nil {
+				root = resolved
+			}
+		}
+		if root != "" && !filepath.IsAbs(p.Path) {
+			safe, err := workfs.ResolveSafePath(root, p.Path)
 			if err != nil {
 				return nil, err
 			}
@@ -3151,66 +3937,98 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"path": clean, "exists": wsFileExists(clean)}, nil
 	})
 
-	// Watch / Unwatch via fs.Watcher.
+	// Watch / Unwatch via fs.Watcher bound to daemon LiveContext.
 	r.Register("files.watch", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID   string `json:"id"`
-			Root string `json:"root"`
-			Path string `json:"path"`
+			ID             string `json:"id"`
+			SubscriptionID string `json:"subscriptionId"`
+			Root           string `json:"root"`
+			Path           string `json:"path"`
+			Worktree       string `json:"worktree"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root := wsFirstNonEmpty(p.Root, p.Path)
-		if root == "" {
-			return nil, fmt.Errorf("%w: root is required", contracts.ErrInvalidParams)
+		root, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.Root, p.Path), p.Worktree, "root is required")
+		if err != nil {
+			return nil, err
 		}
-		id := wsFirstNonEmpty(p.ID, wsNewID("watch"))
-		w := workfs.NewWatcher(workfs.WithWorktreeCache(d.gitCacheFor(root)))
-		if err := w.Watch(ctx, root); err != nil {
+		id := wsFirstNonEmpty(p.SubscriptionID, p.ID, wsNewID("watch"))
+		cache := d.gitCacheFor(root)
+		w := workfs.NewWatcher(
+			workfs.WithWorktreeCache(cache),
+			workfs.WithNotifyCallback(func(batch workfs.WatchBatch) {
+				if ev := d.getEvents(); ev != nil {
+					ev.Publish("files.changed", map[string]any{
+						"id":             id,
+						"subscriptionId": id,
+						"root":           batch.Root,
+						"paths":          batch.Paths,
+						"overflow":       batch.Overflow,
+						"timestamp":      batch.Timestamp.UTC().Format(time.RFC3339Nano),
+					})
+				}
+			}),
+		)
+		watchCtx, watchCancel := context.WithCancel(d.LiveContext())
+		if err := w.Watch(watchCtx, root); err != nil {
+			watchCancel()
 			return nil, err
 		}
 		ws.mu.Lock()
 		old := ws.watches[id]
-		ws.watches[id] = w
+		ws.watches[id] = wsWatchEntry{watcher: w, cancel: watchCancel}
 		ws.mu.Unlock()
-		if old != nil {
-			_ = old.Close()
+		if old.cancel != nil {
+			old.cancel()
 		}
-		return map[string]any{"ok": true, "id": id, "root": root}, nil
+		if old.watcher != nil {
+			_ = old.watcher.Close()
+		}
+		return map[string]any{"ok": true, "id": id, "subscriptionId": id, "root": root}, nil
 	})
 
 	r.Register("files.unwatch", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID string `json:"id"`
+			ID             string `json:"id"`
+			SubscriptionID string `json:"subscriptionId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		id := wsFirstNonEmpty(p.SubscriptionID, p.ID)
 		ws.mu.Lock()
-		w, ok := ws.watches[p.ID]
+		entry, ok := ws.watches[id]
 		if ok {
-			delete(ws.watches, p.ID)
+			delete(ws.watches, id)
 		}
 		ws.mu.Unlock()
-		if w != nil {
-			_ = w.Close()
+		if entry.cancel != nil {
+			entry.cancel()
 		}
-		return map[string]any{"ok": true, "id": p.ID, "removed": ok}, nil
+		if entry.watcher != nil {
+			_ = entry.watcher.Close()
+		}
+		return map[string]any{"ok": true, "id": id, "subscriptionId": id, "removed": ok}, nil
 	})
 
 	// Chunked safe save lifecycle.
-	r.Register("files.saveBegin", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.saveBegin", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			Root            string `json:"root"`
+			Worktree        string `json:"worktree"`
 			Path            string `json:"path"`
 			RelPath         string `json:"relPath"`
+			RelativePath    string `json:"relativePath"`
 			ExpectedMtimeMs int64  `json:"expectedMtimeMs"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		if _, err := wsResolveSafeWritePath(root, rel); err != nil {
 			return nil, err
 		}
@@ -3222,12 +4040,27 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 	})
 	r.Register("files.saveChunk", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SaveID string `json:"saveId"`
-			Data   string `json:"data"`
-			Base64 string `json:"base64"`
+			SaveID        string `json:"saveId"`
+			Data          string `json:"data"`
+			Base64        string `json:"base64"`
+			ContentBase64 string `json:"contentBase64"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
+		}
+		var chunk []byte
+		b64 := wsFirstNonEmpty(p.ContentBase64, p.Base64)
+		if b64 != "" {
+			var err error
+			chunk, err = decodeBoundedBase64(b64)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			if err := checkWriteLimit(len(p.Data)); err != nil {
+				return nil, err
+			}
+			chunk = []byte(p.Data)
 		}
 		ws.mu.Lock()
 		sess, ok := ws.saves[p.SaveID]
@@ -3235,16 +4068,11 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 			ws.mu.Unlock()
 			return nil, fmt.Errorf("%w: unknown saveId %q", contracts.ErrInvalidParams, p.SaveID)
 		}
-		if p.Base64 != "" {
-			raw, err := base64.StdEncoding.DecodeString(p.Base64)
-			if err != nil {
-				ws.mu.Unlock()
-				return nil, fmt.Errorf("%w: invalid base64", contracts.ErrInvalidParams)
-			}
-			sess.Buf.Write(raw)
-		} else {
-			sess.Buf.WriteString(p.Data)
+		if sess.Buf.Len()+len(chunk) > wsDefaultMaxWriteBytes {
+			ws.mu.Unlock()
+			return nil, fmt.Errorf("%w: save buffer exceeds max write size %d", contracts.ErrInvalidParams, wsDefaultMaxWriteBytes)
 		}
+		sess.Buf.Write(chunk)
 		sz := sess.Buf.Len()
 		ws.mu.Unlock()
 		return map[string]any{"ok": true, "saveId": p.SaveID, "bytesBuffered": sz}, nil
@@ -3275,6 +4103,9 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 			}
 		}
 		data := sess.Buf.Bytes()
+		if err := checkWriteLimit(len(data)); err != nil {
+			return nil, err
+		}
 		if err := wsAtomicWriteFile(target, data, 0o644); err != nil {
 			return nil, err
 		}
@@ -3295,16 +4126,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 	})
 
 	// Upload lifecycle.
-	r.Register("files.uploadBegin", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("files.uploadBegin", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Root    string `json:"root"`
-			Path    string `json:"path"`
-			RelPath string `json:"relPath"`
+			Root         string `json:"root"`
+			Worktree     string `json:"worktree"`
+			Path         string `json:"path"`
+			RelPath      string `json:"relPath"`
+			RelativePath string `json:"relativePath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel := readRel(p.Root, p.RelPath, p.Path)
+		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		if err != nil {
+			return nil, err
+		}
 		if _, err := wsResolveSafeWritePath(root, rel); err != nil {
 			return nil, err
 		}
@@ -3315,14 +4151,17 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"uploadId": id}, nil
 	})
 
-	commitUpload := func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	commitUpload := func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			UploadID string `json:"uploadId"`
-			Root     string `json:"root"`
-			Path     string `json:"path"`
-			RelPath  string `json:"relPath"`
-			Data     string `json:"data"`
-			Base64   string `json:"base64"`
+			UploadID      string `json:"uploadId"`
+			Root          string `json:"root"`
+			Worktree      string `json:"worktree"`
+			Path          string `json:"path"`
+			RelPath       string `json:"relPath"`
+			RelativePath  string `json:"relativePath"`
+			Data          string `json:"data"`
+			Base64        string `json:"base64"`
+			ContentBase64 string `json:"contentBase64"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -3331,8 +4170,15 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		sess := ws.uploads[p.UploadID]
 		delete(ws.uploads, p.UploadID)
 		ws.mu.Unlock()
-		root := wsFirstNonEmpty(p.Root)
-		rel := wsFirstNonEmpty(p.RelPath, p.Path)
+		root := p.Root
+		if root == "" && p.Worktree != "" {
+			resolved, err := d.wsResolveWorktreeOrDir(ctx, "", p.Worktree, "root or worktree is required")
+			if err != nil {
+				return nil, err
+			}
+			root = resolved
+		}
+		rel := wsFirstNonEmpty(p.RelativePath, p.RelPath, p.Path)
 		if sess != nil {
 			if root == "" {
 				root = sess.Root
@@ -3346,12 +4192,16 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 			return nil, err
 		}
 		var data []byte
-		if p.Base64 != "" {
-			data, err = base64.StdEncoding.DecodeString(p.Base64)
+		b64 := wsFirstNonEmpty(p.ContentBase64, p.Base64)
+		if b64 != "" {
+			data, err = decodeBoundedBase64(b64)
 			if err != nil {
-				return nil, fmt.Errorf("%w: invalid base64", contracts.ErrInvalidParams)
+				return nil, err
 			}
 		} else {
+			if err := checkWriteLimit(len(p.Data)); err != nil {
+				return nil, err
+			}
 			data = []byte(p.Data)
 		}
 		if err := wsAtomicWriteFile(target, data, 0o644); err != nil {
@@ -3370,6 +4220,9 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 			Content string `json:"content"`
 		}
 		if err := decodeParams(params, &p); err != nil {
+			return nil, err
+		}
+		if err := checkWriteLimit(len(p.Content)); err != nil {
 			return nil, err
 		}
 		if p.Name == "" {
@@ -3531,17 +4384,33 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 		return map[string]any{"path": parent}, nil
 	})
 
+	resolveCloneTarget := func(targetPath, destination, folderName string) (string, error) {
+		base := wsFirstNonEmpty(targetPath, destination)
+		if base == "" {
+			return "", fmt.Errorf("%w: targetPath is required", contracts.ErrInvalidParams)
+		}
+		if folderName != "" {
+			if strings.ContainsAny(folderName, "/\\") || folderName == "." || folderName == ".." || strings.ContainsRune(folderName, 0) {
+				return "", fmt.Errorf("%w: invalid folderName %q", contracts.ErrInvalidParams, folderName)
+			}
+			return filepath.Join(base, folderName), nil
+		}
+		return base, nil
+	}
+
 	r.Register("repo.checkCloneTarget", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			TargetPath string `json:"targetPath"`
-			Path       string `json:"path"`
+			TargetPath  string `json:"targetPath"`
+			Destination string `json:"destination"`
+			FolderName  string `json:"folderName"`
+			Path        string `json:"path"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		target := wsFirstNonEmpty(p.TargetPath, p.Path)
-		if target == "" {
-			return nil, fmt.Errorf("%w: targetPath is required", contracts.ErrInvalidParams)
+		target, err := resolveCloneTarget(wsFirstNonEmpty(p.TargetPath, p.Path), p.Destination, p.FolderName)
+		if err != nil {
+			return nil, err
 		}
 		fi, err := os.Stat(target)
 		if os.IsNotExist(err) {
@@ -3559,20 +4428,27 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 
 	runClone := func(ctx context.Context, params json.RawMessage, cancellable bool) (any, error) {
 		var p struct {
-			ID         string `json:"id"`
-			URL        string `json:"url"`
-			TargetPath string `json:"targetPath"`
-			Branch     string `json:"branch"`
-			Depth      int    `json:"depth"`
+			ID          string `json:"id"`
+			OperationID string `json:"operationId"`
+			URL         string `json:"url"`
+			TargetPath  string `json:"targetPath"`
+			Destination string `json:"destination"`
+			FolderName  string `json:"folderName"`
+			Branch      string `json:"branch"`
+			Depth       int    `json:"depth"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.URL == "" || p.TargetPath == "" {
+		if p.URL == "" {
 			return nil, fmt.Errorf("%w: url and targetPath are required", contracts.ErrInvalidParams)
 		}
+		targetPath, err := resolveCloneTarget(p.TargetPath, p.Destination, p.FolderName)
+		if err != nil {
+			return nil, err
+		}
 		cloneCtx, cancel := context.WithCancel(ctx)
-		cloneID := wsFirstNonEmpty(p.ID, wsNewID("clone"))
+		cloneID := wsFirstNonEmpty(p.OperationID, p.ID, wsNewID("clone"))
 		if cancellable {
 			ws.mu.Lock()
 			ws.clones[cloneID] = cancel
@@ -3587,20 +4463,23 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 			}
 		}()
 		args := []string{"clone"}
-		if p.Branch != "" && !strings.HasPrefix(p.Branch, "-") {
+		if p.Branch != "" {
+			if err := wsRejectFlagValue("branch", p.Branch); err != nil {
+				return nil, err
+			}
 			args = append(args, "-b", p.Branch)
 		}
 		if p.Depth > 0 {
 			args = append(args, "--depth", strconv.Itoa(p.Depth))
 		}
-		args = append(args, "--", p.URL, p.TargetPath)
+		args = append(args, "--", p.URL, targetPath)
 		cmd := exec.CommandContext(cloneCtx, "git", args...)
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return nil, fmt.Errorf("git clone: %w: %s", err, strings.TrimSpace(string(out)))
 		}
-		return map[string]any{"ok": true, "id": cloneID, "targetPath": p.TargetPath}, nil
+		return map[string]any{"ok": true, "id": cloneID, "operationId": cloneID, "targetPath": targetPath}, nil
 	}
 	r.Register("repo.clone", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		return runClone(ctx, params, false)
@@ -3610,16 +4489,18 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 	})
 	r.Register("repo.cloneCancel", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID string `json:"id"`
+			ID          string `json:"id"`
+			OperationID string `json:"operationId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		id := wsFirstNonEmpty(p.OperationID, p.ID)
 		ws.mu.Lock()
-		cancel, ok := ws.clones[p.ID]
+		cancel, ok := ws.clones[id]
 		if ok {
 			cancel()
-			delete(ws.clones, p.ID)
+			delete(ws.clones, id)
 		}
 		ws.mu.Unlock()
 		return map[string]any{"ok": true, "cancelled": ok}, nil
@@ -3634,10 +4515,16 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.RepoPath == "" || p.Name == "" || p.URL == "" || strings.HasPrefix(p.Name, "-") {
+		if p.RepoPath == "" || p.Name == "" || p.URL == "" {
 			return nil, fmt.Errorf("%w: repoPath, name, and url are required", contracts.ErrInvalidParams)
 		}
-		if _, err := d.wsRunGitMutation(ctx, p.RepoPath, "remote", "add", p.Name, p.URL); err != nil {
+		if err := wsRejectFlagValue("name", p.Name); err != nil {
+			return nil, err
+		}
+		if err := wsRejectFlagValue("url", p.URL); err != nil {
+			return nil, err
+		}
+		if _, err := d.wsRunGitMutation(ctx, p.RepoPath, "remote", "add", "--", p.Name, p.URL); err != nil {
 			return nil, err
 		}
 		return map[string]any{"ok": true, "name": p.Name, "url": p.URL}, nil
@@ -3722,13 +4609,18 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 	r.Register("repo.reorder", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		ws.ensureLoaded(ctx)
 		var p struct {
-			IDs []string `json:"ids"`
+			IDs        []string `json:"ids"`
+			OrderedIDs []string `json:"orderedIds"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		ids := p.OrderedIDs
+		if len(ids) == 0 {
+			ids = p.IDs
+		}
 		ws.mu.Lock()
-		for i, id := range p.IDs {
+		for i, id := range ids {
 			m := ws.repoMeta[id]
 			m.SortOrder = i
 			ws.repoMeta[id] = m
@@ -3741,7 +4633,7 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := ws.saveKV(ctx, wsKVRepoMeta, cp); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "ids": p.IDs}, nil
+		return map[string]any{"ok": true, "ids": ids, "orderedIds": ids}, nil
 	})
 
 	r.Register("repo.issueCommandRead", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3794,10 +4686,12 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 		}
 		hooks := make([]string, 0)
 		if p.RepoPath != "" {
-			if entries, err := os.ReadDir(filepath.Join(p.RepoPath, ".git", "hooks")); err == nil {
-				for _, e := range entries {
-					if !e.IsDir() && !strings.HasSuffix(e.Name(), ".sample") {
-						hooks = append(hooks, e.Name())
+			if commonDir, err := wsResolveGitCommonDir(p.RepoPath); err == nil {
+				if entries, err := os.ReadDir(filepath.Join(commonDir, "hooks")); err == nil {
+					for _, e := range entries {
+						if !e.IsDir() && !strings.HasSuffix(e.Name(), ".sample") {
+							hooks = append(hooks, e.Name())
+						}
 					}
 				}
 			}
@@ -4698,11 +5592,129 @@ func (d *Daemon) registerFolderWorkspaceDomain(r *rpc.Router, ws *workspaceDomai
 // =============================================================================
 
 func (d *Daemon) registerWorkspaceCleanupDomain(r *rpc.Router, ws *workspaceDomainState) {
+	const (
+		wsCleanupMaxWalkEntries = 10000
+		wsCleanupMaxWalkBytes   = int64(4) << 30
+	)
+
+	inspectWorktree := func(ctx context.Context, wtPath, branch, baseBranch string) (dirty, unmerged bool, lastActivity time.Time, sizeBytes int64) {
+		fi, err := os.Stat(wtPath)
+		if err != nil || !fi.IsDir() {
+			return false, false, time.Time{}, 0
+		}
+		lastActivity = fi.ModTime()
+
+		entries := 0
+		_ = filepath.WalkDir(wtPath, func(_ string, de fs.DirEntry, werr error) error {
+			if werr != nil || ctx.Err() != nil {
+				return nil
+			}
+			entries++
+			if entries > wsCleanupMaxWalkEntries {
+				return filepath.SkipAll
+			}
+			if de.IsDir() {
+				if de.Name() == ".git" {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if de.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			if info, ierr := de.Info(); ierr == nil {
+				if info.ModTime().After(lastActivity) {
+					lastActivity = info.ModTime()
+				}
+				sizeBytes += info.Size()
+				if sizeBytes >= wsCleanupMaxWalkBytes {
+					return filepath.SkipAll
+				}
+			}
+			return nil
+		})
+
+		if _, err := wsResolveGitDir(wtPath); err == nil {
+			statusOut, serr := wsRunGit(ctx, wtPath, true, "status", "--porcelain=v1")
+			if serr != nil || strings.TrimSpace(statusOut) != "" {
+				// Fail closed on git status failure or any uncommitted changes.
+				dirty = true
+			}
+
+			curBranch := strings.TrimSpace(branch)
+			if curBranch == "" {
+				if bOut, berr := wsRunGit(ctx, wtPath, true, "branch", "--show-current"); berr == nil {
+					curBranch = strings.TrimSpace(bOut)
+				}
+			}
+			checkRef := curBranch
+			if checkRef == "" {
+				checkRef = "HEAD"
+			}
+			if strings.HasPrefix(checkRef, "-") {
+				unmerged = true
+			} else {
+				merged := false
+				bases := make([]string, 0, 5)
+				if baseBranch != "" && !strings.HasPrefix(baseBranch, "-") && baseBranch != checkRef {
+					bases = append(bases, baseBranch)
+				}
+				for _, cand := range []string{"main", "master", "origin/main", "origin/master"} {
+					if cand != checkRef && cand != baseBranch {
+						bases = append(bases, cand)
+					}
+				}
+				for _, base := range bases {
+					if _, err := wsRunGit(ctx, wtPath, true, "rev-parse", "--verify", "--quiet", base); err != nil {
+						continue
+					}
+					if _, err := wsRunGit(ctx, wtPath, true, "merge-base", "--is-ancestor", checkRef, base); err == nil {
+						merged = true
+						break
+					}
+					unmerged = true
+					break
+				}
+				if !merged && !unmerged {
+					if cnt, err := wsRunGit(ctx, wtPath, true, "rev-list", "--left-right", "--count", "@{u}...HEAD", "--"); err == nil {
+						parts := strings.Fields(cnt)
+						if len(parts) == 2 {
+							ahead, _ := strconv.Atoi(parts[1])
+							unmerged = ahead > 0
+						} else {
+							unmerged = true
+						}
+					} else {
+						// Fail closed when neither base branch nor upstream can confirm merge state.
+						unmerged = true
+					}
+				}
+			}
+		}
+		return dirty, unmerged, lastActivity, sizeBytes
+	}
+
 	buildCandidates := func(ctx context.Context) ([]workfs.CleanupCandidate, error) {
 		rows, err := d.store.ListWorktrees(ctx, "")
 		if err != nil {
 			return nil, err
 		}
+		repoBases := make(map[string]string)
+		if repos, err := d.store.ListRepos(ctx); err == nil {
+			for _, repo := range repos {
+				if repo.DefaultBranch != "" {
+					repoBases[repo.ID] = repo.DefaultBranch
+				}
+			}
+		}
+		ws.mu.Lock()
+		for repoID, meta := range ws.repoMeta {
+			if meta.BaseRef != "" {
+				repoBases[repoID] = meta.BaseRef
+			}
+		}
+		ws.mu.Unlock()
+
 		out := make([]workfs.CleanupCandidate, 0, len(rows))
 		for _, row := range rows {
 			rec, err := d.worktrees.Get(row.ID)
@@ -4716,8 +5728,13 @@ func (d *Daemon) registerWorkspaceCleanupDomain(r *rpc.Router, ws *workspaceDoma
 					IsMainWorktree: row.IsMain,
 				}
 			}
+			dirty, unmerged, lastActivity, sizeBytes := inspectWorktree(ctx, rec.Path, rec.Branch, repoBases[row.RepoID])
 			out = append(out, workfs.CleanupCandidate{
-				Record: rec,
+				Record:         rec,
+				LastActivityAt: lastActivity,
+				Dirty:          dirty,
+				Unmerged:       unmerged,
+				SizeBytes:      sizeBytes,
 			})
 		}
 		return out, nil

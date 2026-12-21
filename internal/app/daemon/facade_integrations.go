@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,20 +42,26 @@ import (
 const (
 	integrationKeyringService = auth.KeyringServicePrefix + ":integrations"
 
-	settingKeyGitHubBindings = "integrations.github.bindings"
-	settingKeyGitHubSources  = "integrations.github.issue_sources"
-	settingKeyGitHubUpstream = "integrations.github.upstreams"
-	settingKeyGitHubBaseURL  = "integrations.github.base_url"
-	settingKeyGitLabBaseURL  = "integrations.gitlab.base_url"
-	settingKeyBitbucket      = "integrations.bitbucket.config"
-	settingKeyLinear         = "integrations.linear.config"
-	settingKeyJira           = "integrations.jira.config"
-	settingKeyGoogle         = "integrations.google.config"
-	settingKeyWebhooksMeta   = "integrations.webhooks.meta"
-	settingKeyWebhooksHooks  = "integrations.webhooks.hooks"
-	settingKeySlackMirror    = "integrations.connector.slack_mirror"
-	settingKeyConnectorMeta  = "integrations.connector.threads"
-	settingKeyComposio       = "integrations.composio.config"
+	settingKeyGitHubBindings     = "integrations.github.bindings"
+	settingKeyGitHubSources      = "integrations.github.issue_sources"
+	settingKeyGitHubUpstream     = "integrations.github.upstreams"
+	settingKeyGitHubBaseURL      = "integrations.github.base_url"
+	settingKeyGitLabBaseURL      = "integrations.gitlab.base_url"
+	settingKeyGiteaBaseURL       = "integrations.gitea.base_url"
+	settingKeyAzureDevOpsBaseURL = "integrations.azuredevops.base_url"
+	settingKeyBitbucket          = "integrations.bitbucket.config"
+	settingKeyLinear             = "integrations.linear.config"
+	settingKeyJira               = "integrations.jira.config"
+	settingKeyGoogle             = "integrations.google.config"
+
+	googleDocsBaseURL       = "https://docs.googleapis.com"
+	googleSheetsBaseURL     = "https://sheets.googleapis.com"
+	googleContactsBaseURL   = "https://people.googleapis.com"
+	settingKeyWebhooksMeta  = "integrations.webhooks.meta"
+	settingKeyWebhooksHooks = "integrations.webhooks.hooks"
+	settingKeySlackMirror   = "integrations.connector.slack_mirror"
+	settingKeyConnectorMeta = "integrations.connector.threads"
+	settingKeyComposio      = "integrations.composio.config"
 
 	maxWebhookCallLogEntries = 100
 	maxLinkPreviewImageBytes = 4 << 20 // 4 MiB
@@ -136,15 +143,15 @@ type linearConfig struct {
 }
 
 type jiraConfig struct {
-	Connected   bool   `json:"connected"`
-	BaseURL     string `json:"baseUrl,omitempty"`
-	SiteID      string `json:"siteId,omitempty"`
-	SiteURL     string `json:"siteUrl,omitempty"`
-	SiteName    string `json:"siteName,omitempty"`
-	CloudID     string `json:"cloudId,omitempty"`
-	Email       string `json:"email,omitempty"`
-	APIVersion  string `json:"apiVersion,omitempty"`
-	UpdatedAt   string `json:"updatedAt,omitempty"`
+	Connected   bool     `json:"connected"`
+	BaseURL     string   `json:"baseUrl,omitempty"`
+	SiteID      string   `json:"siteId,omitempty"`
+	SiteURL     string   `json:"siteUrl,omitempty"`
+	SiteName    string   `json:"siteName,omitempty"`
+	CloudID     string   `json:"cloudId,omitempty"`
+	Email       string   `json:"email,omitempty"`
+	APIVersion  string   `json:"apiVersion,omitempty"`
+	UpdatedAt   string   `json:"updatedAt,omitempty"`
 	StatusOrder []string `json:"statusOrder,omitempty"`
 }
 
@@ -196,15 +203,15 @@ type slackMirrorConfig struct {
 }
 
 type connectorThreadState struct {
-	ThreadID   string           `json:"threadId"`
-	Channel    string           `json:"channel,omitempty"`
-	Owner      string           `json:"owner,omitempty"`
-	WakePlace  string           `json:"wakePlace,omitempty"`
-	Left       bool             `json:"left"`
-	Replies    []map[string]any `json:"replies,omitempty"`
-	Reactions  []map[string]any `json:"reactions,omitempty"`
-	Actions    []map[string]any `json:"actions,omitempty"`
-	UpdatedAt  string           `json:"updatedAt,omitempty"`
+	ThreadID  string           `json:"threadId"`
+	Channel   string           `json:"channel,omitempty"`
+	Owner     string           `json:"owner,omitempty"`
+	WakePlace string           `json:"wakePlace,omitempty"`
+	Left      bool             `json:"left"`
+	Replies   []map[string]any `json:"replies,omitempty"`
+	Reactions []map[string]any `json:"reactions,omitempty"`
+	Actions   []map[string]any `json:"actions,omitempty"`
+	UpdatedAt string           `json:"updatedAt,omitempty"`
 }
 
 type githubAccountBinding struct {
@@ -215,14 +222,15 @@ type githubAccountBinding struct {
 }
 
 type integrationsFacade struct {
-	d             *Daemon
-	keyring       auth.Keyring
-	httpClient    *http.Client
-	retry         integrations.RetryPolicy
-	webhooksSvc   *webhooks.Service
-	linkFetcher   *linkpreview.Fetcher
-	avatarStore   *avatars.Store
-	repoIconCache *repoicons.Cache
+	d                  *Daemon
+	keyring            auth.Keyring
+	httpClient         *http.Client
+	retry              integrations.RetryPolicy
+	webhooksSvc        *webhooks.Service
+	linkFetcher        *linkpreview.Fetcher
+	avatarStore        *avatars.Store
+	repoIconCache      *repoicons.Cache
+	ghCLITokenFallback func(context.Context) (string, error)
 
 	// Leaf mutex protecting local caches/state only. NEVER held across network or disk I/O.
 	mu                 sync.Mutex
@@ -247,6 +255,10 @@ func newIntegrationsFacade(d *Daemon) *integrationsFacade {
 	if d.store != nil {
 		st = d.store
 	}
+	var cliFallback func(context.Context) (string, error)
+	if !d.cfg.UseMemoryKeyring {
+		cliFallback = ghCLITokenFallback
+	}
 	f := &integrationsFacade{
 		d:       d,
 		keyring: kr,
@@ -262,6 +274,7 @@ func newIntegrationsFacade(d *Daemon) *integrationsFacade {
 		linkFetcher:        linkpreview.New(linkpreview.Config{}),
 		avatarStore:        avatars.NewStore(),
 		repoIconCache:      repoicons.NewCache(),
+		ghCLITokenFallback: cliFallback,
 		webhookMeta:        make(map[string]*webhookMetaEntry),
 		jiraSummaries:      make(map[string]string),
 		jiraSummaryCancels: make(map[string]context.CancelFunc),
@@ -269,7 +282,67 @@ func newIntegrationsFacade(d *Daemon) *integrationsFacade {
 		linkPreviewCache:   make(map[string]*linkpreview.Metadata),
 		connectorThreads:   make(map[string]*connectorThreadState),
 	}
+	d.AddCleanup(func() { f.close() })
 	return f
+}
+
+func (f *integrationsFacade) close() {
+	f.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(f.jiraSummaryCancels))
+	for k, cancel := range f.jiraSummaryCancels {
+		if cancel != nil {
+			cancels = append(cancels, cancel)
+		}
+		delete(f.jiraSummaryCancels, k)
+	}
+	clear(f.webhookMeta)
+	clear(f.jiraSummaries)
+	clear(f.linkPreviewCache)
+	clear(f.connectorThreads)
+	f.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func ghCLITokenFallback(ctx context.Context) (string, error) {
+	bin, err := exec.LookPath("gh")
+	if err != nil {
+		return "", err
+	}
+	tctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(tctx, bin, "auth", "token").Output()
+	if err != nil {
+		return "", err
+	}
+	tok := strings.TrimSpace(string(out))
+	if tok == "" {
+		return "", errors.New("gh auth token returned empty output")
+	}
+	return tok, nil
+}
+
+func looksLikeJWT(tok string) bool {
+	parts := strings.Split(tok, ".")
+	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && parts[2] != "" && strings.HasPrefix(parts[0], "eyJ")
+}
+
+type jiraBasicAuthDoer struct {
+	base  integrations.HTTPDoer
+	email string
+}
+
+func (d jiraBasicAuthDoer) Do(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	if authVal := clone.Header.Get("Authorization"); strings.HasPrefix(authVal, "Bearer ") {
+		tok := strings.TrimPrefix(authVal, "Bearer ")
+		if !looksLikeJWT(tok) {
+			encoded := base64.StdEncoding.EncodeToString([]byte(d.email + ":" + tok))
+			clone.Header.Set("Authorization", "Basic "+encoded)
+		}
+	}
+	return d.base.Do(clone)
 }
 
 func (f *integrationsFacade) hydrate(ctx context.Context) {
@@ -393,13 +466,27 @@ func (f *integrationsFacade) loadBaseURL(ctx context.Context, settingKey, fallba
 }
 
 func (f *integrationsFacade) newGitHubClient(ctx context.Context) (*gh.Client, *integrations.Client, error) {
-	tok, err := f.requireToken("github", "github:token")
+	tok, err := f.getSecret("github:token")
 	if err != nil {
 		return nil, nil, err
 	}
+	if strings.TrimSpace(tok) == "" && f.ghCLITokenFallback != nil {
+		if fbTok, fbErr := f.ghCLITokenFallback(ctx); fbErr == nil && strings.TrimSpace(fbTok) != "" {
+			tok = strings.TrimSpace(fbTok)
+		}
+	}
+	if strings.TrimSpace(tok) == "" {
+		return nil, nil, authRequiredError("github", "no access token stored in keyring")
+	}
 	base := f.loadBaseURL(ctx, settingKeyGitHubBaseURL, gh.DefaultBaseURL)
 	br := f.authBridge("github", tok)
-	gc := gh.New(gh.Config{BaseURL: base, HTTP: f.httpClient, Auth: br, Retry: f.retry})
+	gc := gh.New(gh.Config{
+		BaseURL:          base,
+		HTTP:             f.httpClient,
+		Auth:             br,
+		Retry:            f.retry,
+		CLITokenFallback: f.ghCLITokenFallback,
+	})
 	raw := integrations.NewClient(integrations.ClientConfig{
 		Provider: string(integrations.ForgeGitHub),
 		BaseURL:  base,
@@ -470,6 +557,10 @@ func (f *integrationsFacade) newJiraClient(ctx context.Context) (*jira.Client, *
 		ver = "3"
 	}
 	br := f.authBridge("jira", tok)
+	var httpDoer integrations.HTTPDoer = f.httpClient
+	if email := strings.TrimSpace(cfg.Email); email != "" && !looksLikeJWT(tok) {
+		httpDoer = jiraBasicAuthDoer{base: f.httpClient, email: email}
+	}
 	var st contracts.Store
 	if f.d.store != nil {
 		st = f.d.store
@@ -477,7 +568,7 @@ func (f *integrationsFacade) newJiraClient(ctx context.Context) (*jira.Client, *
 	jc := jira.New(jira.Config{
 		BaseURL:    base,
 		APIVersion: ver,
-		HTTP:       f.httpClient,
+		HTTP:       httpDoer,
 		Auth:       br,
 		Retry:      f.retry,
 		Store:      st,
@@ -485,7 +576,7 @@ func (f *integrationsFacade) newJiraClient(ctx context.Context) (*jira.Client, *
 	raw := integrations.NewClient(integrations.ClientConfig{
 		Provider: "jira",
 		BaseURL:  base,
-		HTTP:     f.httpClient,
+		HTTP:     httpDoer,
 		Auth:     br,
 		Retry:    f.retry,
 	})
@@ -515,6 +606,27 @@ func (f *integrationsFacade) newGoogleClient(ctx context.Context) (*google.Clien
 	return gc, raw, nil
 }
 
+func (f *integrationsFacade) newGoogleServiceClient(ctx context.Context, defaultBase string) (*integrations.Client, error) {
+	tok, err := f.requireToken("google", "google:token")
+	if err != nil {
+		return nil, err
+	}
+	var cfg googleConfig
+	_, _ = f.loadJSONSetting(ctx, settingKeyGoogle, &cfg)
+	base := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if base == "" {
+		base = defaultBase
+	}
+	br := f.authBridge("google", tok)
+	return integrations.NewClient(integrations.ClientConfig{
+		Provider: "google",
+		BaseURL:  base,
+		HTTP:     f.httpClient,
+		Auth:     br,
+		Retry:    f.retry,
+	}), nil
+}
+
 func (f *integrationsFacade) newHostedReviewService(ctx context.Context) *hostedreview.Service {
 	ghTok, _ := f.getSecret("github:token")
 	glTok, _ := f.getSecret("gitlab:token")
@@ -524,6 +636,8 @@ func (f *integrationsFacade) newHostedReviewService(ctx context.Context) *hosted
 
 	ghBase := f.loadBaseURL(ctx, settingKeyGitHubBaseURL, gh.DefaultBaseURL)
 	glBase := f.loadBaseURL(ctx, settingKeyGitLabBaseURL, gl.DefaultBaseURL)
+	gtBase := f.loadBaseURL(ctx, settingKeyGiteaBaseURL, gitea.DefaultBaseURL)
+	azBase := f.loadBaseURL(ctx, settingKeyAzureDevOpsBaseURL, azuredevops.DefaultBaseURL)
 	var bbCfg bitbucketConfig
 	_, _ = f.loadJSONSetting(ctx, settingKeyBitbucket, &bbCfg)
 	bbBase := bbCfg.BaseURL
@@ -532,11 +646,11 @@ func (f *integrationsFacade) newHostedReviewService(ctx context.Context) *hosted
 	}
 
 	return hostedreview.NewService(
-		gh.New(gh.Config{BaseURL: ghBase, HTTP: f.httpClient, Auth: f.authBridge("github", ghTok), Retry: f.retry}),
+		gh.New(gh.Config{BaseURL: ghBase, HTTP: f.httpClient, Auth: f.authBridge("github", ghTok), Retry: f.retry, CLITokenFallback: f.ghCLITokenFallback}),
 		gl.New(gl.Config{BaseURL: glBase, HTTP: f.httpClient, Auth: f.authBridge("gitlab", glTok), Retry: f.retry}),
 		bitbucket.New(bitbucket.Config{BaseURL: bbBase, HTTP: f.httpClient, Auth: f.authBridge("bitbucket", bbTok), Retry: f.retry}),
-		gitea.New(gitea.Config{HTTP: f.httpClient, Auth: f.authBridge("gitea", gtTok), Retry: f.retry}),
-		azuredevops.New(azuredevops.Config{HTTP: f.httpClient, Auth: f.authBridge("azuredevops", azTok), Retry: f.retry}),
+		gitea.New(gitea.Config{BaseURL: gtBase, HTTP: f.httpClient, Auth: f.authBridge("gitea", gtTok), Retry: f.retry}),
+		azuredevops.New(azuredevops.Config{BaseURL: azBase, HTTP: f.httpClient, Auth: f.authBridge("azuredevops", azTok), Retry: f.retry}),
 	)
 }
 
@@ -2023,9 +2137,9 @@ func (f *integrationsFacade) registerGitLab(r *rpc.Router) {
 
 	r.Register("gitlab.mergeMR", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			IID                   int  `json:"iid"`
-			Squash                bool `json:"squash"`
-			ShouldRemoveSource    bool `json:"shouldRemoveSourceBranch"`
+			IID                int  `json:"iid"`
+			Squash             bool `json:"squash"`
+			ShouldRemoveSource bool `json:"shouldRemoveSourceBranch"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -3275,6 +3389,17 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		}
 		return out, nil
 	}
+	ggServiceREST := func(ctx context.Context, defaultBase, method, path string, body any) (any, error) {
+		raw, err := f.newGoogleServiceClient(ctx, defaultBase)
+		if err != nil {
+			return nil, err
+		}
+		var out any
+		if _, err := raw.DoJSON(ctx, method, path, body, &out); err != nil {
+			return nil, mapIntegrationErr(err)
+		}
+		return out, nil
+	}
 
 	// Auth / config / sign-in / bot (11 methods)
 	r.Register("google.status", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -3581,7 +3706,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return ggREST(ctx, http.MethodGet, "/people/v1/people:searchContacts?readMask=names,emailAddresses&query="+url.QueryEscape(p.Query), nil)
+		return ggServiceREST(ctx, googleContactsBaseURL, http.MethodGet, "/v1/people:searchContacts?readMask=names,emailAddresses&query="+url.QueryEscape(p.Query), nil)
 	})
 
 	// Docs (5 methods)
@@ -3592,7 +3717,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return ggREST(ctx, http.MethodPost, "/docs/v1/documents", map[string]any{"title": p.Title})
+		return ggServiceREST(ctx, googleDocsBaseURL, http.MethodPost, "/v1/documents", map[string]any{"title": p.Title})
 	})
 	r.Register("google.docs.read", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3601,7 +3726,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return ggREST(ctx, http.MethodGet, "/docs/v1/documents/"+url.PathEscape(p.DocumentID), nil)
+		return ggServiceREST(ctx, googleDocsBaseURL, http.MethodGet, "/v1/documents/"+url.PathEscape(p.DocumentID), nil)
 	})
 	r.Register("google.docs.append", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3612,7 +3737,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 			return nil, err
 		}
 		req := map[string]any{"requests": []map[string]any{{"insertText": map[string]any{"endOfSegmentLocation": map[string]any{}, "text": p.Text}}}}
-		return ggREST(ctx, http.MethodPost, "/docs/v1/documents/"+url.PathEscape(p.DocumentID)+":batchUpdate", req)
+		return ggServiceREST(ctx, googleDocsBaseURL, http.MethodPost, "/v1/documents/"+url.PathEscape(p.DocumentID)+":batchUpdate", req)
 	})
 	r.Register("google.docs.replace", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3624,7 +3749,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 			return nil, err
 		}
 		req := map[string]any{"requests": []map[string]any{{"replaceAllText": map[string]any{"containsText": map[string]any{"text": p.Find, "matchCase": true}, "replaceText": p.Replace}}}}
-		return ggREST(ctx, http.MethodPost, "/docs/v1/documents/"+url.PathEscape(p.DocumentID)+":batchUpdate", req)
+		return ggServiceREST(ctx, googleDocsBaseURL, http.MethodPost, "/v1/documents/"+url.PathEscape(p.DocumentID)+":batchUpdate", req)
 	})
 	r.Register("google.docs.comment", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3845,7 +3970,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return ggREST(ctx, http.MethodPost, "/sheets/v4/spreadsheets", map[string]any{"properties": map[string]any{"title": p.Title}})
+		return ggServiceREST(ctx, googleSheetsBaseURL, http.MethodPost, "/v4/spreadsheets", map[string]any{"properties": map[string]any{"title": p.Title}})
 	})
 	r.Register("google.sheets.read", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3855,7 +3980,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return ggREST(ctx, http.MethodGet, "/sheets/v4/spreadsheets/"+url.PathEscape(p.SpreadsheetID)+"/values/"+url.PathEscape(p.Range), nil)
+		return ggServiceREST(ctx, googleSheetsBaseURL, http.MethodGet, "/v4/spreadsheets/"+url.PathEscape(p.SpreadsheetID)+"/values/"+url.PathEscape(p.Range), nil)
 	})
 	r.Register("google.sheets.write", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3866,7 +3991,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return ggREST(ctx, http.MethodPut, "/sheets/v4/spreadsheets/"+url.PathEscape(p.SpreadsheetID)+"/values/"+url.PathEscape(p.Range)+"?valueInputOption=USER_ENTERED", map[string]any{"values": p.Values})
+		return ggServiceREST(ctx, googleSheetsBaseURL, http.MethodPut, "/v4/spreadsheets/"+url.PathEscape(p.SpreadsheetID)+"/values/"+url.PathEscape(p.Range)+"?valueInputOption=USER_ENTERED", map[string]any{"values": p.Values})
 	})
 	r.Register("google.sheets.append", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3877,7 +4002,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return ggREST(ctx, http.MethodPost, "/sheets/v4/spreadsheets/"+url.PathEscape(p.SpreadsheetID)+"/values/"+url.PathEscape(p.Range)+":append?valueInputOption=USER_ENTERED", map[string]any{"values": p.Values})
+		return ggServiceREST(ctx, googleSheetsBaseURL, http.MethodPost, "/v4/spreadsheets/"+url.PathEscape(p.SpreadsheetID)+"/values/"+url.PathEscape(p.Range)+":append?valueInputOption=USER_ENTERED", map[string]any{"values": p.Values})
 	})
 	r.Register("google.sheets.upsert", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3888,7 +4013,7 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return ggREST(ctx, http.MethodPut, "/sheets/v4/spreadsheets/"+url.PathEscape(p.SpreadsheetID)+"/values/"+url.PathEscape(p.Range)+"?valueInputOption=USER_ENTERED", map[string]any{"values": p.Values})
+		return ggServiceREST(ctx, googleSheetsBaseURL, http.MethodPut, "/v4/spreadsheets/"+url.PathEscape(p.SpreadsheetID)+"/values/"+url.PathEscape(p.Range)+"?valueInputOption=USER_ENTERED", map[string]any{"values": p.Values})
 	})
 }
 

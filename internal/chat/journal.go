@@ -166,6 +166,130 @@ func (j *JournalStore) Flush(ctx context.Context) error {
 	return err
 }
 
+// HydrateFromStore reloads persisted chat sessions, events, checkpoints, and attachments
+// from SQLite kv_state (skipping deleted or pruned sessions). It is idempotent.
+func (j *JournalStore) HydrateFromStore(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	type kvEntry struct {
+		key     string
+		payload []byte
+	}
+	var entries []kvEntry
+
+	rows, err := j.store.DB().QueryContext(ctx, `SELECT key, payload FROM kv_state WHERE key LIKE 'chat.%' ORDER BY key`)
+	if err != nil {
+		return fmt.Errorf("hydrate chat kv_state: %w", err)
+	}
+	for rows.Next() {
+		var e kvEntry
+		if err := rows.Scan(&e.key, &e.payload); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan chat kv_state: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close chat kv_state rows: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate chat kv_state: %w", err)
+	}
+
+	deleted := make(map[string]struct{})
+	sessions := make(map[string]*ChatSession)
+	events := make(map[string]map[uint64]JournalEvent)
+	checkpoints := make(map[string]map[string]ChatCheckpoint)
+	attachments := make(map[string]map[string]AttachmentRecord)
+
+	for _, e := range entries {
+		switch {
+		case strings.HasPrefix(e.key, "chat.session.deleted."):
+			deleted[strings.TrimPrefix(e.key, "chat.session.deleted.")] = struct{}{}
+		case strings.HasPrefix(e.key, "chat.session.pruned."):
+			deleted[strings.TrimPrefix(e.key, "chat.session.pruned.")] = struct{}{}
+		case strings.HasPrefix(e.key, "chat.session."):
+			var sess ChatSession
+			if err := json.Unmarshal(e.payload, &sess); err != nil || sess.ID == "" {
+				continue
+			}
+			cp := sess
+			sessions[sess.ID] = &cp
+		case strings.HasPrefix(e.key, "chat.event."):
+			var ev JournalEvent
+			if err := json.Unmarshal(e.payload, &ev); err != nil || ev.SessionID == "" {
+				continue
+			}
+			if events[ev.SessionID] == nil {
+				events[ev.SessionID] = make(map[uint64]JournalEvent)
+			}
+			events[ev.SessionID][ev.Seq] = ev
+		case strings.HasPrefix(e.key, "chat.checkpoint."):
+			var cp ChatCheckpoint
+			if err := json.Unmarshal(e.payload, &cp); err != nil || cp.SessionID == "" || cp.ID == "" {
+				continue
+			}
+			if checkpoints[cp.SessionID] == nil {
+				checkpoints[cp.SessionID] = make(map[string]ChatCheckpoint)
+			}
+			checkpoints[cp.SessionID][cp.ID] = cp
+		case strings.HasPrefix(e.key, "chat.attachment."):
+			var att AttachmentRecord
+			if err := json.Unmarshal(e.payload, &att); err != nil || att.SessionID == "" || att.ID == "" {
+				continue
+			}
+			if attachments[att.SessionID] == nil {
+				attachments[att.SessionID] = make(map[string]AttachmentRecord)
+			}
+			attachments[att.SessionID][att.ID] = att
+		}
+	}
+
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	for id := range deleted {
+		delete(sessions, id)
+		delete(events, id)
+		delete(checkpoints, id)
+		delete(attachments, id)
+	}
+	for id, sess := range sessions {
+		if bySeq := events[id]; len(bySeq) > 0 {
+			seqs := make([]uint64, 0, len(bySeq))
+			for seq := range bySeq {
+				seqs = append(seqs, seq)
+			}
+			slices.Sort(seqs)
+			evs := make([]JournalEvent, 0, len(seqs))
+			for _, seq := range seqs {
+				evs = append(evs, bySeq[seq])
+				if seq > sess.NextSeq {
+					sess.NextSeq = seq
+				}
+			}
+			j.events[id] = evs
+		}
+		if byID := checkpoints[id]; len(byID) > 0 {
+			ids := make([]string, 0, len(byID))
+			for cpID := range byID {
+				ids = append(ids, cpID)
+			}
+			slices.Sort(ids)
+			cps := make([]ChatCheckpoint, 0, len(ids))
+			for _, cpID := range ids {
+				cps = append(cps, byID[cpID])
+			}
+			j.checkpoints[id] = cps
+		}
+		if byID := attachments[id]; len(byID) > 0 {
+			j.attachments[id] = byID
+		}
+		j.sessions[id] = sess
+	}
+	return nil
+}
+
 // CreateSession registers a new chat session and persists its metadata via store.
 func (j *JournalStore) CreateSession(ctx context.Context, sess ChatSession) (ChatSession, error) {
 	if strings.TrimSpace(sess.ID) == "" {

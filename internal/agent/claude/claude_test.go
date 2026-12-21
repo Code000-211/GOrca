@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -1072,6 +1073,200 @@ func TestManagedHookPlanSettingsAndScript(t *testing.T) {
 			t.Errorf("decision script missing %q", want)
 		}
 	}
+	// Both the non-deciding and deciding curl branches must include the Bearer header.
+	const defaultBearer = `-H "authorization: Bearer ${ORCA_HOOK_TOKEN:-}"`
+	if got := strings.Count(script, defaultBearer); got != 2 {
+		t.Fatalf("expected Bearer auth header on both curl branches (count=2), got %d:\n%s", got, script)
+	}
+	customScript := BuildPosixDecisionHookScript(HookScriptConfig{EndpointURL: "http://127.0.0.1:9999/hook", TokenEnvVar: "CUSTOM_HOOK_TOKEN"})
+	const customBearer = `-H "authorization: Bearer ${CUSTOM_HOOK_TOKEN:-}"`
+	if got := strings.Count(customScript, customBearer); got != 2 {
+		t.Fatalf("expected custom Bearer auth header on both curl branches (count=2), got %d", got)
+	}
+}
+
+func TestInstallAndUninstallManagedHooksRoundTrip(t *testing.T) {
+	// Include a space in configDir to verify safe POSIX quoting.
+	base := t.TempDir()
+	cfgDir := filepath.Join(base, "claude profile")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	origSettings := `{
+  "model": "claude-opus-4-6",
+  "env": {"CUSTOM_FLAG": "1"},
+  "permissions": {"allow": ["Read"]},
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{"type": "command", "command": "/usr/local/bin/my-user-hook"}]
+      }
+    ]
+  },
+  "statusLine": {"type": "command", "command": "/usr/local/bin/my-statusline"}
+}
+`
+	settingsPath := filepath.Join(cfgDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(origSettings), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := BuildManagedHookPlan("2.1.300")
+	plan.EndpointURL = "http://127.0.0.1:9999/hook/claude"
+	res, err := InstallManagedHooks(cfgDir, plan)
+	if err != nil {
+		t.Fatalf("InstallManagedHooks failed: %v", err)
+	}
+	if res.ScriptPath != filepath.Join(cfgDir, ManagedHooksDirName, ManagedHookScriptName) {
+		t.Fatalf("unexpected ScriptPath: %q", res.ScriptPath)
+	}
+	info, err := os.Stat(res.ScriptPath)
+	if err != nil {
+		t.Fatalf("stat script: %v", err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("script mode = %o, want 0700", info.Mode().Perm())
+	}
+	scriptBytes, err := os.ReadFile(res.ScriptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(scriptBytes), `-H "authorization: Bearer ${ORCA_HOOK_TOKEN:-}"`); got != 2 {
+		t.Fatalf("installed script Bearer count = %d, want 2", got)
+	}
+	if shPath, err := exec.LookPath("sh"); err == nil {
+		if out, err := exec.Command(shPath, "-n", res.ScriptPath).CombinedOutput(); err != nil {
+			t.Fatalf("sh -n failed: %v: %s", err, string(out))
+		}
+	}
+	// Backup contains exact original bytes.
+	if res.BackupPath == "" {
+		t.Fatal("expected BackupPath for existing settings.json")
+	}
+	bakBytes, err := os.ReadFile(res.BackupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(bakBytes) != origSettings {
+		t.Fatalf("backup mismatch:\ngot:  %s\nwant: %s", bakBytes, origSettings)
+	}
+
+	// Merged settings preserve user settings, user PreToolUse hook, and user statusLine.
+	mergedBytes, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var merged map[string]any
+	if err := json.Unmarshal(mergedBytes, &merged); err != nil {
+		t.Fatalf("decode merged settings: %v", err)
+	}
+	if merged["model"] != "claude-opus-4-6" {
+		t.Fatalf("lost user model setting: %+v", merged)
+	}
+	if sl := mapRecord(merged["statusLine"]); sl == nil || sl["command"] != "/usr/local/bin/my-statusline" {
+		t.Fatalf("user statusLine overwritten: %+v", merged["statusLine"])
+	}
+	hooksMap := mapRecord(merged["hooks"])
+	preDefs, _ := hooksMap["PreToolUse"].([]any)
+	if len(preDefs) != 2 {
+		t.Fatalf("expected 2 PreToolUse defs (user + managed), got %d: %+v", len(preDefs), preDefs)
+	}
+	managedDef := mapRecord(preDefs[1])
+	managedHook := mapRecord(managedDef["hooks"].([]any)[0])
+	if cmd := nonEmptyText(managedHook["command"]); !strings.HasPrefix(cmd, "'") || !strings.Contains(cmd, ManagedHookScriptMark) {
+		t.Fatalf("expected single-quoted managed command for path with space, got %q", cmd)
+	}
+
+	// Uninstall strips only Orca hooks and deletes managed script.
+	if err := UninstallManagedHooks(cfgDir); err != nil {
+		t.Fatalf("UninstallManagedHooks failed: %v", err)
+	}
+	if _, err := os.Stat(res.ScriptPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected managed script deleted, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfgDir, ManagedHooksDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected empty orca-hooks dir removed, err=%v", err)
+	}
+	afterBytes, err := os.ReadFile(settingsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after map[string]any
+	if err := json.Unmarshal(afterBytes, &after); err != nil {
+		t.Fatal(err)
+	}
+	if after["model"] != "claude-opus-4-6" {
+		t.Fatalf("lost user model after uninstall: %+v", after)
+	}
+	if sl := mapRecord(after["statusLine"]); sl == nil || sl["command"] != "/usr/local/bin/my-statusline" {
+		t.Fatalf("user statusLine changed after uninstall: %+v", after["statusLine"])
+	}
+	afterHooks := mapRecord(after["hooks"])
+	if len(afterHooks) != 1 {
+		t.Fatalf("expected only user PreToolUse hook remaining, got %+v", afterHooks)
+	}
+	if afterPre, _ := afterHooks["PreToolUse"].([]any); len(afterPre) != 1 {
+		t.Fatalf("expected 1 PreToolUse def remaining, got %+v", afterPre)
+	}
+	// Idempotent second uninstall.
+	if err := UninstallManagedHooks(cfgDir); err != nil {
+		t.Fatalf("second UninstallManagedHooks failed: %v", err)
+	}
+
+	// Managed statusLine install & uninstall round-trip on fresh dir without settings.json.
+	freshDir := filepath.Join(base, "fresh")
+	freshPlan := BuildManagedHookPlan("2.1.300")
+	freshRes, err := InstallManagedHooks(freshDir, freshPlan)
+	if err != nil {
+		t.Fatalf("fresh InstallManagedHooks failed: %v", err)
+	}
+	if freshRes.BackupPath != "" {
+		t.Fatalf("expected empty BackupPath for fresh dir, got %q", freshRes.BackupPath)
+	}
+	if freshRes.StatusLinePath == "" {
+		t.Fatal("expected managed statusLine installed on fresh dir")
+	}
+	if err := UninstallManagedHooks(freshDir); err != nil {
+		t.Fatalf("fresh UninstallManagedHooks failed: %v", err)
+	}
+	if _, err := os.Stat(freshRes.StatusLinePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected managed statusLine script deleted, err=%v", err)
+	}
+
+	// RefuseDefaultHome rejects symlink targeting default home without creating files.
+	defDir := filepath.Join(base, "default-claude")
+	if err := os.MkdirAll(defDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "link-claude")
+	if err := os.Symlink(defDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	refusedPlan := BuildManagedHookPlan("2.1.300")
+	refusedPlan.RefuseDefaultHome = true
+	refusedPlan.DefaultHomeDir = defDir
+	if _, err := InstallManagedHooks(linkDir, refusedPlan); !errors.Is(err, contracts.ErrInvalidParams) {
+		t.Fatalf("expected ErrInvalidParams for refused default home, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(defDir, ManagedHooksDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused install must not create orca-hooks dir, err=%v", err)
+	}
+
+	// Corrupt settings.json fails closed without creating orca-hooks dir.
+	badDir := filepath.Join(base, "bad-json")
+	if err := os.MkdirAll(badDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "settings.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallManagedHooks(badDir, BuildManagedHookPlan("2.1.300")); err == nil {
+		t.Fatal("expected error for corrupt settings.json")
+	}
+	if _, err := os.Stat(filepath.Join(badDir, ManagedHooksDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("corrupt settings.json must not leave partial orca-hooks dir, err=%v", err)
+	}
 }
 
 func TestPermissionHookBridgeWithApprovalsT09(t *testing.T) {
@@ -1252,4 +1447,69 @@ func TestPermissionHookHTTPHandler(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("expected tu_disc settled via HookGone on disconnect")
+}
+
+func TestPermissionHookHTTPHandlerAuthAndLoopback(t *testing.T) {
+	bridge := NewPermissionHookBridge(nil)
+	bridge.SetToken("hook-secret-token")
+	handler := bridge.HTTPHandler(nil)
+
+	// Non-loopback peer IP rejected with 403 even with valid token.
+	nonLoopReq := httptest.NewRequest(http.MethodPost, "http://example.invalid/hook", strings.NewReader(`{"hook_event_name":"PermissionRequest"}`))
+	nonLoopReq.RemoteAddr = "192.0.2.42:12345"
+	nonLoopReq.Header.Set("Authorization", "Bearer hook-secret-token")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, nonLoopReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback status = %d, want 403", rec.Code)
+	}
+
+	// Missing Bearer token rejected with 401.
+	missingReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/hook", strings.NewReader(`{"hook_event_name":"PermissionRequest"}`))
+	missingReq.RemoteAddr = "127.0.0.1:12345"
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, missingReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing token status = %d, want 401", rec.Code)
+	}
+
+	// Wrong Bearer token rejected with 401.
+	wrongReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/hook", strings.NewReader(`{"hook_event_name":"PermissionRequest"}`))
+	wrongReq.RemoteAddr = "127.0.0.1:12345"
+	wrongReq.Header.Set("Authorization", "Bearer wrong")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, wrongReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong token status = %d, want 401", rec.Code)
+	}
+
+	// Non-Bearer scheme rejected with 401.
+	basicReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/hook", strings.NewReader(`{"hook_event_name":"PermissionRequest"}`))
+	basicReq.RemoteAddr = "127.0.0.1:12345"
+	basicReq.Header.Set("Authorization", "Basic hook-secret-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, basicReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("basic auth status = %d, want 401", rec.Code)
+	}
+
+	// Valid Bearer token from IPv6 loopback passes auth (returns `{}` without decision header).
+	okReq := httptest.NewRequest(http.MethodPost, "http://[::1]/hook", strings.NewReader(`{"hook_event_name":"PermissionRequest"}`))
+	okReq.RemoteAddr = "[::1]:12345"
+	okReq.Header.Set("Authorization", "Bearer hook-secret-token")
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, okReq)
+	if rec.Code != http.StatusOK || rec.Body.String() != "{}" {
+		t.Fatalf("valid auth got status=%d body=%q, want (200, {})", rec.Code, rec.Body.String())
+	}
+
+	// Non-loopback check applies even when Token == "".
+	openBridge := NewPermissionHookBridge(nil)
+	rec = httptest.NewRecorder()
+	nonLoopOpen := httptest.NewRequest(http.MethodPost, "http://example.invalid/hook", strings.NewReader(`{}`))
+	nonLoopOpen.RemoteAddr = "203.0.113.10:9999"
+	openBridge.HTTPHandler(nil).ServeHTTP(rec, nonLoopOpen)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("open bridge non-loopback status = %d, want 403", rec.Code)
+	}
 }

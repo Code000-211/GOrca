@@ -1,9 +1,12 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/ext/runtime/plugins"
 	"github.com/Code000-211/GORCA/internal/ext/runtime/skills"
 	"github.com/Code000-211/GORCA/internal/rpc"
 )
@@ -462,4 +466,225 @@ func TestFacadeRemoteExtConcurrentSafety(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestFacadeRemoteExtManagedServerStopAsyncCleanReply(t *testing.T) {
+	d, _, _ := newRemoteExtTestDaemon(t)
+
+	conn, err := net.DialTimeout("unix", d.cfg.SocketPath, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial unix socket: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	tok := ""
+	if meta := d.BootstrapMetadata(); meta.AuthToken != nil {
+		tok = *meta.AuthToken
+	}
+	req := fmt.Sprintf(`{"id":"stop-async-1","authToken":%q,"method":"managedServer.stop","params":{"receiptId":"rcpt-async-1"}}`+"\n", tok)
+	if _, err := conn.Write([]byte(req)); err != nil {
+		t.Fatalf("write managedServer.stop: %v", err)
+	}
+	line, err := bufio.NewReader(conn).ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("expected clean JSON reply without EOF, got err: %v", err)
+	}
+	var resp contracts.RPCResponse
+	if err := json.Unmarshal(line, &resp); err != nil {
+		t.Fatalf("unmarshal reply %q: %v", string(line), err)
+	}
+	if resp.OK == nil || !*resp.OK {
+		t.Fatalf("expected ok managedServer.stop reply, got %+v (err=%+v)", resp, resp.Error)
+	}
+
+	// Daemon should stop asynchronously shortly after flushing reply.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if d.lifecycleState() == StateStopped {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected daemon to reach StateStopped after managedServer.stop, got %s", d.lifecycleState())
+}
+
+func TestFacadeRemoteExtSSHDialOptionsDefaults(t *testing.T) {
+	fakeHome := t.TempDir()
+	sshDir := filepath.Join(fakeHome, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+	edKey := filepath.Join(sshDir, "id_ed25519")
+	rsaKey := filepath.Join(sshDir, "id_rsa")
+	defaultKH := filepath.Join(sshDir, "known_hosts")
+	explicitKey := filepath.Join(sshDir, "custom_key")
+	explicitKH := filepath.Join(sshDir, "custom_known_hosts")
+	for _, f := range []string{edKey, rsaKey, defaultKH, explicitKey} {
+		if err := os.WriteFile(f, []byte("placeholder"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("SSH_AUTH_SOCK", "/tmp/test-orca-ssh-agent.sock")
+
+	// Defaults pick up SSH_AUTH_SOCK, existing ~/.ssh/id_ed25519, ~/.ssh/id_rsa, ~/.ssh/known_hosts.
+	opts := buildSSHDialOptions("example.com", 22, "alice", "", "", 5*time.Second)
+	if opts.Auth.AgentSocketPath != "/tmp/test-orca-ssh-agent.sock" {
+		t.Fatalf("expected AgentSocketPath from SSH_AUTH_SOCK, got %q", opts.Auth.AgentSocketPath)
+	}
+	if len(opts.Auth.IdentityFiles) != 2 || opts.Auth.IdentityFiles[0] != edKey || opts.Auth.IdentityFiles[1] != rsaKey {
+		t.Fatalf("unexpected default IdentityFiles: %+v", opts.Auth.IdentityFiles)
+	}
+	if len(opts.KnownHostsFiles) != 1 || opts.KnownHostsFiles[0] != defaultKH {
+		t.Fatalf("unexpected default KnownHostsFiles: %+v", opts.KnownHostsFiles)
+	}
+
+	// Explicit identity + knownHostsFile are honored and deduplicated.
+	opts2 := buildSSHDialOptions("example.com", 2222, "bob", "~/."+"ssh/custom_key", explicitKH, 5*time.Second)
+	if len(opts2.Auth.IdentityFiles) != 3 || opts2.Auth.IdentityFiles[0] != explicitKey {
+		t.Fatalf("expected explicit identity first, got %+v", opts2.Auth.IdentityFiles)
+	}
+	if len(opts2.KnownHostsFiles) != 1 || opts2.KnownHostsFiles[0] != explicitKH {
+		t.Fatalf("expected explicit known_hosts, got %+v", opts2.KnownHostsFiles)
+	}
+
+	// Nonexistent explicit identity is omitted so BuildAuthMethods does not fail on missing file.
+	opts3 := buildSSHDialOptions("example.com", 22, "bob", filepath.Join(sshDir, "does-not-exist"), "", 5*time.Second)
+	for _, f := range opts3.Auth.IdentityFiles {
+		if strings.Contains(f, "does-not-exist") {
+			t.Fatalf("missing identity file should not be included: %+v", opts3.Auth.IdentityFiles)
+		}
+	}
+}
+
+func TestFacadeRemoteExtLocalPortForward(t *testing.T) {
+	_, r, ctx := newRemoteExtTestDaemon(t)
+
+	// Start a local echo server.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer func() { _ = conn.Close() }()
+				buf := make([]byte, 64)
+				n, err := conn.Read(buf)
+				if err == nil && n > 0 {
+					_, _ = conn.Write(buf[:n])
+				}
+			}(c)
+		}
+	}()
+	remotePort := ln.Addr().(*net.TCPAddr).Port
+
+	started := callExtOK(t, ctx, r, "network.portForward", map[string]any{
+		"op":         "start",
+		"target":     "local",
+		"direction":  "local",
+		"remoteHost": "127.0.0.1",
+		"remotePort": remotePort,
+	})
+	fwd := started["forward"].(map[string]any)
+	fwdID := fwd["ID"].(string)
+	localPort := int(fwd["LocalPort"].(float64))
+
+	listed := callExtOK(t, ctx, r, "network.portForward", map[string]any{"op": "list"})
+	if int(listed["count"].(float64)) < 1 {
+		t.Fatalf("expected active forward in list, got %+v", listed)
+	}
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", localPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial forwarded port %d: %v", localPort, err)
+	}
+	_, _ = conn.Write([]byte("ping"))
+	buf := make([]byte, 16)
+	n, err := conn.Read(buf)
+	_ = conn.Close()
+	if err != nil || string(buf[:n]) != "ping" {
+		t.Fatalf("expected echo 'ping', got %q err=%v", string(buf[:n]), err)
+	}
+
+	callExtOK(t, ctx, r, "network.portForward", map[string]any{"op": "stop", "id": fwdID})
+	listedAfter := callExtOK(t, ctx, r, "network.portForward", map[string]any{"op": "list"})
+	if int(listedAfter["count"].(float64)) != 0 {
+		t.Fatalf("expected 0 active forwards after stop, got %+v", listedAfter)
+	}
+}
+
+func TestFacadeRemoteExtPluginsSetEnabledAndCleanup(t *testing.T) {
+	d, r, ctx := newRemoteExtTestDaemon(t)
+
+	pluginDir := t.TempDir()
+	entry := filepath.Join(pluginDir, "worker.sh")
+	if err := os.WriteFile(entry, []byte("#!/bin/sh\nsleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write worker.sh: %v", err)
+	}
+	manifest := plugins.PluginManifest{
+		ID:         "live-plug",
+		Name:       "Live Plugin",
+		Version:    "1.0.0",
+		Entrypoint: "worker.sh",
+		Transport:  "stdio",
+	}
+
+	installRes := callExtOK(t, ctx, r, "plugins.install", map[string]any{
+		"pluginId": "live-plug",
+		"rootDir":  pluginDir,
+		"manifest": manifest,
+	})
+	if got := installRes["status"]; got != string(contracts.SupervisorRunning) {
+		t.Fatalf("expected installed executable plugin to transition to running, got %+v", installRes)
+	}
+
+	disableRes := callExtOK(t, ctx, r, "plugins.setEnabled", map[string]any{
+		"pluginId": "live-plug",
+		"enabled":  false,
+	})
+	if got := disableRes["status"]; got == string(contracts.SupervisorRunning) {
+		t.Fatalf("expected disabled plugin to stop running, got %+v", disableRes)
+	}
+
+	enableRes := callExtOK(t, ctx, r, "plugins.setEnabled", map[string]any{
+		"pluginId": "live-plug",
+		"enabled":  true,
+	})
+	if got := enableRes["status"]; got != string(contracts.SupervisorRunning) {
+		t.Fatalf("expected re-enabled plugin to start running, got %+v", enableRes)
+	}
+
+	// Verify Daemon.Stop triggers registered AddCleanup and removes per-daemon state.
+	if err := d.Stop(context.Background()); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	remoteExtStatesMu.Lock()
+	_, stillPresent := remoteExtStates[d]
+	remoteExtStatesMu.Unlock()
+	if stillPresent {
+		t.Fatalf("expected remoteExtStates entry for daemon to be cleaned up on Stop")
+	}
+}
+
+func TestFacadeRemoteExtRelayConnectedTruthful(t *testing.T) {
+	d, r, ctx := newRemoteExtTestDaemon(t)
+
+	if d.RelayConnected() {
+		t.Fatalf("expected test daemon RelayConnected() == false")
+	}
+	hosts := callExtOK(t, ctx, r, "mobileRelay.hosts.list", nil)
+	if conn, ok := hosts["connected"].(bool); !ok || conn {
+		t.Fatalf("expected mobileRelay.hosts.list connected=false, got %+v", hosts)
+	}
+	peers := callExtOK(t, ctx, r, "host.peerDesktops", nil)
+	if conn, ok := peers["relayConnected"].(bool); !ok || conn {
+		t.Fatalf("expected host.peerDesktops relayConnected=false, got %+v", peers)
+	}
 }

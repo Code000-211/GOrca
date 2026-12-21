@@ -3,7 +3,9 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/Code000-211/GORCA/internal/bots"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/integrations"
+	"github.com/Code000-211/GORCA/internal/store"
 )
 
 type fakeClock struct {
@@ -241,5 +244,131 @@ func TestSchedulerCircuitBreakerBackoff(t *testing.T) {
 	rec, _ := s.TriggerManual(context.Background(), "fail-auto")
 	if rec.Error != contracts.ErrCircuitOpen.Error() {
 		t.Fatalf("expected circuit_open error, got %q", rec.Error)
+	}
+}
+
+func TestSchedulerBackgroundTickerAndSQLiteHydration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "scheduler.db")
+	st, err := store.Open(ctx, dbPath, store.Options{
+		OwnerID:               "sched-test",
+		DisableCutoverSidecar: true,
+	})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+
+	clk := &fakeClock{now: time.Date(2026, 12, 21, 9, 0, 0, 0, time.UTC)}
+	firedCh := make(chan string, 4)
+	var firedCount atomic.Int64
+
+	s := New(
+		WithClock(clk),
+		WithStore(st),
+		WithRunHandler(func(_ context.Context, a Automation, _ uint64) error {
+			firedCount.Add(1)
+			select {
+			case firedCh <- a.ID:
+			default:
+			}
+			return nil
+		}),
+	)
+
+	if _, err := s.Create(ctx, Automation{
+		ID:      "ticker-auto",
+		Name:    "Every Minute",
+		BotID:   "bot-1",
+		Cron:    "* * * * *",
+		Trigger: TriggerCron,
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Start is idempotent under repeated calls.
+	tctx, cancel := context.WithCancel(ctx)
+	s.Start(tctx, 20*time.Millisecond)
+	s.Start(tctx, 20*time.Millisecond)
+
+	// Advance clock past NextFireAt and wait for background ticker to fire.
+	clk.Advance(time.Minute)
+	select {
+	case id := <-firedCh:
+		if id != "ticker-auto" {
+			t.Fatalf("unexpected fired id %q", id)
+		}
+	case <-time.After(2 * time.Second):
+		s.Stop()
+		cancel()
+		t.Fatalf("timed out waiting for background ticker to fire automation")
+	}
+
+	// Stop is idempotent and exits cleanly.
+	s.Stop()
+	s.Stop()
+	cancel()
+
+	// Verify context cancellation stops ticker cleanly and allows restart.
+	cctx, ccancel := context.WithCancel(ctx)
+	s.Start(cctx, 20*time.Millisecond)
+	ccancel()
+	time.Sleep(35 * time.Millisecond)
+	s.Stop()
+
+	// Concurrent Start/Stop smoke test under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s.Start(ctx, 15*time.Millisecond)
+			time.Sleep(10 * time.Millisecond)
+			s.Stop()
+		}()
+	}
+	wg.Wait()
+
+	// Persist another automation, disable + delete a third, then reopen SQLite.
+	if _, err := s.Create(ctx, Automation{
+		ID:      "temp-auto",
+		Name:    "Temporary",
+		BotID:   "bot-1",
+		Cron:    "0 * * * *",
+		Trigger: TriggerCron,
+		Enabled: true,
+	}); err != nil {
+		t.Fatalf("Create temp: %v", err)
+	}
+	if err := s.Delete(ctx, "temp-auto"); err != nil {
+		t.Fatalf("Delete temp: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close st: %v", err)
+	}
+
+	// Reopen DB and verify auto-hydration in New(WithStore(st2)).
+	st2, err := store.Open(ctx, dbPath, store.Options{
+		OwnerID:               "sched-test",
+		DisableCutoverSidecar: true,
+	})
+	if err != nil {
+		t.Fatalf("store.Open 2: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	s2 := New(WithClock(clk), WithStore(st2))
+	list := s2.List()
+	if len(list) != 1 || list[0].ID != "ticker-auto" {
+		t.Fatalf("expected hydrated ticker-auto only, got %+v", list)
+	}
+	if list[0].LastRunAt.IsZero() {
+		t.Fatalf("expected hydrated LastRunAt to be preserved")
+	}
+	if hist := s2.History("ticker-auto"); len(hist) != int(firedCount.Load()) || len(hist) == 0 {
+		t.Fatalf("expected hydrated history len=%d, got %d", firedCount.Load(), len(hist))
+	}
+	if _, err := s2.Get("temp-auto"); !errors.Is(err, bots.ErrNotFound) {
+		t.Fatalf("expected deleted temp-auto to stay absent after hydration, got %v", err)
 	}
 }

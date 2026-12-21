@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Code000-211/GORCA/internal/agent/acp"
 	"github.com/Code000-211/GORCA/internal/agent/approvals"
 	"github.com/Code000-211/GORCA/internal/contracts"
 )
@@ -27,6 +29,9 @@ const (
 	DefaultHookTokenBytes         = 32
 	DefaultHookReadTimeout        = 10 * time.Second
 	DefaultHookWriteTimeout       = time.Duration(approvals.HoldBudgetMs+5000) * time.Millisecond
+
+	// HookDecisionHeader marks deciding PreToolUse / PermissionRequest hook deliveries.
+	HookDecisionHeader = "x-orca-tool-decision"
 )
 
 // HookServerConfig configures the unified loopback-only HTTP hook listener.
@@ -41,6 +46,8 @@ type HookServerConfig struct {
 }
 
 // HookPayload is the normalized JSON payload accepted by /hook and /hook/{provider}.
+// It captures both Orca-normalized fields and native Claude Code / Codex hook fields.
+// Unknown fields from evolving provider CLIs are ignored cleanly rather than rejected.
 type HookPayload struct {
 	ProviderID        string            `json:"providerId,omitempty"`
 	Agent             string            `json:"agent,omitempty"`
@@ -53,6 +60,15 @@ type HookPayload struct {
 	ExecutionHost     string            `json:"executionHost,omitempty"`
 	WSLDistro         string            `json:"wslDistro,omitempty"`
 	ProviderSessionID string            `json:"providerSessionId,omitempty"`
+	SessionID         string            `json:"session_id,omitempty"`
+	ToolName          string            `json:"tool_name,omitempty"`
+	ToolInput         json.RawMessage   `json:"tool_input,omitempty"`
+	ToolUseID         string            `json:"tool_use_id,omitempty"`
+	RequestID         string            `json:"request_id,omitempty"`
+	CWD               string            `json:"cwd,omitempty"`
+	TranscriptPath    string            `json:"transcript_path,omitempty"`
+	PermissionMode    string            `json:"permission_mode,omitempty"`
+	PromptID          string            `json:"prompt_id,omitempty"`
 	Locator           string            `json:"locator,omitempty"`
 	ParentPaneKey     string            `json:"parentPaneKey,omitempty"`
 	State             AgentState        `json:"state,omitempty"`
@@ -63,6 +79,36 @@ type HookPayload struct {
 	EndedByUser       bool              `json:"endedByUser,omitempty"`
 	PreserveResume    bool              `json:"preserveResume,omitempty"`
 	Facts             map[string]string `json:"facts,omitempty"`
+}
+
+var extraHookProviders = buildExtraHookProviders()
+
+func buildExtraHookProviders() map[string]struct{} {
+	out := map[string]struct{}{
+		"claude": {},
+		"codex":  {},
+		"pi":     {},
+	}
+	for _, id := range acp.AllAgentIDs() {
+		if norm := strings.ToLower(strings.TrimSpace(string(id))); norm != "" {
+			out[norm] = struct{}{}
+		}
+	}
+	return out
+}
+
+func (s *HookServer) resolveHookProvider(raw string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return "", false
+	}
+	if spec, ok := s.registry.Get(norm); ok {
+		return spec.ID, true
+	}
+	if _, ok := extraHookProviders[norm]; ok {
+		return norm, true
+	}
+	return "", false
 }
 
 // HookResponse is the JSON response returned by the hook server.
@@ -282,10 +328,10 @@ func (s *HookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var payload HookPayload
-	if len(strings.TrimSpace(string(bodyBytes))) > 0 {
-		dec := json.NewDecoder(strings.NewReader(string(bodyBytes)))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&payload); err != nil {
+	if len(bytes.TrimSpace(bodyBytes)) > 0 {
+		// Permit unknown fields so real Claude Code / Codex hook payloads never fail
+		// with 400 invalid_json as provider CLIs evolve, while still rejecting malformed JSON.
+		if err := json.Unmarshal(bodyBytes, &payload); err != nil {
 			writeJSON(w, http.StatusBadRequest, HookResponse{Accepted: false, Reason: "invalid_json"})
 			return
 		}
@@ -300,12 +346,12 @@ func (s *HookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 		providerID = payload.Agent
 	}
 	if providerID != "" {
-		if spec, ok := s.registry.Get(providerID); ok {
-			providerID = spec.ID
-		} else {
+		resolved, ok := s.resolveHookProvider(providerID)
+		if !ok {
 			writeJSON(w, http.StatusBadRequest, HookResponse{Accepted: false, Reason: "unknown_provider"})
 			return
 		}
+		providerID = resolved
 	}
 	payload.ProviderID = providerID
 
@@ -323,8 +369,9 @@ func (s *HookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 	}
 	payload.PaneKey = paneKey
 
-	// Route interactive permission requests into T-09 ApprovalBook.
-	if isPermissionEvent(eventName) {
+	// Route deciding interactive permission hooks (PermissionRequest, or PreToolUse with
+	// HookDecisionHeader) into T-09 ApprovalBook.
+	if isDecidingHook(eventName, r.Header.Get(HookDecisionHeader)) {
 		s.handlePermissionHook(w, r, payload)
 		return
 	}
@@ -340,6 +387,11 @@ func (s *HookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	providerSessionID := payload.ProviderSessionID
+	if providerSessionID == "" {
+		providerSessionID = payload.SessionID
+	}
+
 	state := payload.State
 	if state == "" {
 		state = normalizeEventState(eventName)
@@ -351,7 +403,7 @@ func (s *HookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 			ExecutionHost:     payload.ExecutionHost,
 			WSLDistro:         payload.WSLDistro,
 			Agent:             providerID,
-			ProviderSessionID: payload.ProviderSessionID,
+			ProviderSessionID: providerSessionID,
 			Locator:           payload.Locator,
 		},
 		State:         state,
@@ -375,6 +427,12 @@ func (s *HookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 func (s *HookServer) handlePermissionHook(w http.ResponseWriter, r *http.Request, payload HookPayload) {
 	holdID := strings.TrimSpace(payload.HoldID)
 	if holdID == "" {
+		holdID = strings.TrimSpace(payload.ToolUseID)
+	}
+	if holdID == "" {
+		holdID = strings.TrimSpace(payload.RequestID)
+	}
+	if holdID == "" {
 		buf := make([]byte, 8)
 		_, _ = rand.Read(buf)
 		holdID = fmt.Sprintf("hook-%s-%s", payload.PaneKey, hex.EncodeToString(buf))
@@ -388,9 +446,20 @@ func (s *HookServer) handlePermissionHook(w http.ResponseWriter, r *http.Request
 		_ = hold.MarkPersonOnly()
 	}
 
+	providerSessionID := payload.ProviderSessionID
+	if providerSessionID == "" {
+		providerSessionID = payload.SessionID
+	}
 	_, _, _ = s.store.Apply(StatusUpdate{
-		PaneKey:       payload.PaneKey,
-		ProviderID:    payload.ProviderID,
+		PaneKey:    payload.PaneKey,
+		ProviderID: payload.ProviderID,
+		ProviderKey: AgentProviderKey{
+			ExecutionHost:     payload.ExecutionHost,
+			WSLDistro:         payload.WSLDistro,
+			Agent:             payload.ProviderID,
+			ProviderSessionID: providerSessionID,
+			Locator:           payload.Locator,
+		},
 		State:         AgentStatePermission,
 		Revision:      payload.Revision,
 		IncarnationID: payload.IncarnationID,
@@ -409,10 +478,20 @@ func (s *HookServer) handlePermissionHook(w http.ResponseWriter, r *http.Request
 
 	select {
 	case verdict := <-hold.C():
+		var reason string
+		switch hold.Status().Kind {
+		case approvals.HoldTimedOut:
+			reason = "timed_out"
+		case approvals.HoldHookGone:
+			reason = "hook_gone"
+		case approvals.HoldQuitCancelled:
+			reason = "quit_cancelled"
+		}
 		writeJSON(w, http.StatusOK, HookResponse{
 			Accepted: true,
 			Applied:  true,
 			Decision: verdict.ToContract(),
+			Reason:   reason,
 		})
 	case <-r.Context().Done():
 		_ = hold.HookGone()
@@ -423,6 +502,19 @@ func (s *HookServer) handlePermissionHook(w http.ResponseWriter, r *http.Request
 			Reason:   "hook_gone",
 		})
 	}
+}
+
+func isDecidingHook(event, decisionHeader string) bool {
+	if isPermissionEvent(event) {
+		return true
+	}
+	if strings.TrimSpace(decisionHeader) != "" {
+		switch strings.ToLower(strings.TrimSpace(event)) {
+		case "pretooluse", "pre_tool_use", "pre_tool":
+			return true
+		}
+	}
+	return false
 }
 
 func isPermissionEvent(event string) bool {
@@ -447,7 +539,7 @@ func normalizeEventState(event string) AgentState {
 	switch strings.ToLower(strings.TrimSpace(event)) {
 	case "sessionstart", "session_start", "stop":
 		return AgentStateIdle
-	case "userpromptsubmit", "pretooluse", "pre_tool", "posttooluse", "post_tool", "postcompact":
+	case "userpromptsubmit", "pretooluse", "pre_tool_use", "pre_tool", "posttooluse", "post_tool_use", "post_tool", "postcompact":
 		return AgentStateWorking
 	case "notification", "waiting":
 		return AgentStateWaiting

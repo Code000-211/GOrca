@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +34,7 @@ const (
 	defaultTerminalCols        = uint16(80)
 	defaultTerminalRows        = uint16(24)
 
+	settingKeyFlat                     = "settings.flat"
 	settingKeyAgentLaunch              = "agentLaunch"
 	settingKeyTerminalQuickCommands    = "terminalQuickCommands"
 	settingKeyNativeChatSessionOptions = "nativeChatSessionOptions"
@@ -46,6 +49,9 @@ const (
 	uiKeyFeatureInteractions      = "ui.featureInteractions"
 	uiKeyWorkspaceNotifMuted      = "ui.workspaceNotificationMuted"
 	layoutSnapshotSettingPrefix   = "layout.snapshot."
+	settingKeySessionTabsState    = "session.tabs.state"
+	settingKeyWindowState         = "window.state"
+	terminalMetaSettingPrefix     = "terminal.meta."
 	defaultShellFallback          = "/bin/sh"
 	defaultNotificationRetentionM = 512
 )
@@ -57,7 +63,9 @@ type terminalMeta struct {
 	TabID          string            `json:"tabId,omitempty"`
 	PaneID         string            `json:"paneId,omitempty"`
 	PaneKey        string            `json:"paneKey,omitempty"`
+	LeafID         string            `json:"leafId,omitempty"`
 	WindowID       string            `json:"windowId,omitempty"`
+	KeepOpen       bool              `json:"keepOpen,omitempty"`
 	ParentID       string            `json:"parentSessionId,omitempty"`
 	SplitDirection string            `json:"splitDirection,omitempty"`
 	Title          string            `json:"title,omitempty"`
@@ -85,6 +93,7 @@ type terminalMeta struct {
 	CreatedAt      int64             `json:"createdAt"`
 	UpdatedAt      int64             `json:"updatedAt"`
 	scrollback     []byte
+	inMemory       bool
 }
 
 func (m *terminalMeta) clone() terminalMeta {
@@ -220,7 +229,8 @@ type sidebarSessionState struct {
 }
 
 type terminalUIState struct {
-	seq atomic.Uint64
+	seq         atomic.Uint64
+	hydrateOnce sync.Once
 
 	// Leaf mutex: NEVER held while acquiring d.mu, d.ptyIDsMu, d.ptyMux,
 	// d.ownershipContract, d.store, or calling d.events.Publish.
@@ -523,6 +533,18 @@ func (d *Daemon) registerTerminalUIDomainFacades(r *rpc.Router) {
 		return
 	}
 	st := newTerminalUIState()
+	d.AddCleanup(func() {
+		st.mu.Lock()
+		for id, up := range st.uploads {
+			up.Buf.Reset()
+			delete(st.uploads, id)
+		}
+		clear(st.subscriptions)
+		clear(st.claudeViews)
+		clear(st.sidebarSessions)
+		st.desktopEvents = nil
+		st.mu.Unlock()
+	})
 
 	d.registerTerminalMethods(r, st)
 	d.registerTerminalDaemonMethods(r, st)
@@ -569,28 +591,352 @@ func (d *Daemon) writeSettingJSON(ctx context.Context, key string, raw json.RawM
 	return d.store.SetSetting(ctx, key, val)
 }
 
+type persistedTabsState struct {
+	Tabs       map[string]tabRecord `json:"tabs"`
+	TabOrder   []string             `json:"tabOrder"`
+	ActiveTabs map[string]string    `json:"activeTabs"`
+	ClosedTabs []tabRecord          `json:"closedTabs,omitempty"`
+}
+
+type persistedWindowState struct {
+	Windows    map[string]windowRecord `json:"windows"`
+	FocusedWin string                  `json:"focusedWindowId,omitempty"`
+}
+
+func firstNonEmptyTUI(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseEnvParam(raw json.RawMessage) ([]string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	var list []string
+	if err := json.Unmarshal(trimmed, &list); err == nil {
+		return list, nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal(trimmed, &m); err == nil {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := make([]string, 0, len(keys))
+		for _, k := range keys {
+			out = append(out, k+"="+m[k])
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("%w: env must be []string or map[string]string", contracts.ErrInvalidParams)
+}
+
+func isInternalSettingKey(k string) bool {
+	return k == settingKeyFlat ||
+		k == settingKeySessionTabsState ||
+		k == settingKeyWindowState ||
+		strings.HasPrefix(k, layoutSnapshotSettingPrefix) ||
+		strings.HasPrefix(k, terminalMetaSettingPrefix) ||
+		strings.HasPrefix(k, uiKeyPrefix)
+}
+
+func (d *Daemon) defaultFlatSettings() map[string]any {
+	machineName := ""
+	if d != nil && d.cfg.MachineID != "" {
+		machineName = d.cfg.MachineID
+	} else if h, err := os.Hostname(); err == nil {
+		machineName = h
+	}
+	return map[string]any{
+		"machineName":             machineName,
+		"botsEnabled":             false,
+		"agentStatusHooksEnabled": true,
+		"defaultTuiAgent":         "claude",
+		"theme":                   "dark",
+	}
+}
+
+func bumpSeqFromID(st *terminalUIState, id string) {
+	if idx := strings.LastIndexByte(id, '-'); idx >= 0 && idx+1 < len(id) {
+		if n, err := strconv.ParseUint(id[idx+1:], 10, 64); err == nil {
+			for {
+				cur := st.seq.Load()
+				if n <= cur || st.seq.CompareAndSwap(cur, n) {
+					break
+				}
+			}
+		}
+	}
+}
+
+func (d *Daemon) ensureTerminalUIHydrated(ctx context.Context, st *terminalUIState) {
+	if d.store == nil {
+		return
+	}
+	st.hydrateOnce.Do(func() {
+		settingsList, _ := d.store.ListSettings(ctx)
+		sessionsList, _ := d.store.ListSessions(ctx, "")
+
+		hydratedLayouts := make(map[string]layoutSnapshot)
+		var maxLayoutVer uint64
+		var hydratedTabs persistedTabsState
+		var hasTabs bool
+		var hydratedWins persistedWindowState
+		var hasWins bool
+		hydratedTerms := make(map[string]terminalMeta)
+
+		for _, rec := range settingsList {
+			switch {
+			case strings.HasPrefix(rec.Key, layoutSnapshotSettingPrefix):
+				var snap layoutSnapshot
+				if err := json.Unmarshal([]byte(rec.ValueJSON), &snap); err == nil {
+					if snap.Scope == "" {
+						snap.Scope = strings.TrimPrefix(rec.Key, layoutSnapshotSettingPrefix)
+					}
+					hydratedLayouts[snap.Scope] = snap
+					if snap.Version > maxLayoutVer {
+						maxLayoutVer = snap.Version
+					}
+				}
+			case rec.Key == settingKeySessionTabsState:
+				if err := json.Unmarshal([]byte(rec.ValueJSON), &hydratedTabs); err == nil {
+					hasTabs = true
+				}
+			case rec.Key == settingKeyWindowState:
+				if err := json.Unmarshal([]byte(rec.ValueJSON), &hydratedWins); err == nil {
+					hasWins = true
+				}
+			case strings.HasPrefix(rec.Key, terminalMetaSettingPrefix):
+				var meta terminalMeta
+				if err := json.Unmarshal([]byte(rec.ValueJSON), &meta); err == nil && meta.SessionID != "" {
+					hydratedTerms[meta.SessionID] = meta
+				}
+			}
+		}
+
+		for _, sessRec := range sessionsList {
+			if sessRec.Kind != "terminal" || sessRec.ID == "" {
+				continue
+			}
+			if _, exists := hydratedTerms[sessRec.ID]; exists {
+				continue
+			}
+			var meta terminalMeta
+			if err := json.Unmarshal([]byte(sessRec.MetaJSON), &meta); err != nil {
+				continue
+			}
+			if meta.SessionID == "" {
+				meta.SessionID = sessRec.ID
+			}
+			if meta.WorktreeID == "" {
+				meta.WorktreeID = sessRec.WorktreeID
+			}
+			if meta.IncarnationID == 0 {
+				meta.IncarnationID = sessRec.IncarnationID
+			}
+			hydratedTerms[meta.SessionID] = meta
+		}
+
+		liveSet := make(map[string]bool, len(hydratedTerms))
+		if d.ptyMux != nil {
+			for sid := range hydratedTerms {
+				if _, ok := d.ptyMux.Session(sid); ok {
+					liveSet[sid] = true
+				}
+			}
+		}
+
+		st.mu.Lock()
+		for scope, snap := range hydratedLayouts {
+			if _, exists := st.layouts[scope]; !exists {
+				st.layouts[scope] = snap
+			}
+		}
+		if maxLayoutVer > st.layoutVer {
+			st.layoutVer = maxLayoutVer
+		}
+		if hasWins {
+			for id, w := range hydratedWins.Windows {
+				if _, exists := st.windows[id]; !exists {
+					cp := w.clone()
+					st.windows[id] = &cp
+					bumpSeqFromID(st, id)
+				}
+			}
+			if st.focusedWin == "" && hydratedWins.FocusedWin != "" {
+				st.focusedWin = hydratedWins.FocusedWin
+			}
+		}
+		if hasTabs {
+			for id, tab := range hydratedTabs.Tabs {
+				if _, exists := st.tabs[id]; !exists {
+					cp := tab.clone()
+					st.tabs[id] = &cp
+					bumpSeqFromID(st, id)
+					if cp.SessionID != "" {
+						st.addTermToTabLocked(id, cp.SessionID)
+					}
+				}
+			}
+			if len(st.tabOrder) == 0 && len(hydratedTabs.TabOrder) > 0 {
+				for _, id := range hydratedTabs.TabOrder {
+					if _, exists := st.tabs[id]; exists {
+						st.tabOrder = append(st.tabOrder, id)
+					}
+				}
+			}
+			for wtID, tabID := range hydratedTabs.ActiveTabs {
+				if _, exists := st.activeTabs[wtID]; !exists {
+					st.activeTabs[wtID] = tabID
+				}
+			}
+			if len(st.closedTabs) == 0 && len(hydratedTabs.ClosedTabs) > 0 {
+				st.closedTabs = append([]tabRecord(nil), hydratedTabs.ClosedTabs...)
+			}
+		}
+		for sid, meta := range hydratedTerms {
+			if _, exists := st.terminals[sid]; exists {
+				continue
+			}
+			cp := meta.clone()
+			if !liveSet[sid] && !cp.Exited {
+				cp.Severed = true
+			}
+			st.terminals[sid] = &cp
+			bumpSeqFromID(st, sid)
+			if cp.PaneID != "" {
+				st.paneToTerm[cp.PaneID] = sid
+			}
+			if cp.PaneKey != "" {
+				st.paneToTerm[cp.PaneKey] = sid
+			}
+			if cp.TabID != "" {
+				st.addTermToTabLocked(cp.TabID, sid)
+			}
+			if cp.WindowID != "" {
+				st.addPtyToWindowLocked(cp.WindowID, sid)
+			}
+			if st.activeTerm == "" {
+				st.activeTerm = sid
+			}
+		}
+		st.mu.Unlock()
+	})
+}
+
+func (d *Daemon) persistTabs(ctx context.Context, st *terminalUIState) {
+	if d.store == nil {
+		return
+	}
+	st.mu.RLock()
+	state := persistedTabsState{
+		Tabs:       make(map[string]tabRecord, len(st.tabs)),
+		TabOrder:   append([]string(nil), st.tabOrder...),
+		ActiveTabs: make(map[string]string, len(st.activeTabs)),
+		ClosedTabs: append([]tabRecord(nil), st.closedTabs...),
+	}
+	for id, t := range st.tabs {
+		state.Tabs[id] = t.clone()
+	}
+	for k, v := range st.activeTabs {
+		state.ActiveTabs[k] = v
+	}
+	st.mu.RUnlock()
+	if encoded, err := json.Marshal(state); err == nil {
+		_ = d.writeSettingJSON(ctx, settingKeySessionTabsState, encoded)
+	}
+}
+
+func (d *Daemon) persistWindows(ctx context.Context, st *terminalUIState) {
+	if d.store == nil {
+		return
+	}
+	st.mu.RLock()
+	state := persistedWindowState{
+		Windows:    make(map[string]windowRecord, len(st.windows)),
+		FocusedWin: st.focusedWin,
+	}
+	for id, w := range st.windows {
+		state.Windows[id] = w.clone()
+	}
+	st.mu.RUnlock()
+	if encoded, err := json.Marshal(state); err == nil {
+		_ = d.writeSettingJSON(ctx, settingKeyWindowState, encoded)
+	}
+}
+
+func (d *Daemon) persistTerminalMeta(ctx context.Context, snap terminalMeta) {
+	if d.store == nil || snap.SessionID == "" {
+		return
+	}
+	rawMeta, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	_ = d.writeSettingJSON(ctx, terminalMetaSettingPrefix+snap.SessionID, rawMeta)
+	if snap.WorktreeID != "" {
+		state := "alive"
+		if snap.Exited {
+			state = "exited"
+		} else if snap.Severed {
+			state = "severed"
+		}
+		_ = d.store.UpsertSession(ctx, store.SessionRecord{
+			ID:            snap.SessionID,
+			WorktreeID:    snap.WorktreeID,
+			Kind:          "terminal",
+			State:         state,
+			IncarnationID: snap.IncarnationID,
+			MetaJSON:      string(rawMeta),
+		})
+	}
+}
+
+func (d *Daemon) deleteTerminalMeta(ctx context.Context, sessionID string) {
+	if d.store == nil || sessionID == "" {
+		return
+	}
+	_ = d.store.DeleteSession(ctx, sessionID)
+	_ = d.store.DeleteSetting(ctx, terminalMetaSettingPrefix+sessionID)
+}
+
 type spawnTerminalReq struct {
 	SessionID  string
 	WorktreeID string
 	TabID      string
 	PaneID     string
 	PaneKey    string
+	LeafID     string
 	WindowID   string
+	KeepOpen   bool
 	ParentID   string
 	SplitDir   string
 	Title      string
 	PaneTitle  string
 	Shell      string
+	Command    string
+	Args       []string
+	Env        []string
+	EnvDelete  []string
+	ExtraEnv   map[string]string
 	Cwd        string
 	AgentID    string
 	Cols       uint16
 	Rows       uint16
+	InMemory   bool
 }
 
 func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, req spawnTerminalReq) (terminalMeta, error) {
 	if d.ptyMux == nil {
 		return terminalMeta{}, fmt.Errorf("%w: pty multiplexer unavailable", contracts.ErrUnavailable)
 	}
+	d.ensureTerminalUIHydrated(ctx, st)
 	cols, rows := normalizeDims(req.Cols, req.Rows)
 	sid := strings.TrimSpace(req.SessionID)
 	if sid == "" {
@@ -610,7 +956,41 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 		)
 	}
 
-	inc, err := d.ptyMux.Spawn(ctx, sid, cols, rows)
+	var (
+		inc uint64
+		err error
+	)
+	shell := req.Shell
+	if shell == "" {
+		shell = defaultShell()
+	}
+	if req.InMemory {
+		inc, err = d.ptyMux.Spawn(ctx, sid, cols, rows)
+	} else {
+		cmdName := req.Command
+		cmdArgs := append([]string(nil), req.Args...)
+		if cmdName != "" && len(cmdArgs) == 0 {
+			if _, lookErr := exec.LookPath(cmdName); lookErr != nil && strings.ContainsAny(cmdName, " \t;|&><") {
+				cmdArgs = []string{"-c", cmdName}
+				cmdName = shell
+			}
+		}
+		spawnCtx := d.LiveContext()
+		if spawnCtx.Err() != nil {
+			spawnCtx = ctx
+		}
+		inc, err = d.ptyMux.SpawnWithOptions(spawnCtx, sid, pty.SpawnOptions{
+			Cwd:       req.Cwd,
+			Shell:     shell,
+			Command:   cmdName,
+			Args:      cmdArgs,
+			Env:       req.Env,
+			EnvDelete: req.EnvDelete,
+			Cols:      cols,
+			Rows:      rows,
+			ExtraEnv:  req.ExtraEnv,
+		})
+	}
 	if err != nil {
 		return terminalMeta{}, err
 	}
@@ -623,11 +1003,7 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 	d.ptyIDsMu.Unlock()
 
 	now := time.Now().UnixMilli()
-	shell := req.Shell
-	if shell == "" {
-		shell = defaultShell()
-	}
-	paneID := req.PaneID
+	paneID := firstNonEmptyTUI(req.PaneID, req.LeafID)
 	if paneID == "" {
 		paneID = "pane-" + sid
 	}
@@ -656,9 +1032,17 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 	}
 	meta.PaneID = paneID
 	meta.PaneKey = paneKey
+	if req.LeafID != "" {
+		meta.LeafID = req.LeafID
+	}
+	if req.KeepOpen {
+		meta.KeepOpen = true
+	}
+	winChanged := false
 	if req.WindowID != "" {
 		meta.WindowID = req.WindowID
 		st.addPtyToWindowLocked(req.WindowID, sid)
+		winChanged = true
 	}
 	if req.ParentID != "" {
 		meta.ParentID = req.ParentID
@@ -687,6 +1071,7 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 	meta.Orphan = false
 	meta.Sleeping = false
 	meta.Paused = false
+	meta.inMemory = req.InMemory
 	meta.UpdatedAt = now
 	st.paneToTerm[paneID] = sid
 	st.paneToTerm[paneKey] = sid
@@ -697,16 +1082,9 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 	snap := meta.clone()
 	st.mu.Unlock()
 
-	if d.store != nil {
-		rawMeta, _ := json.Marshal(snap)
-		_ = d.store.UpsertSession(ctx, store.SessionRecord{
-			ID:            sid,
-			WorktreeID:    snap.WorktreeID,
-			Kind:          "terminal",
-			State:         "alive",
-			IncarnationID: inc,
-			MetaJSON:      string(rawMeta),
-		})
+	d.persistTerminalMeta(ctx, snap)
+	if winChanged {
+		d.persistWindows(ctx, st)
 	}
 	d.publishUIEvent("terminal.created", snap)
 	return snap, nil
@@ -778,37 +1156,57 @@ func (d *Daemon) resolveSessionAndInc(st *terminalUIState, sessionID, paneID, pa
 func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SessionID  string `json:"sessionId"`
-			WorktreeID string `json:"worktreeId"`
-			TabID      string `json:"tabId"`
-			PaneID     string `json:"paneId"`
-			PaneKey    string `json:"paneKey"`
-			WindowID   string `json:"windowId"`
-			Title      string `json:"title"`
-			PaneTitle  string `json:"paneTitle"`
-			Shell      string `json:"shell"`
-			Cwd        string `json:"cwd"`
-			AgentID    string `json:"agentId"`
-			Cols       uint16 `json:"cols"`
-			Rows       uint16 `json:"rows"`
+			SessionID   string          `json:"sessionId"`
+			ID          string          `json:"id"`
+			WorktreeID  string          `json:"worktreeId"`
+			Worktree    string          `json:"worktree"`
+			TabID       string          `json:"tabId"`
+			PaneID      string          `json:"paneId"`
+			PaneKey     string          `json:"paneKey"`
+			LeafID      string          `json:"leafId"`
+			WindowID    string          `json:"windowId"`
+			KeepOpen    bool            `json:"keepOpen"`
+			Title       string          `json:"title"`
+			PaneTitle   string          `json:"paneTitle"`
+			Shell       string          `json:"shell"`
+			Command     string          `json:"command"`
+			Args        []string        `json:"args"`
+			Env         json.RawMessage `json:"env"`
+			EnvToDelete []string        `json:"envToDelete"`
+			Cwd         string          `json:"cwd"`
+			AgentID     string          `json:"agentId"`
+			Cols        uint16          `json:"cols"`
+			Rows        uint16          `json:"rows"`
+			InMemory    bool            `json:"inMemory"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		envList, err := parseEnvParam(p.Env)
+		if err != nil {
+			return nil, err
+		}
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
-			SessionID:  p.SessionID,
-			WorktreeID: p.WorktreeID,
+			SessionID:  firstNonEmptyTUI(p.SessionID, p.ID),
+			WorktreeID: firstNonEmptyTUI(p.WorktreeID, p.Worktree),
 			TabID:      p.TabID,
 			PaneID:     p.PaneID,
 			PaneKey:    p.PaneKey,
+			LeafID:     p.LeafID,
 			WindowID:   p.WindowID,
+			KeepOpen:   p.KeepOpen,
 			Title:      p.Title,
 			PaneTitle:  p.PaneTitle,
 			Shell:      p.Shell,
+			Command:    p.Command,
+			Args:       p.Args,
+			Env:        envList,
+			EnvDelete:  p.EnvToDelete,
 			Cwd:        p.Cwd,
 			AgentID:    p.AgentID,
 			Cols:       p.Cols,
 			Rows:       p.Rows,
+			InMemory:   p.InMemory,
 		})
 		if err != nil {
 			return nil, err
@@ -816,7 +1214,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		return snap, nil
 	})
 
-	r.Register("terminal.list", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.list", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WorktreeID string `json:"worktreeId"`
 			WindowID   string `json:"windowId"`
@@ -825,6 +1223,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		d.ptyIDsMu.Lock()
 		idsMap := make(map[string]uint64, len(d.ptyIDs))
 		for id, inc := range d.ptyIDs {
@@ -866,9 +1265,10 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"terminals": out, "count": len(out)}, nil
 	})
 
-	r.Register("terminal.show", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.show", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 			PaneID    string `json:"paneId"`
 			PaneKey   string `json:"paneKey"`
 			TabID     string `json:"tabId"`
@@ -876,7 +1276,8 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, p.PaneID, p.PaneKey, p.TabID, 0)
+		d.ensureTerminalUIHydrated(ctx, st)
+		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, p.TabID, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -895,25 +1296,33 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.send", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
 			PaneID        string `json:"paneId"`
 			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
 			Data          string `json:"data"`
+			Text          string `json:"text"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, p.SessionID, p.PaneID, p.PaneKey, "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
-		data := []byte(p.Data)
+		payload := p.Data
+		if payload == "" {
+			payload = p.Text
+		}
+		data := []byte(payload)
 		if err := d.ptyMux.Write(sid, inc, data); err != nil {
 			return nil, err
 		}
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
-			m.appendScrollback(data)
+			if m.inMemory {
+				m.appendScrollback(data)
+			}
 			m.UpdatedAt = time.Now().UnixMilli()
 		}
 		st.mu.Unlock()
@@ -927,6 +1336,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.read", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
 			PaneID        string `json:"paneId"`
 			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
@@ -937,7 +1347,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, p.SessionID, p.PaneID, p.PaneKey, "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -966,6 +1376,20 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		frame, err := d.ptyMux.NextFrame(readCtx, sid, inc, p.AfterSeq)
 		if err != nil {
+			if p.TimeoutMs > 0 && errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+				latest := sess.Snapshot()
+				return map[string]any{
+					"sessionId":     sid,
+					"incarnationId": inc,
+					"seq":           latest.HeadSeq,
+					"oldestSeq":     pty.OldestSeq(latest),
+					"data":          "",
+					"resync":        false,
+					"timedOut":      true,
+					"exited":        latest.TermState == pty.TermExited,
+					"exitCode":      latest.ExitCode,
+				}, nil
+			}
 			return nil, err
 		}
 		return map[string]any{
@@ -1008,19 +1432,29 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("terminal.clearBuffer", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SessionID string `json:"sessionId"`
-			PaneID    string `json:"paneId"`
+			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
+			PaneID        string `json:"paneId"`
+			PaneKey       string `json:"paneKey"`
+			IncarnationID uint64 `json:"incarnationId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, p.PaneID, "", "", 0)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
 		var head uint64
-		if sess, ok := d.ptyMux.Session(sid); ok {
-			head = sess.HeadSeq()
+		if d.ptyMux != nil {
+			if err := d.ptyMux.ClearBuffer(sid, inc); err != nil {
+				if p.IncarnationID != 0 || !errors.Is(err, pty.ErrSessionNotFound) {
+					return nil, err
+				}
+			}
+			if sess, ok := d.ptyMux.Session(sid); ok {
+				head = sess.HeadSeq()
+			}
 		}
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
@@ -1036,7 +1470,9 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.focus", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
 			PaneID        string `json:"paneId"`
+			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
 			ClientID      string `json:"clientId"`
 			Role          string `json:"role"`
@@ -1044,7 +1480,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, p.SessionID, p.PaneID, "", "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -1071,6 +1507,9 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.resizeForClient", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
+			PaneID        string `json:"paneId"`
+			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
 			ClientID      string `json:"clientId"`
 			Cols          uint16 `json:"cols"`
@@ -1079,7 +1518,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -1103,12 +1542,15 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.stop", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
+			PaneID        string `json:"paneId"`
+			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -1126,30 +1568,41 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.stopExact", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
+			PaneID        string `json:"paneId"`
+			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.SessionID == "" || p.IncarnationID == 0 {
+		rawSID := firstNonEmptyTUI(p.SessionID, p.ID)
+		if rawSID == "" && (p.PaneID != "" || p.PaneKey != "") {
+			st.mu.RLock()
+			rawSID, _ = st.resolveSessionIDLocked("", p.PaneID, p.PaneKey, "")
+			st.mu.RUnlock()
+		}
+		if rawSID == "" || p.IncarnationID == 0 {
 			return nil, fmt.Errorf("%w: sessionId and incarnationId are required", contracts.ErrInvalidParams)
 		}
-		if err := d.ptyMux.BeginTermination(p.SessionID, p.IncarnationID); err != nil {
+		if err := d.ptyMux.BeginTermination(rawSID, p.IncarnationID); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "sessionId": p.SessionID, "incarnationId": p.IncarnationID}, nil
+		return map[string]any{"ok": true, "sessionId": rawSID, "incarnationId": p.IncarnationID}, nil
 	})
 
 	r.Register("terminal.close", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
 			PaneID        string `json:"paneId"`
+			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, p.SessionID, p.PaneID, "", "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -1160,9 +1613,13 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		delete(d.ptyIDs, sid)
 		d.ptyIDsMu.Unlock()
 
+		winChanged := false
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
-			st.removePtyFromWindowLocked(m.WindowID, sid)
+			if m.WindowID != "" {
+				st.removePtyFromWindowLocked(m.WindowID, sid)
+				winChanged = true
+			}
 			st.removeTermFromTabLocked(m.TabID, sid)
 			delete(st.paneToTerm, m.PaneID)
 			delete(st.paneToTerm, m.PaneKey)
@@ -1173,8 +1630,9 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			st.activeTerm = ""
 		}
 		st.mu.Unlock()
-		if d.store != nil {
-			_ = d.store.DeleteSession(ctx, sid)
+		d.deleteTerminalMeta(ctx, sid)
+		if winChanged {
+			d.persistWindows(ctx, st)
 		}
 		d.publishUIEvent("terminal.closed", map[string]any{"sessionId": sid, "incarnationId": inc})
 		return map[string]any{"ok": true, "sessionId": sid, "incarnationId": inc}, nil
@@ -1199,15 +1657,13 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		st.activeTerm = ""
 		clear(st.tabToTerms)
 		st.mu.Unlock()
-		if d.store != nil {
-			for _, id := range ids {
-				_ = d.store.DeleteSession(ctx, id)
-			}
+		for _, id := range ids {
+			d.deleteTerminalMeta(ctx, id)
 		}
 		return map[string]any{"closed": len(ids)}, nil
 	})
 
-	r.Register("terminal.closeTab", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.closeTab", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			TabID string `json:"tabId"`
 		}
@@ -1233,6 +1689,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			d.ptyIDsMu.Lock()
 			delete(d.ptyIDs, sid)
 			d.ptyIDsMu.Unlock()
+			d.deleteTerminalMeta(ctx, sid)
 		}
 		return map[string]any{"ok": true, "tabId": p.TabID, "closed": closed}, nil
 	})
@@ -1240,6 +1697,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.split", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 			Direction string `json:"direction"`
 			NewID     string `json:"newSessionId"`
 			TabID     string `json:"tabId"`
@@ -1247,6 +1705,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			Cols      uint16 `json:"cols"`
 			Rows      uint16 `json:"rows"`
 			Cwd       string `json:"cwd"`
+			InMemory  *bool  `json:"inMemory"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -1255,13 +1714,16 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if dir == "" {
 			dir = "horizontal"
 		}
+		parentSID := firstNonEmptyTUI(p.SessionID, p.ID)
 		var worktreeID, tabID, winID, cwd string
+		var parentInMem bool
 		st.mu.RLock()
-		if parent, ok := st.terminals[p.SessionID]; ok {
+		if parent, ok := st.terminals[parentSID]; ok {
 			worktreeID = parent.WorktreeID
 			tabID = parent.TabID
 			winID = parent.WindowID
 			cwd = parent.Cwd
+			parentInMem = parent.inMemory
 		}
 		st.mu.RUnlock()
 		if p.TabID != "" {
@@ -1270,33 +1732,39 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if p.Cwd != "" {
 			cwd = p.Cwd
 		}
+		inMem := parentInMem
+		if p.InMemory != nil {
+			inMem = *p.InMemory
+		}
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
 			SessionID:  p.NewID,
 			WorktreeID: worktreeID,
 			TabID:      tabID,
 			PaneID:     p.PaneID,
 			WindowID:   winID,
-			ParentID:   p.SessionID,
+			ParentID:   parentSID,
 			SplitDir:   dir,
 			Cwd:        cwd,
 			Cols:       p.Cols,
 			Rows:       p.Rows,
+			InMemory:   inMem,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"terminal": snap, "direction": dir, "parentSessionId": p.SessionID}, nil
+		return map[string]any{"terminal": snap, "direction": dir, "parentSessionId": parentSID}, nil
 	})
 
-	r.Register("terminal.rename", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.rename", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 			Title     string `json:"title"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", 0)
+		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), "", "", "", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1308,21 +1776,25 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		m.Title = p.Title
 		m.UpdatedAt = time.Now().UnixMilli()
+		snap := m.clone()
 		st.mu.Unlock()
+		d.persistTerminalMeta(ctx, snap)
 		d.publishUIEvent("terminal.renamed", map[string]any{"sessionId": sid, "title": p.Title})
 		return map[string]any{"ok": true, "sessionId": sid, "title": p.Title}, nil
 	})
 
-	r.Register("terminal.setPaneTitle", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.setPaneTitle", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 			PaneID    string `json:"paneId"`
+			PaneKey   string `json:"paneKey"`
 			Title     string `json:"title"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, p.PaneID, "", "", 0)
+		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1334,7 +1806,9 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		m.PaneTitle = p.Title
 		m.UpdatedAt = time.Now().UnixMilli()
+		snap := m.clone()
 		st.mu.Unlock()
+		d.persistTerminalMeta(ctx, snap)
 		return map[string]any{"ok": true, "sessionId": sid, "paneTitle": p.Title}, nil
 	})
 
@@ -1354,9 +1828,10 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"sessionId": p.SessionID, "mode": mode}, nil
 	})
 
-	r.Register("terminal.setDisplayMode", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.setDisplayMode", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 			Mode      string `json:"mode"`
 		}
 		if err := decodeParams(params, &p); err != nil {
@@ -1366,16 +1841,23 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if mode == "" {
 			mode = "normal"
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", 0)
+		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), "", "", "", 0)
 		if err != nil {
 			return nil, err
 		}
+		var snap terminalMeta
+		var found bool
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
 			m.DisplayMode = mode
 			m.UpdatedAt = time.Now().UnixMilli()
+			snap = m.clone()
+			found = true
 		}
 		st.mu.Unlock()
+		if found {
+			d.persistTerminalMeta(ctx, snap)
+		}
 		return map[string]any{"ok": true, "sessionId": sid, "mode": mode}, nil
 	})
 
@@ -1395,24 +1877,32 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"sessionId": p.SessionID, "enabled": enabled}, nil
 	})
 
-	r.Register("terminal.setAutoRestoreFit", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.setAutoRestoreFit", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 			Enabled   bool   `json:"enabled"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", 0)
+		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), "", "", "", 0)
 		if err != nil {
 			return nil, err
 		}
+		var snap terminalMeta
+		var found bool
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
 			m.AutoRestoreFit = p.Enabled
 			m.UpdatedAt = time.Now().UnixMilli()
+			snap = m.clone()
+			found = true
 		}
 		st.mu.Unlock()
+		if found {
+			d.persistTerminalMeta(ctx, snap)
+		}
 		return map[string]any{"ok": true, "sessionId": sid, "enabled": p.Enabled}, nil
 	})
 
@@ -1450,15 +1940,16 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"ok": true, "sessionId": sid, "cols": cols, "rows": rows}, nil
 	})
 
-	r.Register("terminal.setViewerColors", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.setViewerColors", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string            `json:"sessionId"`
+			ID        string            `json:"id"`
 			Colors    map[string]string `json:"colors"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", 0)
+		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), "", "", "", 0)
 		if err != nil {
 			return nil, err
 		}
@@ -1466,35 +1957,50 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		for k, v := range p.Colors {
 			cp[k] = v
 		}
+		var snap terminalMeta
+		var found bool
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
 			m.ViewerColors = cp
 			m.UpdatedAt = time.Now().UnixMilli()
+			snap = m.clone()
+			found = true
 		}
 		st.mu.Unlock()
+		if found {
+			d.persistTerminalMeta(ctx, snap)
+		}
 		return map[string]any{"ok": true, "sessionId": sid, "colors": cp}, nil
 	})
 
-	r.Register("terminal.updateViewport", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.updateViewport", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 			Top       int    `json:"top"`
 			Height    int    `json:"height"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, _, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", 0)
+		sid, _, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), "", "", "", 0)
 		if err != nil {
 			return nil, err
 		}
+		var snap terminalMeta
+		var found bool
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
 			m.ViewportTop = p.Top
 			m.ViewportHeight = p.Height
 			m.UpdatedAt = time.Now().UnixMilli()
+			snap = m.clone()
+			found = true
 		}
 		st.mu.Unlock()
+		if found {
+			d.persistTerminalMeta(ctx, snap)
+		}
 		return map[string]any{"ok": true, "sessionId": sid, "top": p.Top, "height": p.Height}, nil
 	})
 
@@ -1641,7 +2147,8 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"ok": true, "recovered": true, "sessionId": sid, "incarnationId": inc}, nil
 	})
 
-	r.Register("terminal.resolveActive", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("terminal.resolveActive", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
 		sid := st.activeTerm
 		var snap *terminalMeta
@@ -1655,17 +2162,19 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"found": snap != nil, "sessionId": sid, "terminal": snap}, nil
 	})
 
-	r.Register("terminal.resolvePane", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.resolvePane", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			PaneID    string `json:"paneId"`
 			PaneKey   string `json:"paneKey"`
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
-		sid, found := st.resolveSessionIDLocked(p.SessionID, p.PaneID, p.PaneKey, "")
+		sid, found := st.resolveSessionIDLocked(firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "")
 		var snap *terminalMeta
 		if found {
 			if m, ok := st.terminals[sid]; ok {
@@ -1677,17 +2186,19 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"found": snap != nil, "sessionId": sid, "terminal": snap}, nil
 	})
 
-	r.Register("terminal.resolveIdentity", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.resolveIdentity", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
 			PaneID    string `json:"paneId"`
 			PaneKey   string `json:"paneKey"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
-		sid, found := st.resolveSessionIDLocked(p.SessionID, p.PaneID, p.PaneKey, "")
+		sid, found := st.resolveSessionIDLocked(firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "")
 		var paneID, paneKey, tabID, winID string
 		var inc uint64
 		if found {
@@ -1716,14 +2227,16 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		}, nil
 	})
 
-	r.Register("terminal.adoptOrphans", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("terminal.adoptOrphans", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WindowID string `json:"windowId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		adopted := []string{}
+		snaps := []terminalMeta{}
 		st.mu.Lock()
 		for sid, m := range st.terminals {
 			if m.Orphan || m.WindowID == "" {
@@ -1734,9 +2247,16 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 				}
 				m.UpdatedAt = time.Now().UnixMilli()
 				adopted = append(adopted, sid)
+				snaps = append(snaps, m.clone())
 			}
 		}
 		st.mu.Unlock()
+		for _, snap := range snaps {
+			d.persistTerminalMeta(ctx, snap)
+		}
+		if len(snaps) > 0 && p.WindowID != "" {
+			d.persistWindows(ctx, st)
+		}
 		sort.Strings(adopted)
 		return map[string]any{"adopted": adopted, "count": len(adopted)}, nil
 	})
@@ -1763,7 +2283,10 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("terminal.agentStatus", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			PaneKey string `json:"paneKey"`
+			SessionID string `json:"sessionId"`
+			ID        string `json:"id"`
+			PaneID    string `json:"paneId"`
+			PaneKey   string `json:"paneKey"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -1771,10 +2294,23 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if d.agentStatus == nil {
 			return map[string]any{"entries": []any{}}, nil
 		}
-		if p.PaneKey == "" {
-			return map[string]any{"entries": d.agentStatus.ListAll()}, nil
+		paneKey := p.PaneKey
+		if paneKey == "" && (p.SessionID != "" || p.ID != "" || p.PaneID != "") {
+			st.mu.RLock()
+			if sid, ok := st.resolveSessionIDLocked(firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, "", ""); ok {
+				if m, exists := st.terminals[sid]; exists {
+					paneKey = m.PaneKey
+				}
+			}
+			st.mu.RUnlock()
 		}
-		entry, ok := d.agentStatus.Get(p.PaneKey)
+		if paneKey == "" {
+			if p.SessionID == "" && p.ID == "" && p.PaneID == "" {
+				return map[string]any{"entries": d.agentStatus.ListAll()}, nil
+			}
+			return map[string]any{"found": false}, nil
+		}
+		entry, ok := d.agentStatus.Get(paneKey)
 		if !ok {
 			return map[string]any{"found": false}, nil
 		}
@@ -1811,48 +2347,99 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("terminal.createAgentSession", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ProviderID string `json:"providerId"`
-			AgentID    string `json:"agentId"`
-			SessionID  string `json:"sessionId"`
-			WorktreeID string `json:"worktreeId"`
-			PaneKey    string `json:"paneKey"`
-			WindowID   string `json:"windowId"`
-			Cols       uint16 `json:"cols"`
-			Rows       uint16 `json:"rows"`
+			ProviderID  string          `json:"providerId"`
+			AgentID     string          `json:"agentId"`
+			SessionID   string          `json:"sessionId"`
+			ID          string          `json:"id"`
+			WorktreeID  string          `json:"worktreeId"`
+			Worktree    string          `json:"worktree"`
+			TabID       string          `json:"tabId"`
+			PaneKey     string          `json:"paneKey"`
+			PaneID      string          `json:"paneId"`
+			LeafID      string          `json:"leafId"`
+			WindowID    string          `json:"windowId"`
+			KeepOpen    bool            `json:"keepOpen"`
+			Cwd         string          `json:"cwd"`
+			Shell       string          `json:"shell"`
+			Env         json.RawMessage `json:"env"`
+			EnvToDelete []string        `json:"envToDelete"`
+			Cols        uint16          `json:"cols"`
+			Rows        uint16          `json:"rows"`
+			InMemory    bool            `json:"inMemory"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		agentID := p.ProviderID
-		if agentID == "" {
-			agentID = p.AgentID
+		envList, err := parseEnvParam(p.Env)
+		if err != nil {
+			return nil, err
 		}
+		agentID := firstNonEmptyTUI(p.ProviderID, p.AgentID)
 		cols, rows := normalizeDims(p.Cols, p.Rows)
-		sid := p.SessionID
+		sid := firstNonEmptyTUI(p.SessionID, p.ID)
 		if sid == "" {
 			sid = st.nextID("agent-pty")
 		}
+		wtID := firstNonEmptyTUI(p.WorktreeID, p.Worktree)
+		hookURL := d.HookBaseURL()
+		hookToken := d.HookToken()
+		var spec *registry.LaunchSpec
 		var launchSpec any
 		if d.agentRegistry != nil && agentID != "" {
-			if spec, err := d.agentRegistry.ResolveLaunchSpec(registry.LaunchRequest{
+			if resolved, err := d.agentRegistry.ResolveLaunchSpec(registry.LaunchRequest{
 				ProviderID: agentID,
 				SessionID:  sid,
 				PaneKey:    p.PaneKey,
-				WorktreeID: p.WorktreeID,
+				WorktreeID: wtID,
 				Cols:       cols,
 				Rows:       rows,
+				HookURL:    hookURL,
+				HookToken:  hookToken,
 			}); err == nil {
-				launchSpec = spec
+				spec = &resolved
+				launchSpec = resolved
+			}
+		}
+		extraEnv := map[string]string{}
+		if spec != nil {
+			for k, v := range spec.Env {
+				extraEnv[k] = v
+			}
+		}
+		if hookURL != "" {
+			extraEnv["ORCA_HOOK_URL"] = hookURL
+		}
+		if hookToken != "" {
+			extraEnv["ORCA_HOOK_TOKEN"] = hookToken
+		}
+		var cmdName string
+		var cmdArgs []string
+		if !p.InMemory && spec != nil && spec.Binary != "" {
+			if _, lookErr := exec.LookPath(spec.Binary); lookErr == nil {
+				cmdName = spec.Binary
+				cmdArgs = append([]string(nil), spec.Args...)
 			}
 		}
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
 			SessionID:  sid,
-			WorktreeID: p.WorktreeID,
+			WorktreeID: wtID,
+			TabID:      p.TabID,
+			PaneID:     p.PaneID,
 			PaneKey:    p.PaneKey,
+			LeafID:     p.LeafID,
 			WindowID:   p.WindowID,
+			KeepOpen:   p.KeepOpen,
+			Cwd:        p.Cwd,
+			Shell:      p.Shell,
+			Command:    cmdName,
+			Args:       cmdArgs,
+			Env:        envList,
+			EnvDelete:  p.EnvToDelete,
+			ExtraEnv:   extraEnv,
 			AgentID:    agentID,
 			Cols:       cols,
 			Rows:       rows,
+			InMemory:   p.InMemory,
 		})
 		if err != nil {
 			return nil, err
@@ -1863,30 +2450,32 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.ensureAgentSession", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID  string `json:"sessionId"`
+			ID         string `json:"id"`
 			AgentID    string `json:"agentId"`
 			ProviderID string `json:"providerId"`
 			WorktreeID string `json:"worktreeId"`
+			Worktree   string `json:"worktree"`
 			Cols       uint16 `json:"cols"`
 			Rows       uint16 `json:"rows"`
+			InMemory   bool   `json:"inMemory"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.SessionID != "" {
-			if snap, ps, ok := d.syncTerminalState(st, p.SessionID); ok && ps.TermState != pty.TermExited {
+		sid := firstNonEmptyTUI(p.SessionID, p.ID)
+		if sid != "" {
+			if snap, ps, ok := d.syncTerminalState(st, sid); ok && ps.TermState != pty.TermExited {
 				return map[string]any{"created": false, "terminal": snap}, nil
 			}
 		}
-		agentID := p.ProviderID
-		if agentID == "" {
-			agentID = p.AgentID
-		}
+		agentID := firstNonEmptyTUI(p.ProviderID, p.AgentID)
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
-			SessionID:  p.SessionID,
-			WorktreeID: p.WorktreeID,
+			SessionID:  sid,
+			WorktreeID: firstNonEmptyTUI(p.WorktreeID, p.Worktree),
 			AgentID:    agentID,
 			Cols:       p.Cols,
 			Rows:       p.Rows,
+			InMemory:   p.InMemory,
 		})
 		if err != nil {
 			return nil, err
@@ -2112,7 +2701,8 @@ func (d *Daemon) registerTerminalDaemonMethods(r *rpc.Router, st *terminalUIStat
 		return map[string]any{"ok": true, "limit": p.Limit}, nil
 	})
 
-	r.Register("terminalDaemon.severedStatus", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("terminalDaemon.severedStatus", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
 		severed := make([]string, 0)
 		for sid, m := range st.terminals {
@@ -2126,6 +2716,7 @@ func (d *Daemon) registerTerminalDaemonMethods(r *rpc.Router, st *terminalUIStat
 	})
 
 	r.Register("terminalDaemon.restartSevered", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
 		targets := make([]terminalMeta, 0)
 		for _, m := range st.terminals {
@@ -2160,7 +2751,7 @@ func (d *Daemon) registerTerminalDaemonMethods(r *rpc.Router, st *terminalUIStat
 }
 
 func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
-	r.Register("window.claim", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("window.claim", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			PtyID    string `json:"ptyId"`
 			WindowID string `json:"windowId"`
@@ -2168,22 +2759,30 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		inc, err := d.ownershipContract.Claim(p.PtyID, p.WindowID)
 		if err != nil {
 			return nil, err
 		}
+		var termSnap *terminalMeta
 		st.mu.Lock()
 		st.addPtyToWindowLocked(p.WindowID, p.PtyID)
 		if m, ok := st.terminals[p.PtyID]; ok {
 			m.WindowID = p.WindowID
 			m.UpdatedAt = time.Now().UnixMilli()
+			cp := m.clone()
+			termSnap = &cp
 		}
 		st.mu.Unlock()
+		d.persistWindows(ctx, st)
+		if termSnap != nil {
+			d.persistTerminalMeta(ctx, *termSnap)
+		}
 		d.publishUIEvent("window.claimed", map[string]any{"ptyId": p.PtyID, "windowId": p.WindowID, "incarnation": inc})
 		return map[string]any{"ptyId": p.PtyID, "windowId": p.WindowID, "incarnation": inc}, nil
 	})
 
-	r.Register("window.release", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("window.release", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			PtyID    string `json:"ptyId"`
 			WindowID string `json:"windowId"`
@@ -2191,21 +2790,29 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		if err := d.ownershipContract.Release(p.PtyID, p.WindowID); err != nil {
 			return nil, err
 		}
+		var termSnap *terminalMeta
 		st.mu.Lock()
 		st.removePtyFromWindowLocked(p.WindowID, p.PtyID)
 		if m, ok := st.terminals[p.PtyID]; ok && m.WindowID == p.WindowID {
 			m.WindowID = ""
 			m.UpdatedAt = time.Now().UnixMilli()
+			cp := m.clone()
+			termSnap = &cp
 		}
 		st.mu.Unlock()
+		d.persistWindows(ctx, st)
+		if termSnap != nil {
+			d.persistTerminalMeta(ctx, *termSnap)
+		}
 		d.publishUIEvent("window.released", map[string]any{"ptyId": p.PtyID, "windowId": p.WindowID})
 		return map[string]any{"ok": true, "ptyId": p.PtyID, "windowId": p.WindowID}, nil
 	})
 
-	r.Register("window.moveTabs", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("window.moveTabs", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			PtyID      string   `json:"ptyId"`
 			PtyIDs     []string `json:"ptyIds"`
@@ -2215,32 +2822,74 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		targets := p.PtyIDs
 		if p.PtyID != "" {
 			targets = append([]string{p.PtyID}, targets...)
 		}
-		if len(targets) == 0 {
+		seen := make(map[string]struct{}, len(targets))
+		uniqueTargets := make([]string, 0, len(targets))
+		for _, id := range targets {
+			if id == "" {
+				continue
+			}
+			if _, dup := seen[id]; dup {
+				continue
+			}
+			seen[id] = struct{}{}
+			uniqueTargets = append(uniqueTargets, id)
+		}
+		if len(uniqueTargets) == 0 {
 			return nil, fmt.Errorf("%w: ptyId or ptyIds is required", contracts.ErrInvalidParams)
 		}
-		tickets := make([]contracts.MoveTicket, 0, len(targets))
-		for _, id := range targets {
+
+		// Phase 1: Begin every move first; if any BeginMove fails, abort all previously begun tickets.
+		tickets := make([]contracts.MoveTicket, 0, len(uniqueTargets))
+		for _, id := range uniqueTargets {
 			ticket, err := d.ownershipContract.BeginMove(id, p.FromWindow, p.ToWindow)
 			if err != nil {
+				for i := len(tickets) - 1; i >= 0; i-- {
+					_ = d.ownershipContract.AbortMove(tickets[i])
+				}
 				return nil, err
 			}
+			tickets = append(tickets, ticket)
+		}
+
+		// Phase 2: Commit only after all BeginMove calls succeeded; roll back on any failure.
+		committed := 0
+		for i, ticket := range tickets {
 			if err := d.ownershipContract.CommitMove(ticket); err != nil {
-				_ = d.ownershipContract.AbortMove(ticket)
+				for j := len(tickets) - 1; j >= i; j-- {
+					_ = d.ownershipContract.AbortMove(tickets[j])
+				}
+				for j := committed - 1; j >= 0; j-- {
+					if rbTicket, rbErr := d.ownershipContract.BeginMove(tickets[j].PtyID, p.ToWindow, p.FromWindow); rbErr == nil {
+						if err := d.ownershipContract.CommitMove(rbTicket); err != nil {
+							_ = d.ownershipContract.AbortMove(rbTicket)
+						}
+					}
+				}
 				return nil, err
 			}
-			st.mu.Lock()
-			st.removePtyFromWindowLocked(p.FromWindow, id)
-			st.addPtyToWindowLocked(p.ToWindow, id)
-			if m, ok := st.terminals[id]; ok {
+			committed++
+		}
+
+		updatedTerms := make([]terminalMeta, 0, len(tickets))
+		st.mu.Lock()
+		for _, ticket := range tickets {
+			st.removePtyFromWindowLocked(p.FromWindow, ticket.PtyID)
+			st.addPtyToWindowLocked(p.ToWindow, ticket.PtyID)
+			if m, ok := st.terminals[ticket.PtyID]; ok {
 				m.WindowID = p.ToWindow
 				m.UpdatedAt = time.Now().UnixMilli()
+				updatedTerms = append(updatedTerms, m.clone())
 			}
-			st.mu.Unlock()
-			tickets = append(tickets, ticket)
+		}
+		st.mu.Unlock()
+		d.persistWindows(ctx, st)
+		for _, snap := range updatedTerms {
+			d.persistTerminalMeta(ctx, snap)
 		}
 		d.publishUIEvent("window.tabsMoved", map[string]any{
 			"fromWindow": p.FromWindow,
@@ -2253,7 +2902,7 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"ok": true, "tickets": tickets, "moved": len(tickets)}, nil
 	})
 
-	r.Register("window.focus", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("window.focus", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WindowID string `json:"windowId"`
 		}
@@ -2263,6 +2912,7 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		if p.WindowID == "" {
 			return nil, fmt.Errorf("%w: windowId is required", contracts.ErrInvalidParams)
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		if prev, ok := st.windows[st.focusedWin]; ok {
 			prev.Focused = false
@@ -2272,11 +2922,13 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		st.focusedWin = p.WindowID
 		snap := w.clone()
 		st.mu.Unlock()
+		d.persistWindows(ctx, st)
 		d.publishUIEvent("window.focused", snap)
 		return map[string]any{"ok": true, "window": snap}, nil
 	})
 
-	r.Register("window.list", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("window.list", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
 		ids := make([]string, 0, len(st.windows))
 		for id := range st.windows {
@@ -2292,13 +2944,14 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"windows": out, "focusedWindowId": focused}, nil
 	})
 
-	r.Register("window.destinations", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("window.destinations", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SourceWindowID string `json:"sourceWindowId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
 		ids := make([]string, 0, len(st.windows))
 		for id := range st.windows {
@@ -2327,6 +2980,7 @@ func (d *Daemon) registerLayoutMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		scope := p.Scope
 		if scope == "" {
 			if p.WindowID != "" {
@@ -2360,7 +3014,8 @@ func (d *Daemon) registerLayoutMethods(r *rpc.Router, st *terminalUIState) {
 		return snap, nil
 	})
 
-	r.Register("layout.getRemoteSnapshots", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("layout.getRemoteSnapshots", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
 		keys := make([]string, 0, len(st.layouts))
 		for k := range st.layouts {
@@ -2493,24 +3148,29 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		var p struct {
 			TabID      string `json:"tabId"`
 			SessionID  string `json:"sessionId"`
+			ID         string `json:"id"`
 			WorktreeID string `json:"worktreeId"`
+			Worktree   string `json:"worktree"`
 			WindowID   string `json:"windowId"`
 			Title      string `json:"title"`
 			Shell      string `json:"shell"`
 			Cwd        string `json:"cwd"`
 			Cols       uint16 `json:"cols"`
 			Rows       uint16 `json:"rows"`
+			InMemory   bool   `json:"inMemory"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
+		wtID := firstNonEmptyTUI(p.WorktreeID, p.Worktree)
 		tabID := p.TabID
 		if tabID == "" {
 			tabID = st.nextID("tab")
 		}
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
-			SessionID:  p.SessionID,
-			WorktreeID: p.WorktreeID,
+			SessionID:  firstNonEmptyTUI(p.SessionID, p.ID),
+			WorktreeID: wtID,
 			TabID:      tabID,
 			WindowID:   p.WindowID,
 			Title:      p.Title,
@@ -2518,6 +3178,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			Cwd:        p.Cwd,
 			Cols:       p.Cols,
 			Rows:       p.Rows,
+			InMemory:   p.InMemory,
 		})
 		if err != nil {
 			return nil, err
@@ -2529,13 +3190,13 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		now := time.Now().UnixMilli()
 		st.mu.Lock()
 		for _, t := range st.tabs {
-			if t.WorktreeID == p.WorktreeID {
+			if t.WorktreeID == wtID {
 				t.Active = false
 			}
 		}
 		tab := &tabRecord{
 			ID:         tabID,
-			WorktreeID: p.WorktreeID,
+			WorktreeID: wtID,
 			WindowID:   p.WindowID,
 			Kind:       "terminal",
 			Title:      title,
@@ -2548,14 +3209,15 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		st.tabs[tabID] = tab
 		st.tabOrder = append(st.tabOrder, tabID)
-		st.activeTabs[p.WorktreeID] = tabID
+		st.activeTabs[wtID] = tabID
 		tabSnap := tab.clone()
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
 		d.publishUIEvent("session.tabs.created", tabSnap)
 		return map[string]any{"tab": tabSnap, "terminal": snap}, nil
 	})
 
-	r.Register("session.tabs.openFile", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.openFile", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			TabID      string `json:"tabId"`
 			WorktreeID string `json:"worktreeId"`
@@ -2569,6 +3231,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if p.FilePath == "" {
 			return nil, fmt.Errorf("%w: filePath is required", contracts.ErrInvalidParams)
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		tabID := p.TabID
 		if tabID == "" {
 			tabID = st.nextID("tab")
@@ -2602,11 +3265,12 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		st.activeTabs[p.WorktreeID] = tabID
 		tabSnap := tab.clone()
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
 		d.publishUIEvent("session.tabs.created", tabSnap)
 		return map[string]any{"tab": tabSnap}, nil
 	})
 
-	r.Register("session.tabs.list", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.list", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WorktreeID string `json:"worktreeId"`
 			WindowID   string `json:"windowId"`
@@ -2614,6 +3278,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
 		out := make([]tabRecord, 0, len(st.tabOrder))
 		for _, id := range st.tabOrder {
@@ -2634,7 +3299,8 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"tabs": out, "activeTabId": active}, nil
 	})
 
-	r.Register("session.tabs.listAll", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("session.tabs.listAll", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.RLock()
 		out := make([]tabRecord, 0, len(st.tabOrder))
 		for _, id := range st.tabOrder {
@@ -2646,13 +3312,14 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"tabs": out, "count": len(out)}, nil
 	})
 
-	r.Register("session.tabs.activate", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.activate", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			TabID string `json:"tabId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		t, ok := st.tabs[p.TabID]
 		if !ok {
@@ -2669,11 +3336,13 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		st.activeTabs[t.WorktreeID] = t.ID
 		snap := t.clone()
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
 		d.publishUIEvent("session.tabs.activated", snap)
 		return map[string]any{"ok": true, "tab": snap}, nil
 	})
 
-	closeTab := func(tabID string) (tabRecord, bool) {
+	closeTab := func(ctx context.Context, tabID string) (tabRecord, bool) {
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		t, ok := st.tabs[tabID]
 		if !ok {
@@ -2699,25 +3368,26 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			st.closedTabs = append([]tabRecord(nil), st.closedTabs[len(st.closedTabs)-32:]...)
 		}
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
 		d.publishUIEvent("session.tabs.closed", closed)
 		return closed, true
 	}
 
-	r.Register("session.tabs.close", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.close", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			TabID string `json:"tabId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		closed, ok := closeTab(p.TabID)
+		closed, ok := closeTab(ctx, p.TabID)
 		if !ok {
 			return nil, fmt.Errorf("%w: tab %q not found", contracts.ErrInvalidParams, p.TabID)
 		}
 		return map[string]any{"ok": true, "tab": closed}, nil
 	})
 
-	r.Register("session.tabs.closeLifecycle", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.closeLifecycle", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			TabID string `json:"tabId"`
 			Phase string `json:"phase"`
@@ -2733,19 +3403,20 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			phase = "commit"
 		}
 		if phase == "commit" {
-			closed, ok := closeTab(p.TabID)
+			closed, ok := closeTab(ctx, p.TabID)
 			return map[string]any{"ok": true, "phase": phase, "closed": ok, "tab": closed}, nil
 		}
 		return map[string]any{"ok": true, "phase": phase, "tabId": p.TabID}, nil
 	})
 
-	r.Register("session.tabs.reopenClosed", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.reopenClosed", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WorktreeID string `json:"worktreeId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		idx := -1
 		for i := len(st.closedTabs) - 1; i >= 0; i-- {
@@ -2773,11 +3444,12 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		st.tabOrder = append(st.tabOrder, rec.ID)
 		st.activeTabs[rec.WorktreeID] = rec.ID
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
 		d.publishUIEvent("session.tabs.reopened", rec)
 		return map[string]any{"reopened": true, "tab": rec}, nil
 	})
 
-	r.Register("session.tabs.move", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.move", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			TabID      string `json:"tabId"`
 			ToIndex    int    `json:"toIndex"`
@@ -2786,6 +3458,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		t, ok := st.tabs[p.TabID]
 		if !ok {
@@ -2818,11 +3491,12 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		t.UpdatedAt = time.Now().UnixMilli()
 		snap := t.clone()
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
 		d.publishUIEvent("session.tabs.moved", snap)
 		return map[string]any{"ok": true, "tab": snap}, nil
 	})
 
-	r.Register("session.tabs.movePaneToNewTab", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.movePaneToNewTab", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SourceTabID string `json:"sourceTabId"`
 			PaneID      string `json:"paneId"`
@@ -2834,6 +3508,8 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if p.PaneID == "" {
 			return nil, fmt.Errorf("%w: paneId is required", contracts.ErrInvalidParams)
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
+		var movedTermSnap *terminalMeta
 		st.mu.Lock()
 		newID := p.NewTabID
 		if newID == "" {
@@ -2871,6 +3547,9 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 			st.addTermToTabLocked(newID, sid)
 			if m, exists := st.terminals[sid]; exists {
 				m.TabID = newID
+				m.UpdatedAt = now
+				cp := m.clone()
+				movedTermSnap = &cp
 			}
 		}
 		st.tabs[newID] = newTab
@@ -2878,10 +3557,14 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		st.activeTabs[wtID] = newID
 		snap := newTab.clone()
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
+		if movedTermSnap != nil {
+			d.persistTerminalMeta(ctx, *movedTermSnap)
+		}
 		return map[string]any{"ok": true, "tab": snap}, nil
 	})
 
-	r.Register("session.tabs.setTabProps", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.setTabProps", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			TabID  string         `json:"tabId"`
 			Title  *string        `json:"title"`
@@ -2892,6 +3575,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		t, ok := st.tabs[p.TabID]
 		if !ok {
@@ -2918,10 +3602,11 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		t.UpdatedAt = time.Now().UnixMilli()
 		snap := t.clone()
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
 		return map[string]any{"ok": true, "tab": snap}, nil
 	})
 
-	r.Register("session.tabs.updatePaneLayout", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.updatePaneLayout", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			TabID      string          `json:"tabId"`
 			PaneLayout json.RawMessage `json:"paneLayout"`
@@ -2929,6 +3614,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		t, ok := st.tabs[p.TabID]
 		if !ok {
@@ -2939,6 +3625,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		t.UpdatedAt = time.Now().UnixMilli()
 		snap := t.clone()
 		st.mu.Unlock()
+		d.persistTabs(ctx, st)
 		return map[string]any{"ok": true, "tab": snap}, nil
 	})
 
@@ -3727,7 +4414,7 @@ func (d *Daemon) registerDesktopMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"ok": true, "queued": true}, nil
 	})
 
-	r.Register("desktop.openWindowInBackground", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("desktop.openWindowInBackground", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WindowID   string `json:"windowId"`
 			WorktreeID string `json:"worktreeId"`
@@ -3736,6 +4423,7 @@ func (d *Daemon) registerDesktopMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		winID := p.WindowID
 		if winID == "" {
 			winID = st.nextID("win")
@@ -3752,12 +4440,75 @@ func (d *Daemon) registerDesktopMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		st.desktopEvents = append(st.desktopEvents, ev)
 		st.mu.Unlock()
+		d.persistWindows(ctx, st)
 		d.publishUIEvent("desktop.openWindowInBackground", ev)
 		return map[string]any{"ok": true, "window": snap}, nil
 	})
 }
 
 func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
+	var settingsMu sync.Mutex
+
+	loadMergedFlat := func(ctx context.Context) (map[string]any, []store.SettingRecord, error) {
+		merged := d.defaultFlatSettings()
+		if d.store == nil {
+			return merged, []store.SettingRecord{}, nil
+		}
+		all, err := d.store.ListSettings(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		var flatRaw string
+		for _, rec := range all {
+			if rec.Key == settingKeyFlat {
+				flatRaw = rec.ValueJSON
+				continue
+			}
+			if isInternalSettingKey(rec.Key) {
+				continue
+			}
+			var val any
+			if err := json.Unmarshal([]byte(rec.ValueJSON), &val); err == nil {
+				merged[rec.Key] = val
+			} else {
+				merged[rec.Key] = rec.ValueJSON
+			}
+		}
+		if flatRaw != "" {
+			var flatMap map[string]any
+			if err := json.Unmarshal([]byte(flatRaw), &flatMap); err == nil {
+				for k, v := range flatMap {
+					merged[k] = v
+				}
+			}
+		}
+		return merged, all, nil
+	}
+
+	mergeIntoFlat := func(ctx context.Context, patch map[string]any) (map[string]any, error) {
+		curRaw, err := d.readSettingJSON(ctx, settingKeyFlat, json.RawMessage(`{}`))
+		if err != nil {
+			return nil, err
+		}
+		cur := map[string]any{}
+		_ = json.Unmarshal(curRaw, &cur)
+		for k, v := range patch {
+			cur[k] = v
+		}
+		encoded, err := json.Marshal(cur)
+		if err != nil {
+			return nil, err
+		}
+		if err := d.writeSettingJSON(ctx, settingKeyFlat, encoded); err != nil {
+			return nil, err
+		}
+		merged, _, err := loadMergedFlat(ctx)
+		if err != nil {
+			return cur, nil
+		}
+		return merged, nil
+	}
+
 	r.Register("settings.get", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			Key string `json:"key"`
@@ -3765,10 +4516,10 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if d.store == nil {
-			return map[string]any{"key": p.Key, "value": nil}, nil
-		}
 		if p.Key != "" {
+			if d.store == nil {
+				return map[string]any{"key": p.Key, "value": nil}, nil
+			}
 			rec, ok, err := d.store.GetSetting(ctx, p.Key)
 			if err != nil {
 				return nil, err
@@ -3778,11 +4529,11 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 			}
 			return rec, nil
 		}
-		all, err := d.store.ListSettings(ctx)
+		merged, records, err := loadMergedFlat(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"settings": all}, nil
+		return map[string]any{"settings": merged, "records": records}, nil
 	})
 
 	r.Register("settings.update", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3794,20 +4545,44 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.Key == "" {
-			return nil, fmt.Errorf("%w: key is required", contracts.ErrInvalidParams)
+		if p.Key != "" {
+			val := p.ValueJSON
+			if val == "" && len(p.Value) > 0 {
+				val = string(p.Value)
+			}
+			if d.store != nil {
+				if err := d.store.SetSetting(ctx, p.Key, val); err != nil {
+					return nil, err
+				}
+			}
+			var decodedVal any
+			if val != "" {
+				if err := json.Unmarshal([]byte(val), &decodedVal); err != nil {
+					decodedVal = val
+				}
+			}
+			settingsMu.Lock()
+			_, _ = mergeIntoFlat(ctx, map[string]any{p.Key: decodedVal})
+			settingsMu.Unlock()
+			d.publishUIEvent("settings.updated", map[string]any{"key": p.Key})
+			return map[string]any{"ok": true, "key": p.Key}, nil
 		}
-		val := p.ValueJSON
-		if val == "" && len(p.Value) > 0 {
-			val = string(p.Value)
-		}
-		if d.store != nil {
-			if err := d.store.SetSetting(ctx, p.Key, val); err != nil {
-				return nil, err
+
+		// Upstream flat partial-object update mode.
+		var patch map[string]any
+		if trimmed := bytes.TrimSpace(params); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			if err := json.Unmarshal(trimmed, &patch); err != nil {
+				return nil, fmt.Errorf("%w: invalid settings object: %v", contracts.ErrInvalidParams, err)
 			}
 		}
-		d.publishUIEvent("settings.updated", map[string]any{"key": p.Key})
-		return map[string]any{"ok": true, "key": p.Key}, nil
+		settingsMu.Lock()
+		merged, err := mergeIntoFlat(ctx, patch)
+		settingsMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		d.publishUIEvent("settings.updated", map[string]any{"settings": merged})
+		return map[string]any{"ok": true, "settings": merged}, nil
 	})
 
 	r.Register("settings.getAgentLaunch", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -3815,7 +4590,7 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"agentLaunch": raw}, nil
+		return map[string]any{"agentLaunch": raw, "settings": raw}, nil
 	})
 
 	r.Register("settings.mutateAgentLaunch", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3837,7 +4612,7 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 			return nil, err
 		}
 		d.publishUIEvent("settings.updated", map[string]any{"key": settingKeyAgentLaunch})
-		return map[string]any{"ok": true, "agentLaunch": cur}, nil
+		return map[string]any{"ok": true, "agentLaunch": cur, "settings": cur}, nil
 	})
 
 	r.Register("settings.getTerminalQuickCommands", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -3845,17 +4620,21 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"commands": raw}, nil
+		return map[string]any{"commands": raw, "terminalQuickCommands": raw}, nil
 	})
 
 	r.Register("settings.updateTerminalQuickCommands", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Commands json.RawMessage `json:"commands"`
+			Commands              json.RawMessage `json:"commands"`
+			TerminalQuickCommands json.RawMessage `json:"terminalQuickCommands"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		raw := p.Commands
+		if len(raw) == 0 {
+			raw = p.TerminalQuickCommands
+		}
 		if len(raw) == 0 {
 			raw = json.RawMessage(`[]`)
 		}
@@ -3863,7 +4642,7 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 			return nil, err
 		}
 		d.publishUIEvent("settings.updated", map[string]any{"key": settingKeyTerminalQuickCommands})
-		return map[string]any{"ok": true, "commands": raw}, nil
+		return map[string]any{"ok": true, "commands": raw, "terminalQuickCommands": raw}, nil
 	})
 
 	r.Register("settings.mutateNativeChatSessionOptions", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3908,7 +4687,8 @@ func (d *Daemon) registerSettingsMethods(r *rpc.Router, _ *terminalUIState) {
 }
 
 func (d *Daemon) registerDiagnosticsAndStatsMethods(r *rpc.Router, st *terminalUIState) {
-	r.Register("diagnostics.memory", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("diagnostics.memory", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ensureTerminalUIHydrated(ctx, st)
 		var ms runtime.MemStats
 		runtime.ReadMemStats(&ms)
 		st.mu.RLock()

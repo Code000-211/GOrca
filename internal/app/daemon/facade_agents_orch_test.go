@@ -10,9 +10,12 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Code000-211/GORCA/internal/agent/acp"
 	"github.com/Code000-211/GORCA/internal/agent/approvals"
+	"github.com/Code000-211/GORCA/internal/agent/orchestration"
+	"github.com/Code000-211/GORCA/internal/chat"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/rpc"
 )
@@ -530,5 +533,506 @@ func TestFacadeAgentsOrchConcurrentAccess(t *testing.T) {
 	hist := aoCallOK(t, ctx, r, "agentSession.history", map[string]any{"sessionId": "conc-s"})
 	if int(hist["count"].(float64)) != 40 {
 		t.Fatalf("expected 40 concurrent events preserved in journal, got %v", hist["count"])
+	}
+}
+
+func newTestAgentsOrchDaemonAt(t *testing.T, dataRoot, sockDir string) (*Daemon, *rpc.Router) {
+	t.Helper()
+	cfg := DefaultConfig(dataRoot)
+	cfg.SocketPath = filepath.Join(sockDir, "orcad.sock")
+	cfg.DisableWS = true
+	cfg.DisableRelay = true
+	cfg.UseMemoryKeyring = true
+	cfg.CheckLockOrder = true
+	cfg.MachineID = "test-ao-restart-machine"
+
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if err := d.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r := rpc.NewRouter(rpc.RouterOptions{
+		RuntimeID:  "test-ao-runtime",
+		SourceID:   "orcad",
+		AppVersion: Version,
+	})
+	d.registerAgentsOrchDomainFacades(r)
+	return d, r
+}
+
+func TestFacadeAgentsOrchVaultIndexingAndMissingCLIFallback(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+
+	evCh, unsub := d.events.Subscribe(64)
+	defer unsub()
+
+	aoCallOK(t, ctx, r, "agentSession.create", map[string]any{
+		"sessionId":  "s-vault",
+		"agent":      "claude",
+		"title":      "Vault Indexing Test",
+		"worktreeId": "wt-v",
+	})
+	res := aoCallOK(t, ctx, r, "agentSession.send", map[string]any{
+		"sessionId": "s-vault",
+		"text":      "Quantum entanglement indexing verification token",
+	})
+	if res["status"] != "idle" {
+		t.Fatalf("expected missing CLI send to settle to idle, got %+v", res)
+	}
+	if res["cliAvailable"] != false {
+		t.Fatalf("expected cliAvailable=false when claude binary missing, got %+v", res)
+	}
+
+	// Verify event published on d.events.
+	sawMsg := false
+	deadline := time.After(500 * time.Millisecond)
+	for !sawMsg {
+		select {
+		case ev := <-evCh:
+			if ev.Topic == "agentSession.message" {
+				sawMsg = true
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for agentSession.message event")
+		}
+	}
+
+	// Verify SQLite FTS5 indexing succeeded.
+	sr, err := d.Vault().Search(ctx, chat.VaultSearchRequest{Query: "entanglement"})
+	if err != nil {
+		t.Fatalf("Vault.Search: %v", err)
+	}
+	if len(sr.Hits) != 1 || sr.Hits[0].SessionID != "s-vault" {
+		t.Fatalf("expected 1 vault hit for s-vault, got %+v", sr.Hits)
+	}
+
+	// continueInterrupted also indexes into Vault and does not leave status stuck running.
+	ci := aoCallOK(t, ctx, r, "agentSession.continueInterrupted", map[string]any{
+		"sessionId": "s-vault",
+		"prompt":    "Superposition continuation phrase",
+	})
+	if ci["continued"] != true || ci["status"] != "idle" {
+		t.Fatalf("unexpected continueInterrupted result: %+v", ci)
+	}
+	sr2, err := d.Vault().Search(ctx, chat.VaultSearchRequest{Query: "superposition"})
+	if err != nil {
+		t.Fatalf("Vault.Search continuation: %v", err)
+	}
+	if len(sr2.Hits) != 1 || sr2.Hits[0].SessionID != "s-vault" {
+		t.Fatalf("expected 1 vault hit for continuation phrase, got %+v", sr2.Hits)
+	}
+
+	// dryRun never leaves session stuck running.
+	dr := aoCallOK(t, ctx, r, "agentSession.send", map[string]any{
+		"sessionId": "s-vault",
+		"text":      "dry run turn",
+		"dryRun":    true,
+	})
+	if dr["dryRun"] != true || dr["status"] != "idle" {
+		t.Fatalf("unexpected dryRun send response: %+v", dr)
+	}
+}
+
+func TestFacadeAgentsOrchRealClaudeDriverStreaming(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+
+	binDir := t.TempDir()
+	envLog := filepath.Join(binDir, "hook_env.log")
+	mockBin := filepath.Join(binDir, "mock-claude")
+	script := fmt.Sprintf(`#!/bin/sh
+echo "URL=$ORCA_HOOK_URL" > %q
+echo "TOK=$ORCA_HOOK_TOKEN" >> %q
+IFS= read -r _line
+printf '%%s\n' '{"type":"assistant","uuid":"u-1","message":{"role":"assistant","content":[{"type":"text","text":"MockedClaudeStreamReply"}]}}'
+printf '%%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"MockedClaudeStreamReply"}'
+`, envLog, envLog)
+	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write mock claude: %v", err)
+	}
+
+	evCh, unsub := d.events.Subscribe(64)
+	defer unsub()
+
+	aoCallOK(t, ctx, r, "agentSession.create", map[string]any{
+		"sessionId": "s-drv",
+		"agent":     "claude",
+		"binary":    mockBin,
+		"cwd":       binDir,
+	})
+	sendRes := aoCallOK(t, ctx, r, "agentSession.send", map[string]any{
+		"sessionId": "s-drv",
+		"text":      "run mock driver",
+	})
+	if sendRes["driver"] != "claude" || sendRes["cliAvailable"] != true {
+		t.Fatalf("expected live claude driver dispatch, got %+v", sendRes)
+	}
+
+	sawAssistant := false
+	sawCompleted := false
+	deadline := time.After(5 * time.Second)
+	for !sawCompleted {
+		select {
+		case ev := <-evCh:
+			if ev.Topic != "agentSession.event" {
+				continue
+			}
+			m, _ := ev.Payload.(map[string]any)
+			if m["sessionId"] != "s-drv" {
+				continue
+			}
+			if m["role"] == "assistant" && strings.Contains(fmt.Sprint(m["content"]), "MockedClaudeStreamReply") {
+				sawAssistant = true
+			}
+			if m["kind"] == "turn_completed" && m["status"] == "idle" {
+				sawCompleted = true
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for mock claude driver turn completion (sawAssistant=%v)", sawAssistant)
+		}
+	}
+	if !sawAssistant {
+		t.Fatal("expected assistant output event from mock claude driver")
+	}
+
+	// Verify hook env vars reached the subprocess.
+	envBytes, err := os.ReadFile(envLog)
+	if err != nil {
+		t.Fatalf("read hook env log: %v", err)
+	}
+	envText := string(envBytes)
+	if !strings.Contains(envText, "URL="+d.HookBaseURL()) || !strings.Contains(envText, "TOK="+d.HookToken()) {
+		t.Fatalf("expected ORCA_HOOK_URL and ORCA_HOOK_TOKEN passed to driver, got %q", envText)
+	}
+
+	// Verify assistant message was indexed into SQLite FTS5 Vault.
+	sr, err := d.Vault().Search(ctx, chat.VaultSearchRequest{Query: "MockedClaudeStreamReply"})
+	if err != nil {
+		t.Fatalf("Vault.Search assistant reply: %v", err)
+	}
+	if len(sr.Hits) != 1 || sr.Hits[0].SessionID != "s-drv" {
+		t.Fatalf("expected assistant reply indexed in vault, got %+v", sr.Hits)
+	}
+
+	// Verify session returned cleanly to idle.
+	found := aoCallOK(t, ctx, r, "agentSession.find", map[string]any{"sessionId": "s-drv"})
+	sessions := found["sessions"].([]any)
+	if len(sessions) != 1 || sessions[0].(map[string]any)["status"] != "idle" {
+		t.Fatalf("expected s-drv back to idle after turn completion, got %+v", found)
+	}
+}
+
+func TestFacadeAgentsOrchRealPTYLaunchAndWorkerDispatch(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+	tmp := t.TempDir()
+
+	launched := aoCallOK(t, ctx, r, "agent.launch", map[string]any{
+		"sessionId":  "pty-real-1",
+		"command":    "/bin/sh",
+		"args":       []string{"-c", "echo ORCA_REAL_PTY:$ORCA_HOOK_URL"},
+		"cwd":        tmp,
+		"useRealPTY": true,
+		"name":       "real-agent",
+		"worktree":   "wt-pty",
+		"from":       "lead",
+		"on":         "local",
+		"run":        "run-pty",
+		"env":        map[string]string{"FOO": "bar"},
+	})
+	if launched["usedRealPTY"] != true || launched["hookEnvInjected"] != true {
+		t.Fatalf("expected usedRealPTY=true and hookEnvInjected=true, got %+v", launched)
+	}
+
+	var out strings.Builder
+	var afterSeq uint64
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && !strings.Contains(out.String(), "ORCA_REAL_PTY:"+d.HookBaseURL()) {
+		rd := aoCallOK(t, ctx, r, "agent.read", map[string]any{
+			"id":        "pty-real-1",
+			"afterSeq":  afterSeq,
+			"timeoutMs": 300,
+		})
+		out.WriteString(rd["data"].(string))
+		if seq, ok := rd["seq"].(float64); ok && uint64(seq) > afterSeq {
+			afterSeq = uint64(seq)
+		}
+		if rd["exited"] == true {
+			break
+		}
+	}
+	if !strings.Contains(out.String(), "ORCA_REAL_PTY:"+d.HookBaseURL()) {
+		t.Fatalf("expected real PTY output with hook URL %q, got %q", d.HookBaseURL(), out.String())
+	}
+
+	// Orchestration workerStart consumes real dispatch token from d.orchestrator.
+	aoCallOK(t, ctx, r, "orchestration.runCreate", map[string]any{"id": "run-w", "title": "Worker Run", "epoch": 1})
+	aoCallOK(t, ctx, r, "orchestration.taskCreate", map[string]any{"id": "task-w", "runId": "run-w", "title": "Run worker", "status": "ready"})
+	w := aoCallOK(t, ctx, r, "orchestration.workerStart", map[string]any{
+		"id":       "w-real",
+		"name":     "builder",
+		"run":      "run-w",
+		"taskId":   "task-w",
+		"worktree": "wt-w",
+		"from":     "lead",
+		"command":  "/bin/sh",
+		"args":     []string{"-c", "echo WORKER_REAL_OK"},
+		"cwd":      tmp,
+	})
+	tok, _ := w["dispatchToken"].(string)
+	if tok == "" {
+		t.Fatalf("expected real dispatchToken consumed by workerStart, got %+v", w)
+	}
+	if w["usedRealPTY"] != true {
+		t.Fatalf("expected workerStart usedRealPTY=true, got %+v", w)
+	}
+	if st, ok := d.Orchestrator().TaskState("task-w"); !ok || st != orchestration.TaskDispatched {
+		t.Fatalf("expected task-w transitioned to dispatched in coordinator, got (%v, %v)", st, ok)
+	}
+
+	// Lookup/read/stop worker via dispatch alias.
+	shown := aoCallOK(t, ctx, r, "orchestration.workerShow", map[string]any{"dispatch": tok})
+	if shown["id"] != "w-real" {
+		t.Fatalf("expected workerShow by dispatch token to find w-real, got %+v", shown)
+	}
+	wread := aoCallOK(t, ctx, r, "orchestration.workerRead", map[string]any{"dispatch": tok, "timeoutMs": 500})
+	if wread["workerId"] != "w-real" {
+		t.Fatalf("expected workerRead by dispatch token to find w-real, got %+v", wread)
+	}
+	wstop := aoCallOK(t, ctx, r, "orchestration.workerStop", map[string]any{"dispatch": tok})
+	if wstop["status"] != "stopped" {
+		t.Fatalf("expected workerStop by dispatch token to stop worker, got %+v", wstop)
+	}
+
+	// Complete task and verify workerStart fails closed on terminal task.
+	aoCallOK(t, ctx, r, "orchestration.taskUpdate", map[string]any{"taskId": "task-w", "status": "completed"})
+	aoCallErrCode(t, ctx, r, "orchestration.workerStart", map[string]any{
+		"id":     "w-term",
+		"taskId": "task-w",
+		"agent":  "claude",
+	})
+}
+
+func TestFacadeAgentsOrchHooksDiskInstallAndPersonApprovals(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+
+	cfgDir := t.TempDir()
+	hs := aoCallOK(t, ctx, r, "agentHooks.status", map[string]any{
+		"claudeVersion": "2.1.300",
+		"configDir":     cfgDir,
+		"install":       true,
+	})
+	if hs["enabled"] != true {
+		t.Fatalf("expected enabled=true with live HookServer, got %+v", hs)
+	}
+	if hs["hookBaseUrl"] != d.HookBaseURL() {
+		t.Fatalf("expected hookBaseUrl=%q, got %v", d.HookBaseURL(), hs["hookBaseUrl"])
+	}
+	if hs["installed"] != true {
+		t.Fatalf("expected installed=true, got %+v", hs)
+	}
+	if _, ok := hs["statuses"]; !ok {
+		t.Fatalf("expected statuses key in agentHooks.status response: %+v", hs)
+	}
+	settingsPath := filepath.Join(cfgDir, "settings.json")
+	scriptPath := filepath.Join(cfgDir, "orca-hooks", "claude-hook.sh")
+	if _, err := os.Stat(settingsPath); err != nil {
+		t.Fatalf("expected managed settings.json written on disk: %v", err)
+	}
+	if _, err := os.Stat(scriptPath); err != nil {
+		t.Fatalf("expected managed hook script written on disk: %v", err)
+	}
+	scriptBytes, err := os.ReadFile(scriptPath)
+	if err != nil {
+		t.Fatalf("read hook script: %v", err)
+	}
+	if !strings.Contains(string(scriptBytes), d.HookBaseURL()) {
+		t.Fatalf("expected live HookBaseURL in hook script, got %q", string(scriptBytes))
+	}
+
+	uninst := aoCallOK(t, ctx, r, "agentHooks.status", map[string]any{
+		"configDir": cfgDir,
+		"uninstall": true,
+	})
+	if uninst["uninstalled"] != true {
+		t.Fatalf("expected uninstalled=true, got %+v", uninst)
+	}
+	if _, err := os.Stat(scriptPath); !os.IsNotExist(err) {
+		t.Fatalf("expected hook script removed on uninstall, stat err=%v", err)
+	}
+
+	// Person-channel approvals on personOnly holds.
+	if err := d.Approvals().Register(contracts.ApprovalHold{ID: "po-orch", BoundIncarnation: 3, PersonOnly: true}); err != nil {
+		t.Fatalf("register po-orch: %v", err)
+	}
+	// Non-person call refuses allow.
+	if code := aoCallErrCode(t, ctx, r, "orchestration.approvalAnswer", map[string]any{
+		"approvalId":         "po-orch",
+		"currentIncarnation": 3,
+		"decision":           "allow",
+	}); code != contracts.ErrPersonOnly.Error() {
+		t.Fatalf("expected person_only refusal for non-person call, got %s", code)
+	}
+	// Delegated mobile call refuses even with byPerson=true.
+	mobRaw, _ := json.Marshal(map[string]any{"dispatch": "po-orch", "incarnation": 3, "decision": "allow", "byPerson": true})
+	mobResp := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeMobile, DelegatedMobile: true}, contracts.RPCRequest{
+		ID: "mob-1", Method: "orchestration.approvalAnswer", Params: mobRaw,
+	})
+	if mobResp.OK != nil && *mobResp.OK {
+		t.Fatalf("expected delegated mobile approval refused, got %s", string(mobResp.Result))
+	}
+	// Explicit byPerson=true with upstream aliases succeeds via AnswerAsPerson.
+	okRes := aoCallOK(t, ctx, r, "orchestration.approvalAnswer", map[string]any{
+		"prompt":      "po-orch",
+		"incarnation": 3,
+		"decision":    "allow",
+		"reason":      "verified by user",
+		"byPerson":    true,
+	})
+	if okRes["decision"] != string(contracts.ApprovalAllow) || okRes["byPerson"] != true || okRes["reason"] != "verified by user" {
+		t.Fatalf("unexpected person approval result: %+v", okRes)
+	}
+
+	// CallerScopeDesktop approves personOnly hold on agentSession.respondToApproval.
+	if err := d.Approvals().Register(contracts.ApprovalHold{ID: "po-desk", BoundIncarnation: 2, PersonOnly: true}); err != nil {
+		t.Fatalf("register po-desk: %v", err)
+	}
+	deskRaw, _ := json.Marshal(map[string]any{"approvalId": "po-desk", "incarnation": 2, "decision": "allow"})
+	deskResp := r.Dispatch(ctx, rpc.CallContext{Scope: rpc.CallerScopeDesktop}, contracts.RPCRequest{
+		ID: "desk-1", Method: "agentSession.respondToApproval", Params: deskRaw,
+	})
+	if deskResp.OK == nil || !*deskResp.OK {
+		t.Fatalf("expected desktop CallerScopeDesktop to approve personOnly hold, got %+v", deskResp.Error)
+	}
+}
+
+func TestFacadeAgentsOrchUpstreamAliases(t *testing.T) {
+	_, r, ctx := newTestAgentsOrchDaemon(t)
+
+	// agent.launch + agent.send (id, text) + agent.read (id) + agent.wait (requestId)
+	launchedAlias := aoCallOK(t, ctx, r, "agent.launch", map[string]any{"agent": "claude", "sessionId": "ag-alias", "paneKey": "req-wait-1"})
+	aoCallOK(t, ctx, r, "agent.send", map[string]any{"id": "ag-alias", "text": "hello alias"})
+	rd := aoCallOK(t, ctx, r, "agent.read", map[string]any{"id": "ag-alias", "timeoutMs": 30})
+	if rd["sessionId"] != "ag-alias" {
+		t.Fatalf("expected agent.read id alias to work, got %+v", rd)
+	}
+	aoCallOK(t, ctx, r, "agentActivity.mark", map[string]any{
+		"paneKey":       "req-wait-1",
+		"providerId":    "claude",
+		"state":         "idle",
+		"incarnationId": launchedAlias["incarnationId"],
+	})
+	wt := aoCallOK(t, ctx, r, "agent.wait", map[string]any{"requestId": "req-wait-1", "states": []string{"idle"}, "timeoutMs": 200})
+	if wt["matched"] != true {
+		t.Fatalf("expected agent.wait requestId alias matched=true, got %+v", wt)
+	}
+
+	// agentSession.rename (name) returns name, title, applied: true
+	aoCallOK(t, ctx, r, "agentSession.create", map[string]any{"sessionId": "s-alias", "agent": "claude"})
+	rn := aoCallOK(t, ctx, r, "agentSession.rename", map[string]any{"sessionId": "s-alias", "name": "New Upstream Name"})
+	if rn["name"] != "New Upstream Name" || rn["title"] != "New Upstream Name" || rn["applied"] != true {
+		t.Fatalf("unexpected agentSession.rename result: %+v", rn)
+	}
+
+	// orchestration aliases: taskList (run), check (terminal, unread, wait), reply (id, body/answer), inbox (run, terminal -> run_id)
+	aoCallOK(t, ctx, r, "orchestration.runCreate", map[string]any{"id": "run-a", "title": "Run A", "epoch": 1})
+	aoCallOK(t, ctx, r, "orchestration.taskCreate", map[string]any{"id": "t-a", "runId": "run-a", "title": "Task A", "status": "ready"})
+	tl := aoCallOK(t, ctx, r, "orchestration.taskList", map[string]any{"run": "run-a"})
+	if int(tl["count"].(float64)) != 1 {
+		t.Fatalf("expected taskList run alias count=1, got %+v", tl)
+	}
+
+	chkDone := make(chan map[string]any, 1)
+	go func() {
+		chkDone <- aoCallOK(t, ctx, r, "orchestration.check", map[string]any{
+			"terminal":  "term-1",
+			"unread":    true,
+			"wait":      true,
+			"timeoutMs": 2000,
+		})
+	}()
+	time.Sleep(30 * time.Millisecond)
+	aoCallOK(t, ctx, r, "orchestration.send", map[string]any{"run": "run-a", "from": "lead", "to": "term-1", "body": "wake up"})
+	chk := <-chkDone
+	if _, ok := chk["convergence"]; !ok {
+		t.Fatalf("expected convergence preserved in orchestration.check: %+v", chk)
+	}
+	if _, ok := chk["lastDispatchedEpoch"]; !ok {
+		t.Fatalf("expected lastDispatchedEpoch preserved in orchestration.check: %+v", chk)
+	}
+	if int(chk["unreadCount"].(float64)) != 1 {
+		t.Fatalf("expected unreadCount=1 from orchestration.check wait, got %+v", chk)
+	}
+
+	req := aoCallOK(t, ctx, r, "orchestration.ask", map[string]any{"run": "run-a", "from": "term-1", "to": "lead", "prompt": "status?"})
+	rep := aoCallOK(t, ctx, r, "orchestration.reply", map[string]any{"id": req["id"], "answer": "all green"})
+	if rep["reply"] != "all green" {
+		t.Fatalf("expected reply answer alias applied, got %+v", rep)
+	}
+	ib := aoCallOK(t, ctx, r, "orchestration.inbox", map[string]any{"run": "run-a", "terminal": "term-1"})
+	if ib["run_id"] != "run-a" || int(ib["count"].(float64)) != 2 {
+		t.Fatalf("expected inbox run_id=run-a and 2 messages (send+reply), got %+v", ib)
+	}
+}
+
+func TestFacadeAgentsOrchRestartHydrationAndDelete(t *testing.T) {
+	dataRoot := t.TempDir()
+	sockDir, err := os.MkdirTemp("/tmp", "orca-ao-hyd-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	ctx := context.Background()
+	d1, r1 := newTestAgentsOrchDaemonAt(t, dataRoot, sockDir)
+
+	aoCallOK(t, ctx, r1, "agentSession.create", map[string]any{"sessionId": "s-keep", "agent": "claude", "title": "Original"})
+	aoCallOK(t, ctx, r1, "agentSession.rename", map[string]any{"sessionId": "s-keep", "name": "Hydrated Title"})
+	aoCallOK(t, ctx, r1, "agentSession.send", map[string]any{"sessionId": "s-keep", "text": "persist me"})
+
+	aoCallOK(t, ctx, r1, "agentSession.create", map[string]any{"sessionId": "s-del", "agent": "claude", "title": "Delete Me"})
+	aoCallOK(t, ctx, r1, "agentSession.delete", map[string]any{"sessionId": "s-del"})
+
+	aoCallOK(t, ctx, r1, "orchestration.runCreate", map[string]any{"id": "run-h", "title": "Hydrate", "epoch": 5})
+	aoCallOK(t, ctx, r1, "orchestration.taskCreate", map[string]any{"id": "t-done", "runId": "run-h", "title": "Done", "status": "ready"})
+	aoCallOK(t, ctx, r1, "orchestration.dispatch", map[string]any{"taskId": "t-done", "epoch": 6, "consume": true})
+	aoCallOK(t, ctx, r1, "orchestration.taskUpdate", map[string]any{"taskId": "t-done", "status": "completed"})
+
+	aoCallOK(t, ctx, r1, "orchestration.taskCreate", map[string]any{"id": "t-ready", "runId": "run-h", "title": "Ready", "status": "ready"})
+
+	aoCallOK(t, ctx, r1, "orchestration.taskCreate", map[string]any{"id": "t-fail", "runId": "run-h", "title": "Fail", "status": "ready"})
+	aoCallOK(t, ctx, r1, "orchestration.dispatch", map[string]any{"taskId": "t-fail", "epoch": 7, "consume": true})
+	aoCallOK(t, ctx, r1, "orchestration.taskUpdate", map[string]any{"taskId": "t-fail", "status": "failed"})
+
+	if err := d1.Stop(ctx); err != nil {
+		t.Fatalf("d1.Stop: %v", err)
+	}
+
+	d2, r2 := newTestAgentsOrchDaemonAt(t, dataRoot, sockDir)
+	t.Cleanup(func() { _ = d2.Stop(context.Background()) })
+
+	// Verify hydrated session metadata and deleted session excluded.
+	found := aoCallOK(t, ctx, r2, "agentSession.find", nil)
+	sessions := found["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("expected exactly 1 hydrated session (s-keep), got %+v", found)
+	}
+	sKeep := sessions[0].(map[string]any)
+	if sKeep["id"] != "s-keep" || sKeep["title"] != "Hydrated Title" {
+		t.Fatalf("unexpected hydrated session: %+v", sKeep)
+	}
+
+	// Verify coordinator replayed persisted epoch and task FSM statuses.
+	if got := d2.Orchestrator().LastDispatchedEpoch(); got != 7 {
+		t.Fatalf("expected replayed LastDispatchedEpoch=7, got %d", got)
+	}
+	for id, want := range map[string]orchestration.TaskStatus{
+		"t-done":  orchestration.TaskCompleted,
+		"t-ready": orchestration.TaskReady,
+		"t-fail":  orchestration.TaskFailed,
+	} {
+		if got, ok := d2.Orchestrator().TaskState(id); !ok || got != want {
+			t.Fatalf("task %s: expected replayed state %v, got (%v, %v)", id, want, got, ok)
+		}
 	}
 }

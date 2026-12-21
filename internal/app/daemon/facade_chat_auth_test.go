@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -600,4 +601,212 @@ func TestFacadeChatAuthConcurrentRaceFree(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestFacadeChatAuthPairingTokenPersistenceRelayAndCleanup(t *testing.T) {
+	dataRoot := t.TempDir()
+	sockDir, err := os.MkdirTemp("/tmp", "orca-ca-p-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	cfg := DefaultConfig(dataRoot)
+	cfg.SocketPath = filepath.Join(sockDir, "orcad.sock")
+	cfg.DisableWS = true
+	cfg.DisableRelay = true
+	cfg.UseMemoryKeyring = true
+	cfg.CheckLockOrder = true
+	cfg.MachineID = "test-machine-chat-auth-persist"
+
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	r := rpc.NewRouter(rpc.RouterOptions{
+		RuntimeID:  d.runtimeID,
+		SourceID:   d.cfg.SourceID,
+		AppVersion: d.cfg.AppVersion,
+	})
+	d.registerChatAuthDomainFacades(r)
+
+	// 1. pairing.createOffer includes ticket in orca://pair URI.
+	offer := mustFacadeOK(t, r, "pairing.createOffer", map[string]any{"ttlSeconds": 60})
+	rawURI, _ := offer["uri"].(string)
+	parsedURI, err := url.Parse(rawURI)
+	if err != nil {
+		t.Fatalf("parse offer uri %q: %v", rawURI, err)
+	}
+	if parsedURI.Query().Get("ticket") != offer["ticket"].(string) {
+		t.Fatalf("expected ticket in URI query, got %q (want %q)", parsedURI.Query().Get("ticket"), offer["ticket"].(string))
+	}
+
+	// 2. Desktop exchange registers CallerScopePaired token in Daemon & SQLite.
+	dEx := mustFacadeOK(t, r, "pairing.exchangeTicket", map[string]any{
+		"ticket":   offer["ticket"],
+		"deviceId": "dev-desk-persist",
+		"name":     "Desk",
+	})
+	deskTok := dEx["token"].(string)
+	if dEx["scope"] != string(rpc.CallerScopePaired) {
+		t.Fatalf("expected desktop scope paired, got %+v", dEx)
+	}
+	id, ok := d.resolveDevice(deskTok)
+	if !ok || id.DeviceID != "dev-desk-persist" || id.Scope != rpc.CallerScopePaired {
+		t.Fatalf("resolveDevice desktop failed: ok=%v id=%+v", ok, id)
+	}
+
+	// 3. Mobile exchange registers CallerScopeMobile token.
+	mobOffer := mustFacadeOK(t, r, "pairing.pairedDesktop.createMobileOffer", map[string]any{"desktopId": "dev-desk-persist"})
+	mEx := mustFacadeOK(t, r, "pairing.exchangeTicket", map[string]any{
+		"ticket":   mobOffer["ticket"],
+		"deviceId": "dev-mob-persist",
+		"name":     "Phone",
+	})
+	mobTok := mEx["token"].(string)
+	if mEx["scope"] != string(rpc.CallerScopeMobile) {
+		t.Fatalf("expected mobile scope, got %+v", mEx)
+	}
+	mid, mok := d.resolveDevice(mobTok)
+	if !mok || mid.DeviceID != "dev-mob-persist" || mid.Scope != rpc.CallerScopeMobile {
+		t.Fatalf("resolveDevice mobile failed: ok=%v id=%+v", mok, mid)
+	}
+
+	persisted := d.ListPairedDevices()
+	if len(persisted) != 2 {
+		t.Fatalf("expected 2 persisted paired devices, got %+v", persisted)
+	}
+
+	// 4. RelayConnected is false when relay is not connected.
+	prov := mustFacadeOK(t, r, "pairing.provisionRelay", map[string]any{
+		"deviceId": "dev-desk-persist",
+		"relayUrl": "wss://relay.example.com",
+	})
+	if prov["connected"] != false {
+		t.Fatalf("expected provisionRelay connected=false, got %+v", prov)
+	}
+	avail := mustFacadeOK(t, r, "artifacts.mobileAvailability", nil)
+	if avail["relayConnected"] != false {
+		t.Fatalf("expected artifacts.mobileAvailability relayConnected=false, got %+v", avail)
+	}
+
+	// 5. Simulate restart by wiping in-memory st.devices; listDevices / listMobile merge SQLite!
+	st := d.chatAuthState()
+	st.mu.Lock()
+	clear(st.devices)
+	st.mu.Unlock()
+	listed := mustFacadeOK(t, r, "pairing.listDevices", nil)
+	if len(listed["devices"].([]any)) != 2 {
+		t.Fatalf("expected 2 devices merged from ListPairedDevices, got %+v", listed)
+	}
+	mobListed := mustFacadeOK(t, r, "pairing.pairedDesktop.listMobile", nil)
+	if len(mobListed["devices"].([]any)) != 1 {
+		t.Fatalf("expected 1 mobile device merged from ListPairedDevices, got %+v", mobListed)
+	}
+
+	// 6. Revoke removes persisted token and rejects resolveDevice.
+	mustFacadeOK(t, r, "pairing.revokeDevice", map[string]any{"deviceId": "dev-desk-persist"})
+	if _, ok := d.resolveDevice(deskTok); ok {
+		t.Fatal("expected revoked desktop token rejected")
+	}
+	mustFacadeOK(t, r, "pairing.pairedDesktop.revokeMobile", map[string]any{"deviceId": "dev-mob-persist"})
+	if _, ok := d.resolveDevice(mobTok); ok {
+		t.Fatal("expected revoked mobile token rejected")
+	}
+	if len(d.ListPairedDevices()) != 0 {
+		t.Fatalf("expected 0 persisted paired devices after revoke, got %+v", d.ListPairedDevices())
+	}
+
+	// 7. nativeChat.readSession indexes into d.vault so aiVault.searchSessions returns results.
+	if _, err := d.journal.CreateSession(ctx, chat.ChatSession{
+		ID:         "sess-auto-idx",
+		Title:      "Auto Indexed Session",
+		WorktreeID: "wt-auto",
+		Agent:      "claude",
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+	if _, err := d.journal.AppendEvent(ctx, chat.JournalEvent{
+		SessionID: "sess-auto-idx",
+		Role:      chat.RoleUser,
+		Kind:      chat.EventMessage,
+		Content:   "quantum_lattice_search_token_42",
+	}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	mustFacadeOK(t, r, "nativeChat.readSession", map[string]any{"sessionId": "sess-auto-idx"})
+	search := mustFacadeOK(t, r, "aiVault.searchSessions", map[string]any{"query": "quantum_lattice_search_token_42"})
+	hits, _ := search["hits"].([]any)
+	if len(hits) != 1 {
+		t.Fatalf("expected 1 hit from auto-indexed nativeChat.readSession, got %+v", search)
+	}
+
+	// 8. Persist chat_auth.state (orca account, accountNames, artifactOverlays) and re-hydrate.
+	oaFlow := mustFacadeOK(t, r, "orcaAccount.signIn.start", nil)
+	mustFacadeOK(t, r, "orcaAccount.signIn.complete", map[string]any{
+		"flowId":      oaFlow["flowId"],
+		"userId":      "u-persist",
+		"email":       "persist@example.com",
+		"orgs":        []string{"org-p1"},
+		"accessToken": "secret-not-persisted",
+	})
+	mustFacadeOK(t, r, "accounts.addClaudeFromConfigDir", map[string]any{
+		"accountId":   "acct-p1",
+		"displayName": "Original Name",
+	})
+	mustFacadeOK(t, r, "accounts.renameClaude", map[string]any{
+		"accountId": "acct-p1",
+		"name":      "Persisted Rename",
+	})
+	pub := mustFacadeOK(t, r, "artifacts.publish", map[string]any{
+		"intentId": "art-persist-1",
+		"title":    "Initial",
+		"filename": "note.txt",
+		"mimeType": "text/plain",
+		"content":  "artifact body",
+	})
+	mustFacadeOK(t, r, "artifacts.update", map[string]any{
+		"id":    pub["id"],
+		"title": "Persisted Overlay Title",
+	})
+
+	deleteChatAuthState(d)
+	oaStatus := mustFacadeOK(t, r, "orcaAccount.status", nil)
+	if oaStatus["signedIn"] != true || oaStatus["email"] != "persist@example.com" || oaStatus["orgId"] != "org-p1" {
+		t.Fatalf("expected hydrated orcaAccount state, got %+v", oaStatus)
+	}
+	artList := mustFacadeOK(t, r, "artifacts.list", nil)
+	arts := artList["artifacts"].([]any)
+	if len(arts) != 1 || arts[0].(map[string]any)["title"] != "Persisted Overlay Title" {
+		t.Fatalf("expected hydrated artifact overlay title, got %+v", artList)
+	}
+	acctsList := mustFacadeOK(t, r, "accounts.list", map[string]any{"provider": string(auth.ProviderClaudeAccounts)})
+	acctsRaw, _ := json.Marshal(acctsList)
+	if !strings.Contains(string(acctsRaw), "Persisted Rename") {
+		t.Fatalf("expected hydrated account rename, got %s", string(acctsRaw))
+	}
+
+	// 9. d.Stop() cleans up chatAuthStates[d] automatically via d.AddCleanup.
+	chatAuthStatesMu.Lock()
+	_, presentBefore := chatAuthStates[d]
+	chatAuthStatesMu.Unlock()
+	if !presentBefore {
+		t.Fatal("expected daemon present in chatAuthStates before Stop")
+	}
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopCancel()
+	if err := d.Stop(stopCtx); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	chatAuthStatesMu.Lock()
+	_, presentAfter := chatAuthStates[d]
+	chatAuthStatesMu.Unlock()
+	if presentAfter {
+		t.Fatal("expected daemon removed from chatAuthStates on Stop via AddCleanup")
+	}
 }

@@ -3,9 +3,11 @@ package auth_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -926,4 +928,242 @@ func TestAccountsServiceAllTenProvidersAndFencing(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestHostLatchRemoveRxPeerPreservesMonotonicLatch(t *testing.T) {
+	latch, err := auth.NewHostLatch(auth.NewMemoryLatchStore())
+	if err != nil {
+		t.Fatalf("NewHostLatch: %v", err)
+	}
+	// Safe no-ops on nil/empty/missing entries.
+	var nilLatch *auth.HostLatch
+	nilLatch.RemoveRxPeer("peer-1")
+	latch.RemoveRxPeer("")
+	latch.RemoveRxPeer("nonexistent")
+
+	// Latch peer-1 and track rx counter on a session key.
+	if err := latch.MarkV2Authenticated("peer-1"); err != nil {
+		t.Fatalf("MarkV2Authenticated: %v", err)
+	}
+	if err := latch.AcceptRxCounter("peer-1#sess-a", 1); err != nil {
+		t.Fatalf("AcceptRxCounter(1): %v", err)
+	}
+	if err := latch.AcceptRxCounter("peer-1#sess-a", 1); !errors.Is(err, auth.ErrReplayDetected) {
+		t.Fatalf("expected ErrReplayDetected before RemoveRxPeer, got %v", err)
+	}
+
+	// RemoveRxPeer clears only the ephemeral rx tracker, NEVER the v2 latch.
+	latch.RemoveRxPeer("peer-1#sess-a")
+	if !latch.IsPeerV2Latched("peer-1") {
+		t.Fatalf("RemoveRxPeer must preserve monotonic v2 latch")
+	}
+	if err := latch.AllowV1HandshakeForPeer("peer-1"); !errors.Is(err, auth.ErrDowngradeRejected4001) {
+		t.Fatalf("expected ErrDowngradeRejected4001 after RemoveRxPeer, got %v", err)
+	}
+	if err := latch.AcceptRxCounter("peer-1#sess-a", 1); err != nil {
+		t.Fatalf("expected fresh tracker after RemoveRxPeer, got %v", err)
+	}
+}
+
+func TestManagerWithPersistenceRevocationsAndFailClosed(t *testing.T) {
+	var (
+		kvMu sync.Mutex
+		kv   = make(map[string]string)
+	)
+	get := func(key string) (string, bool, error) {
+		kvMu.Lock()
+		defer kvMu.Unlock()
+		v, ok := kv[key]
+		return v, ok, nil
+	}
+	set := func(key, val string) error {
+		kvMu.Lock()
+		defer kvMu.Unlock()
+		kv[key] = val
+		return nil
+	}
+
+	latch, _ := auth.NewHostLatch(auth.NewMemoryLatchStore())
+	mgr1 := auth.NewManager(latch)
+	if err := mgr1.WithPersistence(get, set); err != nil {
+		t.Fatalf("mgr1.WithPersistence: %v", err)
+	}
+	// Concurrent revocations persist monotonically under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			if err := mgr1.RevokePairing(fmt.Sprintf("dev-%d", n)); err != nil {
+				t.Errorf("RevokePairing(dev-%d): %v", n, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// Simulated restart: fresh Manager loads all 8 persisted revocations and fires pre-registered hooks.
+	latch2, _ := auth.NewHostLatch(auth.NewMemoryLatchStore())
+	mgr2 := auth.NewManager(latch2)
+	var hookFired atomic.Bool
+	mgr2.OnDeviceRevoke("dev-3", func() {
+		// Must not deadlock calling IsPairingRevoked inside hook (hooks run outside locks).
+		if mgr2.IsPairingRevoked("dev-3") {
+			hookFired.Store(true)
+		}
+	})
+	if err := mgr2.WithPersistence(get, set); err != nil {
+		t.Fatalf("mgr2.WithPersistence: %v", err)
+	}
+	for i := 0; i < 8; i++ {
+		id := fmt.Sprintf("dev-%d", i)
+		if !mgr2.IsPairingRevoked(id) {
+			t.Fatalf("expected %s to remain revoked after restart", id)
+		}
+	}
+	if !hookFired.Load() {
+		t.Fatalf("expected pre-registered revocation hook to fire on persisted load outside lock")
+	}
+
+	// Corrupt JSON, wrong version, and read errors fail closed.
+	latch3, _ := auth.NewHostLatch(auth.NewMemoryLatchStore())
+	mgr3 := auth.NewManager(latch3)
+	if err := mgr3.WithPersistence(func(string) (string, bool, error) { return "{bad", true, nil }, set); !errors.Is(err, contracts.ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState on corrupt revoked JSON, got %v", err)
+	}
+	if err := mgr3.WithPersistence(func(string) (string, bool, error) { return `{"version":99,"devices":[]}`, true, nil }, set); !errors.Is(err, contracts.ErrInvalidState) {
+		t.Fatalf("expected ErrInvalidState on unsupported version, got %v", err)
+	}
+	boom := errors.New("disk_error")
+	if err := mgr3.WithPersistence(func(string) (string, bool, error) { return "", false, boom }, set); !errors.Is(err, boom) {
+		t.Fatalf("expected read error propagation, got %v", err)
+	}
+}
+
+func TestAccountsServiceWithPersistenceNoSecretsAndFailClosed(t *testing.T) {
+	var (
+		kvMu sync.Mutex
+		kv   = make(map[string]string)
+	)
+	get := func(key string) (string, bool, error) {
+		kvMu.Lock()
+		defer kvMu.Unlock()
+		v, ok := kv[key]
+		return v, ok, nil
+	}
+	set := func(key, val string) error {
+		kvMu.Lock()
+		defer kvMu.Unlock()
+		kv[key] = val
+		return nil
+	}
+
+	kr := auth.NewMemoryKeyring()
+	svc1 := auth.NewAccountsService(kr)
+	if err := svc1.WithPersistence(get, set); err != nil {
+		t.Fatalf("svc1.WithPersistence: %v", err)
+	}
+
+	if _, err := svc1.Add(auth.ProviderClaudeAccounts, auth.AddAccountInput{
+		ID:          "acct-a",
+		DisplayName: "Alice",
+		Email:       "alice@example.com",
+		AuthMethod:  "oauth",
+	}); err != nil {
+		t.Fatalf("Add acct-a: %v", err)
+	}
+	if _, err := svc1.Add(auth.ProviderClaudeAccounts, auth.AddAccountInput{
+		ID:          "acct-b",
+		DisplayName: "Bob",
+		Email:       "bob@example.com",
+		AuthMethod:  "oauth",
+	}); err != nil {
+		t.Fatalf("Add acct-b: %v", err)
+	}
+	if err := svc1.Select(auth.ProviderClaudeAccounts, "acct-b"); err != nil {
+		t.Fatalf("Select acct-b: %v", err)
+	}
+	const superSecret = "sk-super-secret-do-not-persist-9999"
+	if err := svc1.SetCredential(auth.ProviderClaudeAccounts, "acct-b", superSecret); err != nil {
+		t.Fatalf("SetCredential claude: %v", err)
+	}
+	const apiSecret = "ds-api-key-never-in-kv-8888"
+	if err := svc1.SetCredential(auth.ProviderDeepSeek, "default", apiSecret); err != nil {
+		t.Fatalf("SetCredential deepseek: %v", err)
+	}
+
+	// Verify secret values NEVER appear in persisted metadata JSON.
+	kvMu.Lock()
+	rawMeta := kv[auth.AccountsMetadataPersistenceKey]
+	kvMu.Unlock()
+	if rawMeta == "" {
+		t.Fatalf("expected persisted accounts metadata")
+	}
+	if strings.Contains(rawMeta, superSecret) || strings.Contains(rawMeta, apiSecret) {
+		t.Fatalf("SECURITY VIOLATION: secret leaked into persisted metadata: %s", rawMeta)
+	}
+
+	// Simulated restart: new AccountsService backed by same KV + keyring restores metadata, selection, and flags.
+	svc2 := auth.NewAccountsService(kr)
+	if err := svc2.WithPersistence(get, set); err != nil {
+		t.Fatalf("svc2.WithPersistence: %v", err)
+	}
+	recs, err := svc2.List(auth.ProviderClaudeAccounts)
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("List after restart: len=%d err=%v", len(recs), err)
+	}
+	if recs[0].ID != "acct-a" || recs[0].Selected || recs[0].HasCredential {
+		t.Fatalf("unexpected acct-a after restart: %+v", recs[0])
+	}
+	if recs[1].ID != "acct-b" || !recs[1].Selected || !recs[1].HasCredential || recs[1].Email != "bob@example.com" {
+		t.Fatalf("unexpected acct-b after restart: %+v", recs[1])
+	}
+	stClaude, err := svc2.Status(auth.ProviderClaudeAccounts)
+	if err != nil || stClaude.SelectedAccountID != "acct-b" || !stClaude.CredentialConfigured || !stClaude.APIKeyConfigured {
+		t.Fatalf("unexpected claude status after restart: %+v err=%v", stClaude, err)
+	}
+	stDS, err := svc2.Status(auth.ProviderDeepSeek)
+	if err != nil || !stDS.CredentialConfigured || !stDS.APIKeyConfigured {
+		t.Fatalf("unexpected deepseek status after restart: %+v err=%v", stDS, err)
+	}
+
+	// Removals persist across restart.
+	if err := svc2.Remove(auth.ProviderClaudeAccounts, "acct-b"); err != nil {
+		t.Fatalf("Remove acct-b: %v", err)
+	}
+	if err := svc2.DeleteCredential(auth.ProviderDeepSeek, "default"); err != nil {
+		t.Fatalf("DeleteCredential deepseek: %v", err)
+	}
+	svc3 := auth.NewAccountsService(kr)
+	if err := svc3.WithPersistence(get, set); err != nil {
+		t.Fatalf("svc3.WithPersistence: %v", err)
+	}
+	stClaude3, _ := svc3.Status(auth.ProviderClaudeAccounts)
+	if stClaude3.AccountCount != 1 || stClaude3.SelectedAccountID != "" || stClaude3.CredentialConfigured {
+		t.Fatalf("expected acct-b removal persisted, got %+v", stClaude3)
+	}
+	stDS3, _ := svc3.Status(auth.ProviderDeepSeek)
+	if stDS3.CredentialConfigured {
+		t.Fatalf("expected deepseek credential deletion persisted, got %+v", stDS3)
+	}
+
+	// Corrupt JSON, unknown provider, dangling selectedId, and read errors fail closed.
+	for name, payload := range map[string]string{
+		"corrupt_json":     "{oops",
+		"wrong_version":    `{"version":2,"providers":{}}`,
+		"unknown_provider": `{"version":1,"providers":{"notAProvider":{}}}`,
+		"dangling_select":  `{"version":1,"providers":{"claudeAccounts":{"selectedId":"missing","accounts":[]}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			badSvc := auth.NewAccountsService(auth.NewMemoryKeyring())
+			err := badSvc.WithPersistence(func(string) (string, bool, error) { return payload, true, nil }, set)
+			if !errors.Is(err, contracts.ErrInvalidState) {
+				t.Fatalf("case %s: expected ErrInvalidState, got %v", name, err)
+			}
+		})
+	}
+	boom := errors.New("kv_read_failed")
+	errSvc := auth.NewAccountsService(auth.NewMemoryKeyring())
+	if err := errSvc.WithPersistence(func(string) (string, bool, error) { return "", false, boom }, set); !errors.Is(err, boom) {
+		t.Fatalf("expected kv read error, got %v", err)
+	}
 }

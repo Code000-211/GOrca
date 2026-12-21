@@ -30,6 +30,7 @@ type ShellOptions struct {
 	Spawner          *AutoSpawner
 	SettingsProvider SettingsProvider
 	ScreencastSink   func(ctx context.Context, pageID string, frame []byte) error
+	TerminalSink     func(ctx context.Context, sessionID string, frame []byte) error
 }
 
 // Shell composes the Wails v3 desktop runtime adapter, multi-window manager
@@ -46,6 +47,7 @@ type Shell struct {
 	assets         fs.FS
 	assetHandler   http.Handler
 	screencastSink func(ctx context.Context, pageID string, frame []byte) error
+	terminalSink   func(ctx context.Context, sessionID string, frame []byte) error
 
 	mu     sync.Mutex
 	closed bool
@@ -85,6 +87,12 @@ func NewShell(opts ShellOptions) *Shell {
 		spawner:        opts.Spawner,
 		assets:         opts.Assets,
 		screencastSink: opts.ScreencastSink,
+		terminalSink:   opts.TerminalSink,
+	}
+	if opts.Spawner != nil {
+		opts.Spawner.SetEventSink(func(ev PushEvent) {
+			s.EmitPushEvent("", ev)
+		})
 	}
 	s.assetHandler = s.buildAssetHandler()
 	return s
@@ -239,18 +247,98 @@ func (s *Shell) RelayScreencastFrame(frame screencast.Frame) ([]byte, error) {
 }
 
 // RelayScreencastControl validates and forwards a 0x62 Ack or UpdateViewport
-// packet from a desktop viewport to the configured ScreencastSink.
+// packet from a desktop viewport to the configured ScreencastSink, or to orcad
+// over RPC (`browser.screencast.ack` / `browser.screencast`) when connected.
 func (s *Shell) RelayScreencastControl(ctx context.Context, pageID string, packet []byte) error {
 	if pageID == "" {
 		return fmt.Errorf("%w: empty pageID", contracts.ErrInvalidParams)
 	}
-	if _, err := screencast.DecodeControlMessage(packet); err != nil {
+	ctrl, err := screencast.DecodeControlMessage(packet)
+	if err != nil {
 		return err
 	}
-	if s.screencastSink == nil {
+	if s.screencastSink != nil {
+		return s.screencastSink(ctx, pageID, packet)
+	}
+	if s.spawner == nil || s.spawner.Client() == nil || s.spawner.Client().SocketPath() == "" {
 		return contracts.ErrUnavailable
 	}
-	return s.screencastSink(ctx, pageID, packet)
+	var (
+		method string
+		params map[string]any
+	)
+	switch ctrl.Opcode {
+	case screencast.OpcodeAck:
+		method = "browser.screencast.ack"
+		params = map[string]any{"pageId": pageID, "seq": ctrl.Seq}
+	case screencast.OpcodeUpdateViewport:
+		method = "browser.screencast"
+		params = map[string]any{"pageId": pageID}
+		if ctrl.Viewport.MaxWidth != nil && *ctrl.Viewport.MaxWidth > 0 {
+			params["maxWidth"] = int(*ctrl.Viewport.MaxWidth)
+		} else if ctrl.Viewport.ViewportWidth != nil && *ctrl.Viewport.ViewportWidth > 0 {
+			params["maxWidth"] = int(*ctrl.Viewport.ViewportWidth)
+		}
+		if ctrl.Viewport.MaxHeight != nil && *ctrl.Viewport.MaxHeight > 0 {
+			params["maxHeight"] = int(*ctrl.Viewport.MaxHeight)
+		} else if ctrl.Viewport.ViewportHeight != nil && *ctrl.Viewport.ViewportHeight > 0 {
+			params["maxHeight"] = int(*ctrl.Viewport.ViewportHeight)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported screencast control opcode %d", contracts.ErrInvalidParams, ctrl.Opcode)
+	}
+	rawParams, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	resp, err := s.spawner.Client().Call(ctx, method, rawParams)
+	if err != nil {
+		return err
+	}
+	if resp.OK != nil && !*resp.OK && resp.Error != nil {
+		return contracts.NewCodedError(resp.Error.Code, resp.Error.Message, nil, contracts.ErrInvalidState)
+	}
+	return nil
+}
+
+// RelayTerminalBinary forwards a 0x74 terminal binary frame (or raw input bytes)
+// to the configured TerminalSink, or to orcad via `terminal.send` when connected.
+func (s *Shell) RelayTerminalBinary(ctx context.Context, sessionID string, packet []byte) error {
+	if sessionID == "" {
+		return fmt.Errorf("%w: empty sessionID", contracts.ErrInvalidParams)
+	}
+	if len(packet) == 0 {
+		return fmt.Errorf("%w: empty terminal packet", contracts.ErrInvalidParams)
+	}
+	if s.terminalSink != nil {
+		return s.terminalSink(ctx, sessionID, packet)
+	}
+	if s.spawner == nil || s.spawner.Client() == nil || s.spawner.Client().SocketPath() == "" {
+		return contracts.ErrUnavailable
+	}
+	payload := packet
+	if packet[0] == contracts.BinaryTagTerminal {
+		frame, ok := rpc.DecodeTerminalFrame(packet)
+		if !ok {
+			return fmt.Errorf("%w: invalid 0x74 terminal frame", contracts.ErrInvalidParams)
+		}
+		payload = frame.Payload
+	}
+	rawParams, err := json.Marshal(map[string]any{
+		"sessionId": sessionID,
+		"data":      string(payload),
+	})
+	if err != nil {
+		return err
+	}
+	resp, err := s.spawner.Client().Call(ctx, "terminal.send", rawParams)
+	if err != nil {
+		return err
+	}
+	if resp.OK != nil && !*resp.OK && resp.Error != nil {
+		return contracts.NewCodedError(resp.Error.Code, resp.Error.Message, nil, contracts.ErrInvalidState)
+	}
+	return nil
 }
 
 // EmitPushEvent delivers a Protocol v3 push event to a specific window or
@@ -371,6 +459,10 @@ func (b *Bridge) Notify(req NotificationRequest) error {
 
 func (b *Bridge) SendScreencastControl(pageID string, packet []byte) error {
 	return b.shell.RelayScreencastControl(context.Background(), pageID, packet)
+}
+
+func (b *Bridge) SendTerminalBinary(sessionID string, packet []byte) error {
+	return b.shell.RelayTerminalBinary(context.Background(), sessionID, packet)
 }
 
 func (b *Bridge) GetWindowAPIStatus() map[string]int {

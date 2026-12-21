@@ -2,14 +2,17 @@ package shell
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Code000-211/GORCA/internal/browser/screencast"
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/rpc"
 )
@@ -27,13 +30,15 @@ type AutoSpawnerOptions struct {
 }
 
 // RPCClient talks to a local orcad instance over its mode-0600 NDJSON Unix
-// socket using Protocol v3 (internal/rpc).
+// socket using Protocol v3 (internal/rpc), optionally multiplexing over a
+// persistent UnixStreamClient established via DialUnixStream.
 type RPCClient struct {
 	mu         sync.RWMutex
 	socketPath string
 	runtimeID  string
 	sourceID   string
 	authToken  string
+	stream     *rpc.UnixStreamClient
 	nextReqID  atomic.Uint64
 }
 
@@ -51,6 +56,13 @@ func (c *RPCClient) SocketPath() string {
 	return c.socketPath
 }
 
+// StreamConnected reports whether a persistent __orca.subscribe stream is active.
+func (c *RPCClient) StreamConnected() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stream != nil
+}
+
 func (c *RPCClient) updateEndpoint(socketPath, runtimeID, sourceID, authToken string) {
 	c.mu.Lock()
 	c.socketPath = socketPath
@@ -60,7 +72,24 @@ func (c *RPCClient) updateEndpoint(socketPath, runtimeID, sourceID, authToken st
 	c.mu.Unlock()
 }
 
+func (c *RPCClient) setStream(stream *rpc.UnixStreamClient) *rpc.UnixStreamClient {
+	c.mu.Lock()
+	prev := c.stream
+	c.stream = stream
+	c.mu.Unlock()
+	return prev
+}
+
+func (c *RPCClient) clearStreamIf(stream *rpc.UnixStreamClient) {
+	c.mu.Lock()
+	if c.stream == stream {
+		c.stream = nil
+	}
+	c.mu.Unlock()
+}
+
 // Call sends a single Protocol v3 RPC request over the connected Unix socket
+// (preferring the persistent stream when open, falling back to unary CallUnix)
 // and validates the wire response envelope.
 func (c *RPCClient) Call(ctx context.Context, method string, params json.RawMessage) (contracts.RPCResponse, error) {
 	if method == "" {
@@ -71,6 +100,7 @@ func (c *RPCClient) Call(ctx context.Context, method string, params json.RawMess
 	runtimeID := c.runtimeID
 	sourceID := c.sourceID
 	authToken := c.authToken
+	stream := c.stream
 	c.mu.RUnlock()
 	if socketPath == "" {
 		return contracts.RPCResponse{}, ErrDaemonUnavailable
@@ -88,7 +118,20 @@ func (c *RPCClient) Call(ctx context.Context, method string, params json.RawMess
 			RuntimeID: runtimeID,
 		}
 	}
-	resp, err := rpc.CallUnix(ctx, socketPath, wire)
+
+	var (
+		resp contracts.RPCResponse
+		err  error
+	)
+	if stream != nil {
+		resp, err = stream.Call(ctx, wire)
+		if errors.Is(err, net.ErrClosed) {
+			c.clearStreamIf(stream)
+			resp, err = rpc.CallUnix(ctx, socketPath, wire)
+		}
+	} else {
+		resp, err = rpc.CallUnix(ctx, socketPath, wire)
+	}
 	if err != nil {
 		return contracts.RPCResponse{}, fmt.Errorf("%w: %v", ErrDaemonUnavailable, err)
 	}
@@ -98,15 +141,19 @@ func (c *RPCClient) Call(ctx context.Context, method string, params json.RawMess
 	return resp, nil
 }
 
-// AutoSpawner discovers a running orcad via orca-runtime.json and optionally
+// AutoSpawner discovers a running orcad via orca-runtime.json, maintains a
+// persistent Unix event/binary stream via rpc.DialUnixStream, and optionally
 // launches a managed child process if none is reachable.
 type AutoSpawner struct {
 	opts AutoSpawnerOptions
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	client  *RPCClient
-	spawned bool
+	mu         sync.Mutex
+	cmd        *exec.Cmd
+	client     *RPCClient
+	spawned    bool
+	eventSink  func(PushEvent)
+	stream     *rpc.UnixStreamClient
+	streamDone chan struct{}
 }
 
 // NewAutoSpawner constructs an AutoSpawner with safe default timeouts.
@@ -120,6 +167,23 @@ func NewAutoSpawner(opts AutoSpawnerOptions) *AutoSpawner {
 	return &AutoSpawner{
 		opts:   opts,
 		client: &RPCClient{},
+	}
+}
+
+// SetEventSink registers the handler receiving server-pushed event and binary
+// frames decoded from the persistent Unix stream. Safe to call before or after Connect.
+func (s *AutoSpawner) SetEventSink(fn func(PushEvent)) {
+	s.mu.Lock()
+	s.eventSink = fn
+	s.mu.Unlock()
+}
+
+func (s *AutoSpawner) emitEvent(ev PushEvent) {
+	s.mu.Lock()
+	sink := s.eventSink
+	s.mu.Unlock()
+	if sink != nil {
+		sink(ev)
 	}
 }
 
@@ -186,7 +250,8 @@ func (s *AutoSpawner) tryAttach(ctx context.Context) error {
 	defer cancel()
 	req := rpc.WireRPCRequest{
 		ID:        "shell-probe",
-		Method:    "runtime.ping",
+		Method:    "status.get",
+		Params:    json.RawMessage(`{"probe":true}`),
 		AuthToken: authToken,
 	}
 	if s.opts.SourceID != "" {
@@ -210,7 +275,143 @@ func (s *AutoSpawner) tryAttach(ctx context.Context) error {
 		}
 	}
 	s.client.updateEndpoint(tr.Endpoint, meta.RuntimeID, s.opts.SourceID, authToken)
+
+	// Open the persistent event/binary stream alongside unary RPC fallback.
+	streamCtx, streamCancel := context.WithTimeout(ctx, 2*time.Second)
+	stream, err := rpc.DialUnixStream(streamCtx, tr.Endpoint, authToken)
+	streamCancel()
+	if err != nil {
+		// Reject auth errors explicitly; allow minimal unary-only servers to remain usable.
+		if errors.Is(err, contracts.ErrUnauthorized) {
+			return err
+		}
+		return nil
+	}
+	s.installStream(stream)
 	return nil
+}
+
+func (s *AutoSpawner) installStream(stream *rpc.UnixStreamClient) {
+	if prev := s.client.setStream(stream); prev != nil {
+		_ = prev.Close()
+	}
+	s.mu.Lock()
+	prev := s.stream
+	prevDone := s.streamDone
+	done := make(chan struct{})
+	s.stream = stream
+	s.streamDone = done
+	s.mu.Unlock()
+
+	if prev != nil {
+		_ = prev.Close()
+		if prevDone != nil {
+			<-prevDone
+		}
+	}
+
+	go func() {
+		defer close(done)
+		defer s.client.clearStreamIf(stream)
+		for sf := range stream.Events() {
+			s.forwardStreamFrame(sf)
+		}
+	}()
+}
+
+func (s *AutoSpawner) forwardStreamFrame(sf rpc.StreamFrame) {
+	switch sf.Type {
+	case "event":
+		if sf.Event == "" {
+			return
+		}
+		s.emitEvent(PushEvent{
+			Event:   sf.Event,
+			Payload: sf.Payload,
+			Seq:     sf.Seq,
+		})
+	case "binary":
+		if sf.DataB64 == "" {
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(sf.DataB64)
+		if err != nil {
+			return
+		}
+		switch sf.Tag {
+		case contracts.BinaryTagTerminal:
+			if frame, ok := rpc.DecodeTerminalFrame(raw); ok {
+				payloadObj := map[string]any{
+					"tag":         sf.Tag,
+					"streamId":    frame.StreamID,
+					"seq":         frame.Seq,
+					"opcode":      frame.Opcode,
+					"flags":       frame.Flags,
+					"dataBase64":  base64.StdEncoding.EncodeToString(frame.Payload),
+					"rawBase64":   sf.DataB64,
+				}
+				if encoded, err := json.Marshal(payloadObj); err == nil {
+					s.emitEvent(PushEvent{Event: "pty.binary", Payload: encoded, Seq: frame.Seq})
+					s.emitEvent(PushEvent{Event: "terminal.data", Payload: encoded, Seq: frame.Seq})
+				}
+				return
+			}
+			fallback, err := json.Marshal(map[string]any{
+				"tag":       sf.Tag,
+				"rawBase64": sf.DataB64,
+			})
+			if err == nil {
+				s.emitEvent(PushEvent{Event: "pty.binary", Payload: fallback, Seq: sf.Seq})
+			}
+		case contracts.BinaryTagScreencast:
+			if frame, err := screencast.DecodeFrame(raw); err == nil {
+				format := "jpeg"
+				if frame.Format == screencast.FormatPNG {
+					format = "png"
+				}
+				payloadObj := map[string]any{
+					"tag":         sf.Tag,
+					"opcode":      frame.Opcode,
+					"seq":         frame.Seq,
+					"format":      format,
+					"metadata":    frame.Metadata,
+					"imageBase64": base64.StdEncoding.EncodeToString(frame.Image),
+					"rawBase64":   sf.DataB64,
+				}
+				if encoded, err := json.Marshal(payloadObj); err == nil {
+					s.emitEvent(PushEvent{Event: "browser.screencast.frame", Payload: encoded, Seq: uint64(frame.Seq)})
+				}
+				return
+			}
+			if _, ok := rpc.DecodeScreencastFrame(raw); ok {
+				fallback, err := json.Marshal(map[string]any{
+					"tag":       sf.Tag,
+					"rawBase64": sf.DataB64,
+				})
+				if err == nil {
+					s.emitEvent(PushEvent{Event: "browser.screencast.frame", Payload: fallback, Seq: sf.Seq})
+				}
+			}
+		}
+	}
+}
+
+// CloseStream terminates the persistent Unix stream connection (if open) and
+// waits for its forwarding goroutine to exit.
+func (s *AutoSpawner) CloseStream() {
+	s.mu.Lock()
+	stream := s.stream
+	done := s.streamDone
+	s.stream = nil
+	s.streamDone = nil
+	s.mu.Unlock()
+	if stream != nil {
+		s.client.clearStreamIf(stream)
+		_ = stream.Close()
+		if done != nil {
+			<-done
+		}
+	}
 }
 
 func (s *AutoSpawner) spawnProcess() error {
@@ -235,9 +436,12 @@ func (s *AutoSpawner) Spawned() bool {
 	return s.spawned
 }
 
-// StopManaged terminates a managed orcad process started by this AutoSpawner.
-// It does nothing when connected to a pre-existing external daemon.
+// StopManaged terminates the persistent stream and any managed orcad process
+// started by this AutoSpawner. For pre-existing external daemons, only the
+// stream is closed.
 func (s *AutoSpawner) StopManaged() error {
+	s.CloseStream()
+
 	s.mu.Lock()
 	cmd := s.cmd
 	s.cmd = nil

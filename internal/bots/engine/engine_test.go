@@ -3,12 +3,14 @@ package engine
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/Code000-211/GORCA/internal/bots"
 	"github.com/Code000-211/GORCA/internal/bots/changes"
 	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/store"
 )
 
 func TestBotLifecycleAndBundle(t *testing.T) {
@@ -88,5 +90,71 @@ func TestBotChangesNonBlockingFanOut(t *testing.T) {
 	}
 	if len(ledger.Since(5)) != 5 {
 		t.Fatalf("expected 5 notices after seq 5, got %d", len(ledger.Since(5)))
+	}
+}
+
+func TestEngineSQLitePersistenceAndHydration(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "engine.db")
+	st, err := store.Open(ctx, dbPath, store.Options{
+		OwnerID:               "eng-test",
+		DisableCutoverSidecar: true,
+	})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+
+	eng := New(WithStore(st))
+	if _, err := eng.Create(ctx, Bot{
+		ID:    "bot-keep",
+		Name:  "Initial",
+		Agent: "claude",
+	}); err != nil {
+		t.Fatalf("Create bot-keep: %v", err)
+	}
+	if _, err := eng.Update(ctx, Bot{
+		ID:           "bot-keep",
+		Name:         "Updated",
+		Agent:        "codex",
+		QuietResults: true,
+		Settings:     map[string]string{"mode": "strict"},
+	}); err != nil {
+		t.Fatalf("Update bot-keep: %v", err)
+	}
+	if _, err := eng.Create(ctx, Bot{
+		ID:    "bot-del",
+		Name:  "Delete Me",
+		Agent: "claude",
+	}); err != nil {
+		t.Fatalf("Create bot-del: %v", err)
+	}
+	if err := eng.Delete(ctx, "bot-del"); err != nil {
+		t.Fatalf("Delete bot-del: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen DB and verify auto-hydration via New(WithStore(st2)).
+	st2, err := store.Open(ctx, dbPath, store.Options{
+		OwnerID:               "eng-test",
+		DisableCutoverSidecar: true,
+	})
+	if err != nil {
+		t.Fatalf("store.Open 2: %v", err)
+	}
+	defer func() { _ = st2.Close() }()
+
+	eng2 := New(WithStore(st2))
+	list := eng2.List()
+	if len(list) != 1 || list[0].ID != "bot-keep" {
+		t.Fatalf("expected only bot-keep after hydration, got %+v", list)
+	}
+	b := list[0]
+	if b.Name != "Updated" || b.Agent != "codex" || !b.QuietResults || b.Settings["mode"] != "strict" {
+		t.Fatalf("unexpected hydrated bot: %+v", b)
+	}
+	if _, err := eng2.Get("bot-del"); !errors.Is(err, bots.ErrNotFound) {
+		t.Fatalf("expected bot-del to remain deleted, got %v", err)
 	}
 }

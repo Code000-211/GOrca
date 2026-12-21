@@ -2,8 +2,11 @@ package approvals
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
+
+	"github.com/Code000-211/GORCA/internal/contracts"
 )
 
 // PermissionHold wraps a single approval-hold state machine with a leaf mutex
@@ -13,12 +16,14 @@ type PermissionHold struct {
 	id  string
 	now func() time.Time
 
-	mu        sync.Mutex
-	state     State
-	result    Verdict
-	createdAt time.Time
-	settledAt time.Time
-	timer     *time.Timer
+	mu               sync.Mutex
+	state            State
+	result           Verdict
+	wasPersonOnly    bool
+	answeredByPerson bool
+	createdAt        time.Time
+	settledAt        time.Time
+	timer            *time.Timer
 
 	// ch receives the winning Verdict exactly once (buffered size 1, never closed).
 	ch chan Verdict
@@ -105,9 +110,58 @@ func (h *PermissionHold) SettledAt() time.Time {
 	return h.settledAt
 }
 
-// Answer attempts to settle the hold with v for process incarnation inc.
+// Answer attempts to settle the hold with v for process incarnation inc on the hook channel.
 func (h *PermissionHold) Answer(inc uint64, v Verdict) error {
 	return h.apply(Action{Kind: ActionAnswer, Incarnation: inc, Verdict: v})
+}
+
+// AnswerAsPerson settles the hold via the authenticated person channel
+// (desktop UI / local owner CLI). Unlike Answer (the hook channel, which
+// enforces Orca.ApprovalHolds.person_only_cannot_allow fail-closed), a person
+// may approve a personOnly hold. Exactly-once settlement and incarnation
+// binding remain strictly enforced.
+//
+// When a person settles a personOnly hold, the person-only gate is recorded as
+// satisfied on the hold's hook-channel state snapshot (state.PersonOnly cleared,
+// while WasPersonOnly and AnsweredByPerson preserve audit metadata) so
+// State.CheckInvariant continues to hold.
+func (h *PermissionHold) AnswerAsPerson(inc uint64, v Verdict) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.state.Replied || h.state.Status.IsSettled() {
+		return ErrAlreadyReplied
+	}
+	if !h.state.StillBound(inc) {
+		return ErrBindingStale
+	}
+	if !v.Valid() {
+		return fmt.Errorf("%w: invalid verdict %d", contracts.ErrInvalidParams, v)
+	}
+	if h.state.PersonOnly {
+		h.wasPersonOnly = true
+	}
+	h.answeredByPerson = true
+	next := h.state
+	next.PersonOnly = false
+	next.Status = HoldStatus{Kind: HoldAnswered, Verdict: v}
+	next.Replied = true
+	next.ReplyCount = h.state.ReplyCount + 1
+	h.settleLocked(next)
+	return nil
+}
+
+// AnsweredByPerson reports whether the hold was settled via the authenticated person channel.
+func (h *PermissionHold) AnsweredByPerson() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.answeredByPerson
+}
+
+// WasPersonOnly reports whether the hold carried personOnly when settled via the person channel.
+func (h *PermissionHold) WasPersonOnly() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.wasPersonOnly || h.state.PersonOnly
 }
 
 // BudgetTimeout attempts to settle the hold as timedOut once elapsedMs >= HoldBudgetMs.
@@ -217,17 +271,23 @@ func (h *PermissionHold) applyLocked(a Action) error {
 	if err != nil {
 		return err
 	}
-	h.state = next
 	if !wasReplied && next.Replied {
-		decision := next.Status.EffectiveDecision()
-		h.result = decision
-		h.settledAt = h.now()
-		if h.timer != nil {
-			h.timer.Stop()
-			h.timer = nil
-		}
-		h.ch <- decision
-		close(h.done)
+		h.settleLocked(next)
+		return nil
 	}
+	h.state = next
 	return nil
+}
+
+func (h *PermissionHold) settleLocked(next State) {
+	decision := next.Status.EffectiveDecision()
+	h.state = next
+	h.result = decision
+	h.settledAt = h.now()
+	if h.timer != nil {
+		h.timer.Stop()
+		h.timer = nil
+	}
+	h.ch <- decision
+	close(h.done)
 }

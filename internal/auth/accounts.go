@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,6 +10,35 @@ import (
 
 	"github.com/Code000-211/GORCA/internal/contracts"
 )
+
+// AccountsMetadataPersistenceKey is the KV key used by
+// AccountsService.WithPersistence to persist non-secret account metadata,
+// selection, and credentialConfigured flags across restarts. Secret values are
+// NEVER persisted through these hooks and remain strictly inside Keyring.
+const AccountsMetadataPersistenceKey = "auth.accounts_metadata.v1"
+
+type persistedAccountEntry struct {
+	ID                   string    `json:"id"`
+	DisplayName          string    `json:"displayName,omitempty"`
+	Email                string    `json:"email,omitempty"`
+	Subject              string    `json:"subject,omitempty"`
+	AuthMethod           string    `json:"authMethod,omitempty"`
+	CredentialConfigured bool      `json:"credentialConfigured,omitempty"`
+	CreatedAt            time.Time `json:"createdAt"`
+	UpdatedAt            time.Time `json:"updatedAt"`
+}
+
+type persistedProviderState struct {
+	SelectedID           string                  `json:"selectedId,omitempty"`
+	CredentialConfigured bool                    `json:"credentialConfigured,omitempty"`
+	CredentialAccountIDs []string                `json:"credentialAccountIds,omitempty"`
+	Accounts             []persistedAccountEntry `json:"accounts,omitempty"`
+}
+
+type persistedAccountsState struct {
+	Version   int                                        `json:"version"`
+	Providers map[AccountProvider]persistedProviderState `json:"providers"`
+}
 
 // AccountProvider parameterizes all 10 consolidated upstream *Accounts /
 // *Credentials window.api keys defined in docs/SLIM_ARCHITECTURE.md and
@@ -137,16 +167,18 @@ type providerBucket struct {
 //
 // Lock order (strictly internal to the auth leaf tier):
 //
-//	opMu (serializes keyring I/O + mutations) -> mu (fast metadata snapshot)
+//	opMu (serializes keyring I/O + mutations) -> persistMu (serializes metadata snapshots) -> mu (fast metadata snapshot)
 //
-// List, Status, and ExportSummary acquire only mu and never block on keyring I/O.
+// List, Status, and ExportSummary acquire only mu and never block on keyring or persistence I/O.
 type AccountsService struct {
 	opMu       sync.Mutex
+	persistMu  sync.Mutex
 	mu         sync.Mutex
 	keyring    Keyring
 	now        func() time.Time
 	buckets    map[AccountProvider]*providerBucket
 	refreshers map[accountKey]*SingleFlightRefresher
+	persistSet func(key, val string) error
 }
 
 // NewAccountsService constructs an AccountsService backed by kr.
@@ -241,6 +273,162 @@ func (s *AccountsService) List(p AccountProvider) ([]AccountRecord, error) {
 	return out, nil
 }
 
+// WithPersistence wires optional KV persistence hooks for non-secret account
+// metadata, selected account IDs, and credentialConfigured flags, loading any
+// previously saved metadata immediately. Secret values are NEVER read or written
+// through these hooks and remain strictly in the configured Keyring. Corrupt
+// payloads or read errors fail closed without modifying in-memory state.
+func (s *AccountsService) WithPersistence(get func(key string) (string, bool, error), set func(key, val string) error) error {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	var loaded *persistedAccountsState
+	if get != nil {
+		raw, found, err := get(AccountsMetadataPersistenceKey)
+		if err != nil {
+			return fmt.Errorf("load accounts metadata: %w", err)
+		}
+		if found && raw != "" {
+			var env persistedAccountsState
+			if err := json.Unmarshal([]byte(raw), &env); err != nil {
+				return fmt.Errorf("%w: invalid persisted accounts metadata json: %v", contracts.ErrInvalidState, err)
+			}
+			if env.Version != 1 {
+				return fmt.Errorf("%w: unsupported persisted accounts metadata version %d", contracts.ErrInvalidState, env.Version)
+			}
+			for p, pState := range env.Providers {
+				if !IsValidAccountProvider(p) {
+					return fmt.Errorf("%w: unknown persisted provider %q", contracts.ErrInvalidState, p)
+				}
+				seenIDs := make(map[string]struct{}, len(pState.Accounts))
+				for _, acct := range pState.Accounts {
+					if acct.ID == "" {
+						return fmt.Errorf("%w: empty account id in persisted metadata for %s", contracts.ErrInvalidState, p)
+					}
+					if _, dup := seenIDs[acct.ID]; dup {
+						return fmt.Errorf("%w: duplicate account id %q in persisted metadata for %s", contracts.ErrInvalidState, acct.ID, p)
+					}
+					seenIDs[acct.ID] = struct{}{}
+				}
+				for _, cid := range pState.CredentialAccountIDs {
+					if cid == "" {
+						return fmt.Errorf("%w: empty credential account id in persisted metadata for %s", contracts.ErrInvalidState, p)
+					}
+				}
+				if pState.SelectedID != "" {
+					if _, ok := seenIDs[pState.SelectedID]; !ok {
+						return fmt.Errorf("%w: selected account %q missing from persisted metadata for %s", contracts.ErrInvalidState, pState.SelectedID, p)
+					}
+				}
+			}
+			loaded = &env
+		}
+	}
+
+	s.mu.Lock()
+	if loaded != nil {
+		for _, p := range allAccountProviders {
+			pState, ok := loaded.Providers[p]
+			if !ok {
+				continue
+			}
+			b := s.buckets[p]
+			clear(b.accounts)
+			clear(b.credentialKeys)
+			b.selectedID = pState.SelectedID
+			for _, acct := range pState.Accounts {
+				b.accounts[acct.ID] = &storedAccount{
+					id:          acct.ID,
+					provider:    p,
+					displayName: acct.DisplayName,
+					email:       acct.Email,
+					subject:     acct.Subject,
+					authMethod:  acct.AuthMethod,
+					createdAt:   acct.CreatedAt,
+					updatedAt:   acct.UpdatedAt,
+				}
+				if acct.CredentialConfigured {
+					b.credentialKeys[acct.ID] = struct{}{}
+				}
+				key := accountKey{provider: p, accountID: acct.ID}
+				if _, exists := s.refreshers[key]; !exists {
+					s.refreshers[key] = NewSingleFlightRefresher(true)
+				}
+			}
+			for _, cid := range pState.CredentialAccountIDs {
+				b.credentialKeys[cid] = struct{}{}
+			}
+		}
+	}
+	s.persistSet = set
+	s.mu.Unlock()
+	return nil
+}
+
+// persistLocked writes a secret-free metadata snapshot while holding persistMu
+// (and NOT holding mu).
+func (s *AccountsService) persistLocked() error {
+	s.mu.Lock()
+	set := s.persistSet
+	if set == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	providers := make(map[AccountProvider]persistedProviderState, len(allAccountProviders))
+	for _, p := range allAccountProviders {
+		b := s.buckets[p]
+		if len(b.accounts) == 0 && len(b.credentialKeys) == 0 && b.selectedID == "" {
+			continue
+		}
+		ids := make([]string, 0, len(b.accounts))
+		for id := range b.accounts {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		accts := make([]persistedAccountEntry, 0, len(ids))
+		for _, id := range ids {
+			a := b.accounts[id]
+			_, hasCred := b.credentialKeys[id]
+			accts = append(accts, persistedAccountEntry{
+				ID:                   a.id,
+				DisplayName:          a.displayName,
+				Email:                a.email,
+				Subject:              a.subject,
+				AuthMethod:           a.authMethod,
+				CredentialConfigured: hasCred,
+				CreatedAt:            a.createdAt,
+				UpdatedAt:            a.updatedAt,
+			})
+		}
+		credIDs := make([]string, 0, len(b.credentialKeys))
+		for id := range b.credentialKeys {
+			credIDs = append(credIDs, id)
+		}
+		slices.Sort(credIDs)
+		providers[p] = persistedProviderState{
+			SelectedID:           b.selectedID,
+			CredentialConfigured: len(credIDs) > 0,
+			CredentialAccountIDs: credIDs,
+			Accounts:             accts,
+		}
+	}
+	s.mu.Unlock()
+
+	encoded, err := json.Marshal(persistedAccountsState{
+		Version:   1,
+		Providers: providers,
+	})
+	if err != nil {
+		return fmt.Errorf("marshal accounts metadata: %w", err)
+	}
+	if err := set(AccountsMetadataPersistenceKey, string(encoded)); err != nil {
+		return fmt.Errorf("persist accounts metadata: %w", err)
+	}
+	return nil
+}
+
 // Add registers a new account under p, auto-selecting it when it is the first
 // account for that provider. If the accountID was previously removed, its
 // retained refresher advances loginGeneration to fence any stale refresh.
@@ -248,10 +436,13 @@ func (s *AccountsService) Add(p AccountProvider, in AddAccountInput) (AccountRec
 	if err := validateProviderAndID(p, in.ID); err != nil {
 		return AccountRecord{}, err
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	b := s.buckets[p]
 	if _, exists := b.accounts[in.ID]; exists {
+		s.mu.Unlock()
 		return AccountRecord{}, ErrAccountAlreadyExist
 	}
 	now := s.now()
@@ -275,7 +466,13 @@ func (s *AccountsService) Add(p AccountProvider, in AddAccountInput) (AccountRec
 	} else {
 		s.refreshers[key] = NewSingleFlightRefresher(true)
 	}
-	return s.recordLocked(b, acct), nil
+	rec := s.recordLocked(b, acct)
+	s.mu.Unlock()
+
+	if err := s.persistLocked(); err != nil {
+		return rec, err
+	}
+	return rec, nil
 }
 
 // Remove advances loginGeneration (superseding any in-flight refresh), deletes
@@ -300,6 +497,8 @@ func (s *AccountsService) Remove(p AccountProvider, accountID string) error {
 		return err
 	}
 
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	delete(b.accounts, accountID)
 	delete(b.credentialKeys, accountID)
@@ -307,7 +506,7 @@ func (s *AccountsService) Remove(p AccountProvider, accountID string) error {
 		b.selectedID = ""
 	}
 	s.mu.Unlock()
-	return nil
+	return s.persistLocked()
 }
 
 // Select marks accountID as the active account for p.
@@ -315,14 +514,18 @@ func (s *AccountsService) Select(p AccountProvider, accountID string) error {
 	if err := validateProviderAndID(p, accountID); err != nil {
 		return err
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	b := s.buckets[p]
 	if _, exists := b.accounts[accountID]; !exists {
+		s.mu.Unlock()
 		return ErrAccountNotFound
 	}
 	b.selectedID = accountID
-	return nil
+	s.mu.Unlock()
+	return s.persistLocked()
 }
 
 // SetCredential stores secret for (p, accountID) in the keyring.
@@ -339,6 +542,8 @@ func (s *AccountsService) SetCredential(p AccountProvider, accountID, secret str
 	if err := s.keyring.Set(keyringService(p), accountID, secret); err != nil {
 		return err
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	b := s.buckets[p]
 	b.credentialKeys[accountID] = struct{}{}
@@ -346,7 +551,7 @@ func (s *AccountsService) SetCredential(p AccountProvider, accountID, secret str
 		acct.updatedAt = s.now()
 	}
 	s.mu.Unlock()
-	return nil
+	return s.persistLocked()
 }
 
 // GetCredential retrieves secret for (p, accountID) from the keyring.
@@ -370,6 +575,8 @@ func (s *AccountsService) DeleteCredential(p AccountProvider, accountID string) 
 	if err := s.keyring.Delete(keyringService(p), accountID); err != nil && !errors.Is(err, ErrSecretNotFound) {
 		return err
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	b := s.buckets[p]
 	delete(b.credentialKeys, accountID)
@@ -377,7 +584,7 @@ func (s *AccountsService) DeleteCredential(p AccountProvider, accountID string) 
 		acct.updatedAt = s.now()
 	}
 	s.mu.Unlock()
-	return nil
+	return s.persistLocked()
 }
 
 // HasCredential reports whether a secret is stored in the keyring for (p, accountID).
@@ -440,6 +647,8 @@ func (s *AccountsService) RotateToken(p AccountProvider, accountID string, start
 	if err := s.keyring.Set(keyringService(p), accountID, newAccessToken); err != nil {
 		return OutcomeOffline, err
 	}
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	b := s.buckets[p]
 	b.credentialKeys[accountID] = struct{}{}
@@ -447,6 +656,9 @@ func (s *AccountsService) RotateToken(p AccountProvider, accountID string, start
 		acct.updatedAt = s.now()
 	}
 	s.mu.Unlock()
+	if err := s.persistLocked(); err != nil {
+		return OutcomeRefreshed, err
+	}
 	return OutcomeRefreshed, nil
 }
 
@@ -504,11 +716,16 @@ func (s *AccountsService) ClearProvider(p AccountProvider) error {
 		}
 	}
 
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	clear(b.accounts)
 	clear(b.credentialKeys)
 	b.selectedID = ""
 	s.mu.Unlock()
+	if err := s.persistLocked(); err != nil {
+		errs = append(errs, err)
+	}
 	return errors.Join(errs...)
 }
 

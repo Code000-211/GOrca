@@ -130,7 +130,10 @@ func run(args []string) int {
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSig()
-	<-sigCtx.Done()
+	select {
+	case <-sigCtx.Done():
+	case <-d.LiveContext().Done():
+	}
 
 	logger.Info("orcad shutting down")
 	stopCtx, cancelStop := context.WithTimeout(context.Background(), 15*time.Second)

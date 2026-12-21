@@ -2,9 +2,11 @@ package claude
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,6 +34,13 @@ const (
 	ManagedHookTimeoutSeconds        = 10
 
 	PosixHookAsyncFlag = "ORCA_HOOK_ASYNC=1 "
+
+	ManagedHooksDirName   = "orca-hooks"
+	ManagedHookScriptName = "claude-hook.sh"
+	ManagedStatusLineName = "claude-statusline.sh"
+	ManagedHookScriptMark = ManagedHooksDirName + "/" + ManagedHookScriptName
+	ManagedStatusLineMark = ManagedHooksDirName + "/" + ManagedStatusLineName
+	DefaultSettingsBackup = "settings.json.orca.bak"
 )
 
 // ManagedHookEvent describes a Claude hook event managed by Orca.
@@ -82,10 +91,27 @@ func AllManagedEvents() []ManagedHookEvent {
 
 // ManagedHookPlan mirrors ClaudeManagedHookPlan.
 type ManagedHookPlan struct {
-	Install      []ManagedHookEvent
-	Retire       []ManagedHookEvent
-	StatusLine   string // "install" | "retire" | "leave"
-	AsyncByEvent map[string]bool
+	Install           []ManagedHookEvent
+	Retire            []ManagedHookEvent
+	StatusLine        string // "install" | "retire" | "leave"
+	AsyncByEvent      map[string]bool
+	EndpointURL       string // optional override for InstallManagedHooks (defaults to ${ORCA_HOOK_URL:-})
+	SpoolDir          string // optional spool directory override for InstallManagedHooks
+	TokenEnvVar       string // optional token env var override (defaults to ORCA_HOOK_TOKEN)
+	RefuseDefaultHome bool   // when true, refuses configDir resolving to DefaultHomeDir (~/.claude)
+	DefaultHomeDir    string // optional default home override for RefuseProfileAtDefaultHome
+}
+
+// InstalledHookResult reports the files and hook mutations written by InstallManagedHooks.
+type InstalledHookResult struct {
+	ConfigDir        string
+	SettingsPath     string
+	ScriptPath       string
+	StatusLinePath   string
+	BackupPath       string
+	InstalledEvents  []string
+	RetiredEvents    []string
+	StatusLineAction string
 }
 
 // BuildManagedHookPlan mirrors getClaudeManagedHookPlan.
@@ -368,7 +394,7 @@ func BuildPosixDecisionHookScript(cfg HookScriptConfig) string {
 		"esac",
 		"if [ -n \"$orca_hook_lc\" ]; then LC_ALL=$orca_hook_lc_all; else unset LC_ALL; fi",
 		"if [ -z \"$orca_hook_decides\" ]; then",
-		fmt.Sprintf("  curl -fsS --max-time \"$max_time\" -X POST -H 'content-type: application/json' --data-binary \"$payload\" %q >/dev/null 2>&1 || spool_hook_event", cfg.EndpointURL),
+		fmt.Sprintf("  curl -fsS --max-time \"$max_time\" -X POST -H 'content-type: application/json' -H \"authorization: Bearer ${%s:-}\" --data-binary \"$payload\" %q >/dev/null 2>&1 || spool_hook_event", tokenVar, cfg.EndpointURL),
 		"  exit 0",
 		"fi",
 		fmt.Sprintf("orca_hook_reply=$(curl -fsS --max-time \"$max_time\" -X POST -H 'content-type: application/json' -H '%s: '\"$orca_hook_decides\" -H \"authorization: Bearer ${%s:-}\" --data-binary \"$payload\" %q 2>/dev/null) || { orca_hook_reply=; spool_hook_event; }", DecisionHeader, tokenVar, cfg.EndpointURL),
@@ -389,6 +415,281 @@ func BuildPosixStatusLineScript(endpointURL string) string {
 		fmt.Sprintf("curl -fsS --max-time 2 -X POST -H 'content-type: application/json' --data-binary \"$payload\" %q >/dev/null 2>&1 || true", endpointURL),
 		"exit 0",
 	}, "\n") + "\n"
+}
+
+// --- Atomic Disk Hook Installation & Removal ---
+
+// InstallManagedHooks atomically writes the POSIX hook script (0700) under
+// <configDir>/orca-hooks/ and atomically merges managed hook entries into
+// <configDir>/settings.json while preserving all user settings, hooks, and
+// user-owned statusLine configuration.
+//
+// When plan.RefuseDefaultHome is true, RefuseProfileAtDefaultHome is enforced
+// before any directory or file is touched.
+func InstallManagedHooks(configDir string, plan ManagedHookPlan) (InstalledHookResult, error) {
+	configDir = strings.TrimSpace(configDir)
+	if configDir == "" {
+		return InstalledHookResult{}, fmt.Errorf("%w: empty configDir", contracts.ErrInvalidParams)
+	}
+	if plan.RefuseDefaultHome {
+		if err := RefuseProfileAtDefaultHome(configDir, plan.DefaultHomeDir); err != nil {
+			return InstalledHookResult{}, err
+		}
+	}
+	if strings.ContainsAny(plan.EndpointURL, "\r\n\x00") {
+		return InstalledHookResult{}, fmt.Errorf("%w: invalid endpoint URL", contracts.ErrInvalidParams)
+	}
+	if strings.ContainsAny(plan.SpoolDir, "\r\n\x00") {
+		return InstalledHookResult{}, fmt.Errorf("%w: invalid spool directory", contracts.ErrInvalidParams)
+	}
+
+	settingsPath := filepath.Join(configDir, "settings.json")
+	cfg, origBytes, existed, perm, err := readSettingsFile(settingsPath)
+	if err != nil {
+		return InstalledHookResult{}, err
+	}
+
+	if err := os.MkdirAll(configDir, 0o700); err != nil {
+		return InstalledHookResult{}, fmt.Errorf("create config dir: %w", err)
+	}
+	hooksDir := filepath.Join(configDir, ManagedHooksDirName)
+	if err := os.MkdirAll(hooksDir, 0o700); err != nil {
+		return InstalledHookResult{}, fmt.Errorf("create hooks dir: %w", err)
+	}
+
+	res := InstalledHookResult{
+		ConfigDir:        configDir,
+		SettingsPath:     settingsPath,
+		StatusLineAction: plan.StatusLine,
+	}
+
+	if existed {
+		backupPath := filepath.Join(configDir, DefaultSettingsBackup)
+		if err := writeFileAtomic(backupPath, origBytes, 0o600); err != nil {
+			return InstalledHookResult{}, fmt.Errorf("backup settings.json: %w", err)
+		}
+		res.BackupPath = backupPath
+	}
+
+	endpoint := plan.EndpointURL
+	if endpoint == "" {
+		endpoint = "${ORCA_HOOK_URL:-}"
+	}
+	scriptPath := filepath.Join(hooksDir, ManagedHookScriptName)
+	scriptContent := BuildPosixDecisionHookScript(HookScriptConfig{
+		EndpointURL: endpoint,
+		SpoolDir:    plan.SpoolDir,
+		TokenEnvVar: plan.TokenEnvVar,
+	})
+	if err := writeFileAtomic(scriptPath, []byte(scriptContent), 0o700); err != nil {
+		return InstalledHookResult{}, fmt.Errorf("write managed hook script: %w", err)
+	}
+	res.ScriptPath = scriptPath
+
+	hookCmd := posixSingleQuote(scriptPath)
+	updated := ApplyManagedHooks(cfg, func(eventName string) HookCommandConfig {
+		return ManagedEventHook(eventName, hookCmd)
+	}, ManagedHookScriptMark, plan, true)
+
+	for _, ev := range plan.Install {
+		res.InstalledEvents = append(res.InstalledEvents, ev.EventName)
+	}
+	for _, ev := range plan.Retire {
+		res.RetiredEvents = append(res.RetiredEvents, ev.EventName)
+	}
+
+	statusLinePath := filepath.Join(hooksDir, ManagedStatusLineName)
+	switch plan.StatusLine {
+	case "install":
+		if GetStatusLineSlotState(updated, ManagedStatusLineMark) != StatusLineUser {
+			slContent := BuildPosixStatusLineScript(endpoint)
+			if err := writeFileAtomic(statusLinePath, []byte(slContent), 0o700); err != nil {
+				return InstalledHookResult{}, fmt.Errorf("write managed statusLine script: %w", err)
+			}
+			updated = ApplyManagedStatusLine(updated, posixSingleQuote(statusLinePath), ManagedStatusLineMark)
+			res.StatusLinePath = statusLinePath
+		}
+	case "retire":
+		if GetStatusLineSlotState(updated, ManagedStatusLineMark) == StatusLineManaged {
+			updated.StatusLine = nil
+		}
+		if err := os.Remove(statusLinePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return InstalledHookResult{}, fmt.Errorf("remove retired statusLine script: %w", err)
+		}
+	}
+
+	outBytes, err := marshalSettingsConfig(updated)
+	if err != nil {
+		return InstalledHookResult{}, fmt.Errorf("marshal settings.json: %w", err)
+	}
+	if err := writeFileAtomic(settingsPath, outBytes, perm); err != nil {
+		return InstalledHookResult{}, fmt.Errorf("write settings.json: %w", err)
+	}
+	return res, nil
+}
+
+// UninstallManagedHooks removes only Orca-managed hook and statusLine entries
+// from <configDir>/settings.json (preserving all user settings and hooks) and
+// deletes the managed hook scripts under <configDir>/orca-hooks/.
+func UninstallManagedHooks(configDir string) error {
+	configDir = strings.TrimSpace(configDir)
+	if configDir == "" {
+		return fmt.Errorf("%w: empty configDir", contracts.ErrInvalidParams)
+	}
+
+	settingsPath := filepath.Join(configDir, "settings.json")
+	cfg, _, existed, perm, err := readSettingsFile(settingsPath)
+	if err != nil {
+		return err
+	}
+	if existed {
+		updated, changed := RemoveManagedHooks(cfg, ManagedHookScriptMark)
+		if GetStatusLineSlotState(updated, ManagedStatusLineMark) == StatusLineManaged {
+			updated.StatusLine = nil
+			changed = true
+		}
+		if changed {
+			outBytes, err := marshalSettingsConfig(updated)
+			if err != nil {
+				return fmt.Errorf("marshal settings.json: %w", err)
+			}
+			if err := writeFileAtomic(settingsPath, outBytes, perm); err != nil {
+				return fmt.Errorf("write settings.json: %w", err)
+			}
+		}
+	}
+
+	hooksDir := filepath.Join(configDir, ManagedHooksDirName)
+	for _, name := range []string{ManagedHookScriptName, ManagedStatusLineName} {
+		p := filepath.Join(hooksDir, name)
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", name, err)
+		}
+	}
+	// Remove orca-hooks directory only if empty so user files are never deleted.
+	_ = os.Remove(hooksDir)
+	return nil
+}
+
+func readSettingsFile(path string) (SettingsConfig, []byte, bool, os.FileMode, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return SettingsConfig{
+				Hooks: make(map[string][]HookDefinition),
+				Extra: make(map[string]any),
+			}, nil, false, 0o600, nil
+		}
+		return SettingsConfig{}, nil, false, 0, fmt.Errorf("stat settings.json: %w", err)
+	}
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o600
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return SettingsConfig{}, nil, false, 0, fmt.Errorf("read settings.json: %w", err)
+	}
+	cfg := SettingsConfig{
+		Hooks: make(map[string][]HookDefinition),
+		Extra: make(map[string]any),
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return cfg, data, true, perm, nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return SettingsConfig{}, nil, false, 0, fmt.Errorf("parse settings.json: %w", err)
+	}
+	if hooksRaw, ok := raw["hooks"]; ok && len(strings.TrimSpace(string(hooksRaw))) > 0 && strings.TrimSpace(string(hooksRaw)) != "null" {
+		if err := json.Unmarshal(hooksRaw, &cfg.Hooks); err != nil {
+			return SettingsConfig{}, nil, false, 0, fmt.Errorf("parse settings.json hooks: %w", err)
+		}
+		if cfg.Hooks == nil {
+			cfg.Hooks = make(map[string][]HookDefinition)
+		}
+	}
+	if slRaw, ok := raw["statusLine"]; ok && len(strings.TrimSpace(string(slRaw))) > 0 && strings.TrimSpace(string(slRaw)) != "null" {
+		var sl HookCommandConfig
+		if err := json.Unmarshal(slRaw, &sl); err != nil {
+			return SettingsConfig{}, nil, false, 0, fmt.Errorf("parse settings.json statusLine: %w", err)
+		}
+		cfg.StatusLine = &sl
+	}
+	for k, v := range raw {
+		if k == "hooks" || k == "statusLine" {
+			continue
+		}
+		var val any
+		if err := json.Unmarshal(v, &val); err != nil {
+			return SettingsConfig{}, nil, false, 0, fmt.Errorf("parse settings.json field %q: %w", k, err)
+		}
+		cfg.Extra[k] = val
+	}
+	return cfg, data, true, perm, nil
+}
+
+func marshalSettingsConfig(cfg SettingsConfig) ([]byte, error) {
+	out := make(map[string]any, len(cfg.Extra)+2)
+	for k, v := range cfg.Extra {
+		out[k] = v
+	}
+	if len(cfg.Hooks) > 0 {
+		out["hooks"] = cfg.Hooks
+	}
+	if cfg.StatusLine != nil {
+		out["statusLine"] = cfg.StatusLine
+	}
+	b, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func posixSingleQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if !strings.ContainsAny(s, " \t\n'\"\\$`!&;|<>()*?[]#~") {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // --- Permission Verdict Formatting & T-09 ApprovalBook Bridge ---
@@ -490,6 +791,9 @@ func (h *PermissionHoldHandle) StopTimer() {
 type PermissionHookBridge struct {
 	book        *approvals.ApprovalBook
 	budgetDelay time.Duration // 0 => approvals.HoldBudgetMs (122 s)
+	// Token, when non-empty, requires matching Authorization: Bearer <Token>
+	// on HTTPHandler requests. Configure before serving or via SetToken.
+	Token string
 
 	mu           sync.Mutex
 	denyMessages map[string]string
@@ -624,12 +928,63 @@ func (b *PermissionHookBridge) denyMessageFor(holdID string) string {
 	return b.denyMessages[holdID]
 }
 
+// SetToken configures the bearer token required by HTTPHandler (empty disables token check).
+func (b *PermissionHookBridge) SetToken(token string) {
+	b.mu.Lock()
+	b.Token = strings.TrimSpace(token)
+	b.mu.Unlock()
+}
+
+func (b *PermissionHookBridge) currentToken() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return strings.TrimSpace(b.Token)
+}
+
+func isLoopbackRemoteAddr(addr string) bool {
+	if addr == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func authorizeBearer(r *http.Request, expected string) bool {
+	auth := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if !strings.HasPrefix(auth, prefix) {
+		return false
+	}
+	supplied := strings.TrimSpace(strings.TrimPrefix(auth, prefix))
+	if supplied == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(supplied), []byte(expected)) == 1
+}
+
 // HTTPHandler serves Claude PermissionRequest hook POSTs over the unified listener,
 // holding the request open until T-09 settles or the client disconnects (hook-gone).
 func (b *PermissionHookBridge) HTTPHandler(incarnationFor func(sessionID string) (workerKey string, inc uint64, personOnly bool)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Defense-in-depth: reject non-loopback peers regardless of token configuration.
+		if r.RemoteAddr != "" && !isLoopbackRemoteAddr(r.RemoteAddr) {
+			w.Header().Set("content-type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"loopback_only"}`))
+			return
+		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if token := b.currentToken(); token != "" && !authorizeBearer(r, token) {
+			w.Header().Set("content-type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
 			return
 		}
 		var payload map[string]any

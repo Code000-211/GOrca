@@ -2,16 +2,27 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/Code000-211/GORCA/internal/contracts"
 )
 
+// RevokedDevicesPersistenceKey is the KV key used by Manager.WithPersistence
+// to persist revoked paired device IDs across restarts.
+const RevokedDevicesPersistenceKey = "auth.revoked_devices.v1"
+
 // ErrRefreshOffline indicates a rotating provider omitted a new refresh token
 // (or a transient failure occurred); the previous refresh grant is preserved.
 var ErrRefreshOffline = errors.New("oauth_refresh_offline")
+
+type persistedRevokedDevices struct {
+	Version int      `json:"version"`
+	Devices []string `json:"devices"`
+}
 
 type managedLogin struct {
 	refresher       *SingleFlightRefresher
@@ -24,12 +35,17 @@ type managedLogin struct {
 // coordinating per-login single-flight OAuth refresh, per-device pairing
 // revocation (with post-unlock close hooks), relay host verification, and
 // E2EE v2 anti-downgrade/replay protection.
+//
+// Internal lock order (leaf tier): persistMu -> mu. Neither lock is held when
+// invoking device-revocation hooks; mu is never held during persistence I/O.
 type Manager struct {
+	persistMu   sync.Mutex
 	mu          sync.Mutex
 	logins      map[string]*managedLogin
 	revoked     map[string]bool
 	deviceHooks map[string][]func()
 	latch       *HostLatch
+	persistSet  func(key, val string) error
 }
 
 var (
@@ -183,21 +199,98 @@ func (m *Manager) OnDeviceRevoke(deviceID string, fn func()) {
 	}
 }
 
-// RevokePairing implements contracts.AuthManager.
-func (m *Manager) RevokePairing(deviceID string) error {
-	if deviceID == "" {
-		return fmt.Errorf("%w: empty deviceID", contracts.ErrInvalidParams)
+// WithPersistence wires optional KV persistence hooks for revoked device IDs,
+// immediately loading any previously persisted revocations. Corrupt payloads or
+// read errors fail closed without modifying in-memory state.
+func (m *Manager) WithPersistence(get func(key string) (string, bool, error), set func(key, val string) error) error {
+	m.persistMu.Lock()
+	var loaded []string
+	if get != nil {
+		raw, found, err := get(RevokedDevicesPersistenceKey)
+		if err != nil {
+			m.persistMu.Unlock()
+			return fmt.Errorf("load revoked devices: %w", err)
+		}
+		if found && raw != "" {
+			var env persistedRevokedDevices
+			if err := json.Unmarshal([]byte(raw), &env); err != nil {
+				m.persistMu.Unlock()
+				return fmt.Errorf("%w: invalid persisted revoked devices json: %v", contracts.ErrInvalidState, err)
+			}
+			if env.Version != 1 {
+				m.persistMu.Unlock()
+				return fmt.Errorf("%w: unsupported persisted revoked devices version %d", contracts.ErrInvalidState, env.Version)
+			}
+			for _, id := range env.Devices {
+				if id == "" {
+					m.persistMu.Unlock()
+					return fmt.Errorf("%w: empty device id in persisted revoked devices", contracts.ErrInvalidState)
+				}
+			}
+			loaded = env.Devices
+		}
 	}
+
+	var hooks []func()
 	m.mu.Lock()
-	m.revoked[deviceID] = true
-	hooks := m.deviceHooks[deviceID]
-	delete(m.deviceHooks, deviceID)
+	for _, id := range loaded {
+		m.revoked[id] = true
+		if hs := m.deviceHooks[id]; len(hs) > 0 {
+			hooks = append(hooks, hs...)
+			delete(m.deviceHooks, id)
+		}
+	}
+	m.persistSet = set
 	m.mu.Unlock()
+	m.persistMu.Unlock()
 
 	for _, fn := range hooks {
 		fn()
 	}
 	return nil
+}
+
+// RevokePairing implements contracts.AuthManager.
+func (m *Manager) RevokePairing(deviceID string) error {
+	if deviceID == "" {
+		return fmt.Errorf("%w: empty deviceID", contracts.ErrInvalidParams)
+	}
+	m.persistMu.Lock()
+	m.mu.Lock()
+	m.revoked[deviceID] = true
+	hooks := m.deviceHooks[deviceID]
+	delete(m.deviceHooks, deviceID)
+	set := m.persistSet
+	var snapshot []string
+	if set != nil {
+		snapshot = make([]string, 0, len(m.revoked))
+		for id, rev := range m.revoked {
+			if rev {
+				snapshot = append(snapshot, id)
+			}
+		}
+		slices.Sort(snapshot)
+	}
+	m.mu.Unlock()
+
+	var persistErr error
+	if set != nil {
+		encoded, err := json.Marshal(persistedRevokedDevices{
+			Version: 1,
+			Devices: snapshot,
+		})
+		if err != nil {
+			persistErr = fmt.Errorf("marshal revoked devices: %w", err)
+		} else if err := set(RevokedDevicesPersistenceKey, string(encoded)); err != nil {
+			persistErr = fmt.Errorf("persist revoked devices: %w", err)
+		}
+	}
+	m.persistMu.Unlock()
+
+	for _, fn := range hooks {
+		fn()
+	}
+	return persistErr
 }
 
 // IsPairingRevoked implements contracts.AuthManager.
@@ -228,4 +321,13 @@ func (m *Manager) AllowV1Handshake(peerID string) error {
 // AcceptRxCounter implements contracts.E2EEHostLatch.
 func (m *Manager) AcceptRxCounter(peerID string, seq uint64) error {
 	return m.latch.AcceptRxCounter(peerID, seq)
+}
+
+// RemoveRxPeer delegates ephemeral per-session replay-tracker cleanup to the
+// underlying HostLatch without altering the monotonic E2EE v2 latch set.
+func (m *Manager) RemoveRxPeer(peerKey string) {
+	if m == nil || m.latch == nil {
+		return
+	}
+	m.latch.RemoveRxPeer(peerKey)
 }

@@ -380,4 +380,406 @@ func TestServeRefusePublicAndResetIdentity(t *testing.T) {
 	}
 }
 
+func TestCLIRegistryRPCMethodParity(t *testing.T) {
+	catalog := make(map[string]bool, len(contracts.RPCMethods))
+	for _, m := range contracts.RPCMethods {
+		catalog[m] = true
+	}
+
+	checked := 0
+	for _, g := range Registry() {
+		for _, sub := range g.Subcommands {
+			if sub.RPCMethod == "" {
+				continue
+			}
+			checked++
+			if !catalog[sub.RPCMethod] {
+				t.Errorf("registry command %q %q binds unknown RPCMethod %q (missing from contracts.RPCMethods)", g.Name, sub.Name, sub.RPCMethod)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("checked zero RPCMethod bindings in Registry()")
+	}
+
+	wantFixed := map[string]string{
+		"environment.list":        "environment.doctor",
+		"environment.show":        "runtimeEnvironment.wakeRecipeVm",
+		"diagnostics.summary":     "diagnostics.memory",
+		"tab-reference.resolve":   "reference.find",
+		"workspace-selection.get": "workspaceSpace.getCachedAnalysis",
+		"specs.list":              "markdown.readTab",
+		"speech.status":           "speech.openAiKey.status",
+		"computer.status":         "computer.permissionsStatus",
+		"slack.status":            "connector.slackMirror.status",
+		"terminal.attach":         "terminal.read",
+	}
+	for key, want := range wantFixed {
+		gName, subName, _ := strings.Cut(key, ".")
+		g, ok := findGroup(gName)
+		if !ok {
+			t.Errorf("missing command group %q", gName)
+			continue
+		}
+		sub, ok := findSubcommand(g, subName)
+		if !ok {
+			t.Errorf("missing subcommand %q in group %q", subName, gName)
+			continue
+		}
+		if sub.RPCMethod != want {
+			t.Errorf("%s: got RPCMethod %q, want %q", key, sub.RPCMethod, want)
+		}
+	}
+}
+
+func TestTerminalCommandsEndToEnd(t *testing.T) {
+	_, dir := startTestDaemon(t)
+	workDir := t.TempDir()
+
+	// terminal create with --session-id, --cols, --rows, --cwd, --shell, --command
+	code, out, errOut := runCLI(
+		"--data-root", dir, "terminal", "create",
+		"--session-id", "cli-term-1",
+		"--cwd", workDir,
+		"--shell", "/bin/sh",
+		"--cols", "100",
+		"--rows", "30",
+		"--json",
+	)
+	if code != ExitOK {
+		t.Fatalf("terminal create failed (%d): stdout=%s stderr=%s", code, out, errOut)
+	}
+	if !strings.Contains(out, "cli-term-1") {
+		t.Fatalf("expected cli-term-1 in terminal create output: %s", out)
+	}
+
+	// terminal focus
+	code, out, errOut = runCLI("--data-root", dir, "terminal", "focus", "--id", "cli-term-1", "--json")
+	if code != ExitOK {
+		t.Fatalf("terminal focus failed (%d): %s %s", code, out, errOut)
+	}
+
+	// terminal send using --data
+	code, out, errOut = runCLI("--data-root", dir, "terminal", "send", "--id", "cli-term-1", "--data", "echo ORCA_DATA_OK\n", "--json")
+	if code != ExitOK {
+		t.Fatalf("terminal send --data failed (%d): %s %s", code, out, errOut)
+	}
+
+	// terminal send using --text (must map to "data")
+	code, out, errOut = runCLI("--data-root", dir, "terminal", "send", "--id", "cli-term-1", "--text", "echo ORCA_TEXT_OK\n", "--json")
+	if code != ExitOK {
+		t.Fatalf("terminal send --text failed (%d): %s %s", code, out, errOut)
+	}
+
+	// terminal read verifies both --data and --text were delivered as "data" to real /bin/sh
+	var combined strings.Builder
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		code, out, errOut = runCLI("--data-root", dir, "terminal", "read", "--id", "cli-term-1", "--after-seq", "0", "--json")
+		if code != ExitOK {
+			t.Fatalf("terminal read failed (%d): %s %s", code, out, errOut)
+		}
+		combined.Reset()
+		combined.WriteString(out)
+		if strings.Contains(out, "ORCA_DATA_OK") && strings.Contains(out, "ORCA_TEXT_OK") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(combined.String(), "ORCA_DATA_OK") || !strings.Contains(combined.String(), "ORCA_TEXT_OK") {
+		t.Fatalf("expected both ORCA_DATA_OK and ORCA_TEXT_OK in terminal read output: %s", combined.String())
+	}
+
+	// terminal agent-status sends paneKey
+	code, out, errOut = runCLI("--data-root", dir, "terminal", "agent-status", "--pane-key", "cli-term-1", "--json")
+	if code != ExitOK {
+		t.Fatalf("terminal agent-status failed (%d): %s %s", code, out, errOut)
+	}
+	if !json.Valid([]byte(out)) {
+		t.Fatalf("terminal agent-status invalid json: %s", out)
+	}
+
+	// terminal stop & close
+	code, out, errOut = runCLI("--data-root", dir, "terminal", "stop", "--id", "cli-term-1", "--json")
+	if code != ExitOK {
+		t.Fatalf("terminal stop failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = runCLI("--data-root", dir, "terminal", "create", "--id", "cli-term-2", "--cwd", workDir, "--shell", "/bin/sh", "--json")
+	if code != ExitOK {
+		t.Fatalf("terminal create cli-term-2 failed (%d): %s %s", code, out, errOut)
+	}
+	code, out, errOut = runCLI("--data-root", dir, "terminal", "close", "--id", "cli-term-2", "--json")
+	if code != ExitOK {
+		t.Fatalf("terminal close cli-term-2 failed (%d): %s %s", code, out, errOut)
+	}
+}
+
+func TestTerminalAttachStreamsUntilExit(t *testing.T) {
+	dir, err := os.MkdirTemp("", "orca-att-")
+	if err != nil {
+		t.Fatalf("mkdtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sockPath := filepath.Join(dir, "a.sock")
+
+	router := rpc.NewRouter(rpc.RouterOptions{RuntimeID: "rt-attach"})
+	calls := 0
+	router.Register("terminal.read", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			SessionID string `json:"sessionId"`
+			AfterSeq  uint64 `json:"afterSeq"`
+		}
+		_ = json.Unmarshal(params, &p)
+		if p.SessionID != "attach-1" {
+			return nil, fmt.Errorf("%w: unexpected sessionId %q", contracts.ErrInvalidParams, p.SessionID)
+		}
+		calls++
+		switch calls {
+		case 1:
+			return map[string]any{"sessionId": p.SessionID, "incarnationId": 1, "seq": 5, "data": "hello ", "exited": false}, nil
+		case 2:
+			return map[string]any{"sessionId": p.SessionID, "incarnationId": 1, "seq": 5, "data": "", "exited": false}, nil
+		default:
+			return map[string]any{"sessionId": p.SessionID, "incarnationId": 1, "seq": 11, "data": "world\n", "exited": true, "exitCode": 0}, nil
+		}
+	})
+
+	srv := rpc.NewUnixServer(rpc.UnixServerOptions{
+		SocketPath: sockPath,
+		RuntimeID:  "rt-attach",
+		Handler:    router,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
+
+	code, out, errOut := runCLI("--socket", sockPath, "terminal", "attach", "--id", "attach-1", "--poll-ms", "10")
+	if code != ExitOK {
+		t.Fatalf("terminal attach failed (%d): stdout=%s stderr=%s", code, out, errOut)
+	}
+	if out != "hello world\n" {
+		t.Fatalf("expected streamed output %q, got %q", "hello world\n", out)
+	}
+	if calls != 3 {
+		t.Fatalf("expected 3 terminal.read polls, got %d", calls)
+	}
+}
+
+func TestServePositionalStatusAndStop(t *testing.T) {
+	d, dir := startTestDaemon(t)
+	meta := d.BootstrapMetadata()
+
+	code, out, errOut := runCLI("serve", "status", "--data-root", dir, "--json")
+	if code != ExitOK {
+		t.Fatalf("serve status failed (%d): stdout=%s stderr=%s", code, out, errOut)
+	}
+	if !strings.Contains(out, meta.RuntimeID) {
+		t.Fatalf("expected runtimeId %q in serve status output: %s", meta.RuntimeID, out)
+	}
+
+	// Verify positional `orca serve stop` dispatches managedServer.stop with receiptId
+	// instead of falling through to starting a duplicate daemon.
+	sockDir, err := os.MkdirTemp("", "orca-stop-")
+	if err != nil {
+		t.Fatalf("mkdtemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sockPath := filepath.Join(sockDir, "s.sock")
+	router := rpc.NewRouter(rpc.RouterOptions{RuntimeID: "rt-stop"})
+	var gotReceipt string
+	router.Register("managedServer.stop", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			ReceiptID string `json:"receiptId"`
+		}
+		_ = json.Unmarshal(params, &p)
+		gotReceipt = p.ReceiptID
+		return map[string]any{"ok": true, "receiptId": p.ReceiptID, "decision": "stop_committed"}, nil
+	})
+	srv := rpc.NewUnixServer(rpc.UnixServerOptions{
+		SocketPath: sockPath,
+		RuntimeID:  "rt-stop",
+		Handler:    router,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatalf("srv.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Stop(context.Background()) })
+
+	code, out, errOut = runCLI("serve", "stop", "--socket", sockPath, "--receipt-id", "cli-stop-receipt-1", "--json")
+	if code != ExitOK {
+		t.Fatalf("serve stop failed (%d): stdout=%s stderr=%s", code, out, errOut)
+	}
+	if gotReceipt != "cli-stop-receipt-1" {
+		t.Fatalf("expected managedServer.stop receiptId %q, got %q", "cli-stop-receipt-1", gotReceipt)
+	}
+	if !strings.Contains(out, "stop_committed") {
+		t.Fatalf("expected stop_committed in serve stop output: %s", out)
+	}
+}
+
+func TestFileCommandsAndRootSplitting(t *testing.T) {
+	_, dir := startTestDaemon(t)
+	fsRoot := t.TempDir()
+	const fileName = "hello.txt"
+	const content = "orca file cli content"
+	absFile := filepath.Join(fsRoot, fileName)
+	if err := os.WriteFile(absFile, []byte(content), 0o600); err != nil {
+		t.Fatalf("write test file: %v", err)
+	}
+
+	// Absolute path without --root (auto-splits dir + base)
+	code, out, errOut := runCLI("--data-root", dir, "file", "read", "--path", absFile, "--json")
+	if code != ExitOK {
+		t.Fatalf("file read abs failed (%d): stdout=%s stderr=%s", code, out, errOut)
+	}
+	if !strings.Contains(out, content) {
+		t.Fatalf("expected file content in read output: %s", out)
+	}
+
+	// Explicit --root and relative --path
+	code, out, errOut = runCLI("--data-root", dir, "file", "read", "--root", fsRoot, "--path", fileName, "--json")
+	if code != ExitOK {
+		t.Fatalf("file read --root failed (%d): %s %s", code, out, errOut)
+	}
+	if !strings.Contains(out, content) {
+		t.Fatalf("expected file content in read --root output: %s", out)
+	}
+
+	// Relative path without --root (defaults to cwd)
+	t.Chdir(fsRoot)
+	code, out, errOut = runCLI("--data-root", dir, "file", "read", "--path", fileName, "--json")
+	if code != ExitOK {
+		t.Fatalf("file read rel failed (%d): %s %s", code, out, errOut)
+	}
+	if !strings.Contains(out, content) {
+		t.Fatalf("expected file content in read rel output: %s", out)
+	}
+
+	// file stat abs
+	code, out, errOut = runCLI("--data-root", dir, "file", "stat", "--path", absFile, "--json")
+	if code != ExitOK {
+		t.Fatalf("file stat abs failed (%d): %s %s", code, out, errOut)
+	}
+	if !strings.Contains(out, fileName) {
+		t.Fatalf("expected %q in file stat output: %s", fileName, out)
+	}
+
+	// file list abs (auto-splits root = abs, path = ".")
+	code, out, errOut = runCLI("--data-root", dir, "file", "list", "--path", fsRoot, "--json")
+	if code != ExitOK {
+		t.Fatalf("file list abs failed (%d): %s %s", code, out, errOut)
+	}
+	if !strings.Contains(out, fileName) {
+		t.Fatalf("expected %q in file list output: %s", fileName, out)
+	}
+
+	// file list with --root
+	code, out, errOut = runCLI("--data-root", dir, "file", "list", "--root", fsRoot, "--json")
+	if code != ExitOK {
+		t.Fatalf("file list --root failed (%d): %s %s", code, out, errOut)
+	}
+	if !strings.Contains(out, fileName) {
+		t.Fatalf("expected %q in file list --root output: %s", fileName, out)
+	}
+}
+
+func TestProfileTraversalRejected(t *testing.T) {
+	badProfiles := []string{"../evil", "a/b", `a\b`, "bad\x00name", "..", ".", "", "foo..bar"}
+	for _, p := range badProfiles {
+		code, out, errOut := runCLI("--json", "--profile", p, "version")
+		if code != ExitUsage {
+			t.Errorf("--profile %q: got exit %d, want %d (out=%s err=%s)", p, code, ExitUsage, out, errOut)
+		}
+		if !strings.Contains(out, "invalid_params") {
+			t.Errorf("--profile %q: expected invalid_params in stdout %q (stderr=%q)", p, out, errOut)
+		}
+	}
+
+	code, _, errOut := runCLI("--json", "--profile", "valid-dev_1", "version")
+	if code != ExitOK {
+		t.Fatalf("--profile valid-dev_1 failed (%d): %s", code, errOut)
+	}
+}
+
+func TestE2EEV2AuthFrameFields(t *testing.T) {
+	serverKP, err := rpc.GenerateKeyPair()
+	if err != nil {
+		t.Fatalf("GenerateKeyPair: %v", err)
+	}
+	gotAuth := make(chan map[string]any, 1)
+	wantHash := make(chan string, 1)
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_, rawHello, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		sess, ready, closeCode, err := rpc.AcceptV2Hello("peer-1", rawHello, rpc.DirectE2EEV2Context(), serverKP.SecretKey, nil, nil)
+		if err != nil {
+			_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(closeCode, err.Error()), time.Now().Add(time.Second))
+			return
+		}
+		readyBytes, _ := json.Marshal(ready)
+		if err := conn.WriteMessage(websocket.TextMessage, readyBytes); err != nil {
+			return
+		}
+
+		_, sealedAuth, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		plainAuth, err := sess.OpenText(string(sealedAuth))
+		if err != nil {
+			return
+		}
+		var frame map[string]any
+		_ = json.Unmarshal([]byte(plainAuth), &frame)
+		wantHash <- sess.TranscriptHashB64()
+		gotAuth <- frame
+
+		ack, _ := json.Marshal(map[string]any{
+			"type":              "e2ee_authenticated",
+			"v":                 2,
+			"transcriptHashB64": sess.TranscriptHashB64(),
+		})
+		sealedAck, _ := sess.SealText(string(ack))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte(sealedAck))
+		_, _, _ = conn.ReadMessage()
+	}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := dialRemoteE2EEV2(ctx, wsURL, "tok-123")
+	if err != nil {
+		t.Fatalf("dialRemoteE2EEV2: %v", err)
+	}
+	_ = conn.Close()
+
+	hash := <-wantHash
+	frame := <-gotAuth
+	if frame["type"] != "e2ee_auth" {
+		t.Fatalf("expected type e2ee_auth, got %v", frame["type"])
+	}
+	if v, ok := frame["v"].(float64); !ok || int(v) != 2 {
+		t.Fatalf("expected v=2 in e2ee_auth, got %#v", frame["v"])
+	}
+	if frame["transcriptHashB64"] != hash {
+		t.Fatalf("transcriptHashB64 mismatch: got %v want %v", frame["transcriptHashB64"], hash)
+	}
+	caps, ok := frame["clientCapabilities"].([]any)
+	if !ok || len(caps) == 0 {
+		t.Fatalf("expected non-empty clientCapabilities in e2ee_auth, got %#v", frame["clientCapabilities"])
+	}
+}
+
 func boolPtr(b bool) *bool { return &b }

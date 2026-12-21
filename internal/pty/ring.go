@@ -13,9 +13,10 @@ import (
 // RingBuffer is not internally synchronized; callers (such as Session) must hold
 // their leaf mutex (pty.mu) when invoking its methods.
 type RingBuffer struct {
-	buf      []byte
-	capacity uint64
-	headSeq  uint64
+	buf        []byte
+	capacity   uint64
+	headSeq    uint64
+	clearedSeq uint64
 }
 
 // NewRingBuffer constructs a RingBuffer retaining at most capacity trailing bytes.
@@ -40,12 +41,16 @@ func (r *RingBuffer) HeadSeq() uint64 {
 	return r.headSeq
 }
 
-// OldestSeq returns the saturating lower bound max(0, headSeq - capacity).
+// OldestSeq returns max(clearedSeq, max(0, headSeq - capacity)).
 func (r *RingBuffer) OldestSeq() uint64 {
-	if r.headSeq <= r.capacity {
-		return 0
+	var oldest uint64
+	if r.headSeq > r.capacity {
+		oldest = r.headSeq - r.capacity
 	}
-	return r.headSeq - r.capacity
+	if r.clearedSeq > oldest {
+		return r.clearedSeq
+	}
+	return oldest
 }
 
 // Write appends p without blocking on slow readers, overwriting the oldest bytes
@@ -132,8 +137,16 @@ func (r *RingBuffer) Pull(cursor, batch uint64) (ev ClientEvent, data []byte, ne
 	return ClientEvent{}, nil, cursor
 }
 
-// Reset discards buffered bytes and resets headSeq to 0 while keeping capacity.
+// Clear discards all currently buffered bytes while keeping headSeq monotonic,
+// so readers holding prior sequence numbers observe resync instead of stale or zeroed data.
+func (r *RingBuffer) Clear() {
+	r.clearedSeq = r.headSeq
+	clear(r.buf)
+}
+
+// Reset discards buffered bytes and resets headSeq and clearedSeq to 0 while keeping capacity.
 func (r *RingBuffer) Reset() {
 	r.headSeq = 0
+	r.clearedSeq = 0
 	clear(r.buf)
 }

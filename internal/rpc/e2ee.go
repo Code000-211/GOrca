@@ -518,6 +518,12 @@ func (s *V2Session) SessionID() [32]byte {
 	return s.sessionID
 }
 
+// RxLatchKey returns the session-scoped peer key registered with
+// HostLatch.AcceptRxCounter so teardown can release ephemeral replay state.
+func (s *V2Session) RxLatchKey() string {
+	return s.rxLatchKey
+}
+
 // MarkAuthenticated permanently latches peerID to E2EE v2 via the delegated
 // internal/auth HostLatch.
 func (s *V2Session) MarkAuthenticated(peerID string) error {

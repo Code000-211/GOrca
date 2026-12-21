@@ -241,8 +241,20 @@ Alle 12 oben aufgeführten Lean-4-Module werden zusätzlich über eine test-only
 
 ## 15. Explizit `formal: tdd-only` (ohne Lean-Proof)
 
-- **Vollständiger `window.api`- & `OrcaRuntimeRpcServer`-Contract:** Code-generierte Go/TS-Typen & automatische Contract-/Golden-Tests für alle **1.557 `window.api`-Member**, **1.367 RPC-Methoden** (in **79 Namespaces**, sämtlich in `internal/app/daemon/facades.go` registriert) und **336 Push-Events** (inkl. der **649** aufgelösten Mobile-Allowlist-Routen in `contracts.MobileRPCMethodRoutes`, ursprünglich auf 270 vor Auflösung transitiver Imports geschätzt).
-- **Composition Root & Headless Binary (`internal/app/daemon/`, `cmd/orcad/`):** Startup-Reconcile-Reihenfolge, `orca-runtime.json` (`0600`), Unix-Socket (`0600`), WS/E2EE-v2-Server, Managed-Stop-Arbitration, Shutdown-Drain & Lock-Order-Tracker (`T-27`).
+- **Vollständiger `window.api`- & `OrcaRuntimeRpcServer`-Contract:** Code-generierte Go/TS-Typen & automatische Contract-/Golden-Tests für alle **1.557 `window.api`-Member**, **1.367 RPC-Methoden** (in **79 Namespaces**, verteilt über `internal/app/daemon/facades.go` auf 8 Live-Facade-Dateien unten, plus `Router`'s eingebautem `status.get`-Handler) und **336 Push-Events** (inkl. der **649** aufgelösten Mobile-Allowlist-Routen in `contracts.MobileRPCMethodRoutes`, ursprünglich auf 270 vor Auflösung transitiver Imports geschätzt).
+
+| Facade File (`internal/app/daemon/`) | Registrar | Methods / Namespaces | Delegation to Lean-Verified Engines |
+|---|---|---|---|
+| `internal/app/daemon/facade_workspace.go` | `registerWorkspaceDomainFacades` | 210 / 13 | `internal/store/store.go` (`store`), `internal/workspace/gitcache/cache.go` (`gitcache`) |
+| `internal/app/daemon/facade_terminal_ui.go` | `registerTerminalUIDomainFacades` | 128 + `status.get` / 15 | `internal/pty/multiplexer.go` (`ptyMux`), `internal/store/store.go` (`store`) |
+| `internal/app/daemon/facade_browser_computer.go` | `registerBrowserComputerDomainFacades` | 179 / 4 | `internal/browser/pool/pool.go` (`browserPool`) |
+| `internal/app/daemon/facade_agents_orch.go` | `registerAgentsOrchDomainFacades` | 174 / 9 | `internal/agent/orchestration/dag.go` (`orchestrator`), `internal/agent/approvals/book.go`, `internal/pty/multiplexer.go` (`ptyMux`), `internal/store/store.go` (`store`) |
+| `internal/app/daemon/facade_chat_auth.go` | `registerChatAuthDomainFacades` | 112 / 8 | `internal/auth/accounts.go` (`accounts`), `internal/store/store.go` (`store`) |
+| `internal/app/daemon/facade_integrations.go` | `registerIntegrationsDomainFacades` | 222 / 10 | `internal/auth/accounts.go` (`accounts`), `internal/store/store.go` (`store`) |
+| `internal/app/daemon/facade_bots_auto.go` | `registerBotsAutoDomainFacades` | 208 / 4 | `internal/agent/orchestration/dag.go` (`orchestrator`), `internal/store/store.go` (`store`) |
+| `internal/app/daemon/facade_remote_ext.go` | `registerRemoteExtDomainFacades` | 133 / 16 | `internal/ext/supervision/journal.go` (`skillJournal`), `internal/browser/pool/pool.go` (`browserPool`), `internal/store/store.go` (`store`) |
+
+- **Composition Root & Headless Binary (`internal/app/daemon/daemon.go`, `internal/app/daemon/config.go`, `internal/app/daemon/lockorder.go`, `internal/app/daemon/store_adapter.go`, `cmd/orcad/`):** Verdrahtet alle 12 Lean-verifizierten Engines (`instanceLock`/`stopArbiter`, `store`, `worktrees`/`reconciler`, `gitScheduler`/`gitCaches`, `ptyMux`, `browserPool`, `orchestrator`, `approvalBook`, `authLatch`/`authManager`/`accounts`, `relayCursor`/`relayQueue`/`relayEpochs`, `ownership`/`moveCoord`, `pluginSupervisor`/`pluginSlotPool`/`skillJournal`), Startup-Reconcile-Reihenfolge, `orca-runtime.json` (`0600`), Unix-Socket (`0600`), WS/E2EE-v2-Server, Managed-Stop-Arbitration, Shutdown-Drain & Lock-Order-Tracker (`T-27`).
 - **Wails v3 Shell-Adapter (`internal/shell/`):** Fenster-Chrome (`--wails-draggable`), 3 HTML-Roots (`index`, `popout`, `space`), Custom-URL-Schemes (`orca-media:`, `orca-preview:`, `orca-jira-image:`, `orca-plugin-image:`, `orca-connector-avatar:`), Dateidialoge, Clipboard, Tray, Menüs, Notifications.
 - **Renderer-UI (`src/renderer/`):** Unveränderte React/Vite-UI (startend auf Basis von `config/vite.web.config.ts` + `src/web/`-Shim), `@xterm/xterm` WebGL/DOM, bestehender `<webview>`-freier Screencast-Viewport (`stream-remote/`).
 - **Plugin JSON-RPC Framing, Manifest-Parsing, Catalog-Fetch & Panel-Transpilation** *(Supervision, Slot-Pool & Skill-Journals sind in `formal/PluginSupervision.lean` bewiesen!)*.

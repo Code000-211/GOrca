@@ -1,7 +1,9 @@
 package rpc
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +22,7 @@ import (
 
 // WebSocket server defaults matching upstream ws-transport.ts.
 const (
-	DefaultWSMaxConnections    = 128
+	DefaultWSMaxConnections    = 256
 	DefaultWSPreAuthTimeout    = 10 * time.Second
 	DefaultWSHeartbeatInterval = 15 * time.Second
 	DefaultWSOutboundQueueSize = 256
@@ -37,8 +39,16 @@ type DeviceIdentity struct {
 // DeviceResolver maps an auth token presented in e2ee_auth to a DeviceIdentity.
 type DeviceResolver func(token string) (DeviceIdentity, bool)
 
+// DeviceKeyVerifier validates an E2EE v2 device-key authentication proof
+// (deviceId + deviceProofB64) bound to the session transcriptHashB64.
+type DeviceKeyVerifier func(deviceID, proofB64, transcriptHashB64 string) (DeviceIdentity, bool)
+
 type revokeHookRegistrar interface {
 	OnDeviceRevoke(deviceID string, fn func())
+}
+
+type rxPeerRemover interface {
+	RemoveRxPeer(peerKey string)
 }
 
 // WSServerOptions configures WSServer.
@@ -55,6 +65,7 @@ type WSServerOptions struct {
 	HostLatch        contracts.E2EEHostLatch
 	AuthManager      contracts.AuthManager
 	ResolveDevice    DeviceResolver
+	VerifyDeviceKey  DeviceKeyVerifier
 
 	Router       *Router
 	BinaryRouter *BinaryMuxRouter
@@ -87,6 +98,7 @@ type wsOutboundItem struct {
 	binary    []byte
 	closeCode int
 	reason    string
+	flushed   chan struct{}
 }
 
 type wsClientConn struct {
@@ -95,7 +107,10 @@ type wsClientConn struct {
 	outCh      chan wsOutboundItem
 	done       chan struct{}
 	closeOnce  sync.Once
+	connCtx    context.Context
 	cancelConn context.CancelFunc
+	dispSem    chan struct{}
+	dispWG     sync.WaitGroup
 
 	mu              sync.Mutex
 	state           uint8 // 0=awaiting_hello, 1=awaiting_auth, 2=ready
@@ -367,6 +382,42 @@ func (s *WSServer) PushEvent(deviceID string, ev contracts.RPCEvent) int {
 	return sent
 }
 
+// BroadcastBinary encrypts and enqueues a binary multiplex frame (such as 0x74
+// PTY or 0x62 screencast data) to every authenticated WebSocket client.
+// If payload does not already begin with tag (and tag != 0), tag is prepended
+// as the leading multiplex prefix byte. Returns the number of clients queued.
+func (s *WSServer) BroadcastBinary(tag byte, payload []byte) int {
+	var frame []byte
+	if tag != 0 && (len(payload) == 0 || payload[0] != tag) {
+		frame = make([]byte, 1+len(payload))
+		frame[0] = tag
+		copy(frame[1:], payload)
+	} else {
+		frame = bytes.Clone(payload)
+	}
+
+	s.mu.Lock()
+	targets := make([]*wsClientConn, 0, len(s.conns))
+	for _, c := range s.conns {
+		targets = append(targets, c)
+	}
+	s.mu.Unlock()
+
+	sent := 0
+	for _, c := range targets {
+		c.mu.Lock()
+		ready := c.state == wsStateReady && !c.closed
+		c.mu.Unlock()
+		if !ready {
+			continue
+		}
+		if c.enqueue(wsOutboundItem{kind: wsOutboundSealedBinary, binary: frame}) {
+			sent++
+		}
+	}
+	return sent
+}
+
 func (s *WSServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	if websocket.IsWebSocketUpgrade(r) {
 		s.handleUpgrade(w, r)
@@ -397,7 +448,9 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 		conn:       conn,
 		outCh:      make(chan wsOutboundItem, s.opts.OutboundQueueSize),
 		done:       make(chan struct{}),
+		connCtx:    connCtx,
 		cancelConn: cancelConn,
+		dispSem:    make(chan struct{}, s.opts.OutboundQueueSize),
 		state:      wsStateAwaitingHello,
 	}
 
@@ -431,78 +484,81 @@ func (s *WSServer) writeLoop(c *wsClientConn) {
 				return
 			}
 		case item := <-c.outCh:
-			switch item.kind {
-			case wsOutboundPlainText:
-				_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if err := c.conn.WriteMessage(websocket.TextMessage, []byte(item.text)); err != nil {
-					c.terminate()
-					return
-				}
-			case wsOutboundSealedText:
-				c.mu.Lock()
-				sess := c.session
-				caps := slices.Clone(c.caps)
-				c.mu.Unlock()
-				if sess == nil {
-					continue
-				}
-				// Compress outbound JSON >= 1024 B as 0x7a binary frame when negotiated.
-				if slices.Contains(caps, CompressedFramesCapability) && len(item.text) >= CompressedFrameMinBytes {
-					if gzFrame, err := EncodeCompressedFrame(CompressedKindText, []byte(item.text)); err == nil && len(gzFrame) < len(item.text) {
-						sealed, sErr := sess.SealBinary(gzFrame)
-						if sErr != nil {
-							c.closeWithCode(E2EEV2DecryptErrorCloseCode, "Seal failed")
-							return
-						}
-						_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-						if err := c.conn.WriteMessage(websocket.BinaryMessage, sealed); err != nil {
-							c.terminate()
-							return
-						}
-						continue
-					}
-				}
-				sealed, err := sess.SealText(item.text)
-				if err != nil {
-					c.closeWithCode(E2EEV2DecryptErrorCloseCode, "Seal failed")
-					return
-				}
-				_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if err := c.conn.WriteMessage(websocket.TextMessage, []byte(sealed)); err != nil {
-					c.terminate()
-					return
-				}
-			case wsOutboundSealedBinary:
-				c.mu.Lock()
-				sess := c.session
-				c.mu.Unlock()
-				if sess == nil {
-					continue
-				}
-				sealed, err := sess.SealBinary(item.binary)
-				if err != nil {
-					c.closeWithCode(E2EEV2DecryptErrorCloseCode, "Seal failed")
-					return
-				}
-				_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-				if err := c.conn.WriteMessage(websocket.BinaryMessage, sealed); err != nil {
-					c.terminate()
-					return
-				}
-			case wsOutboundClose:
-				c.closeWithCode(item.closeCode, item.reason)
+			s.writeOutboundItem(c, item)
+			if item.flushed != nil {
+				close(item.flushed)
+			}
+			if item.kind == wsOutboundClose {
 				return
 			}
 		}
 	}
 }
 
-func (s *WSServer) readLoop(connCtx context.Context, c *wsClientConn) {
-	var dispWG sync.WaitGroup
-	dispSem := make(chan struct{}, DefaultWSOutboundQueueSize)
+func (s *WSServer) writeOutboundItem(c *wsClientConn, item wsOutboundItem) {
+	switch item.kind {
+	case wsOutboundPlainText:
+		_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := c.conn.WriteMessage(websocket.TextMessage, []byte(item.text)); err != nil {
+			c.terminate()
+		}
+	case wsOutboundSealedText:
+		c.mu.Lock()
+		sess := c.session
+		caps := slices.Clone(c.caps)
+		c.mu.Unlock()
+		if sess == nil {
+			return
+		}
+		// Compress outbound JSON >= 1024 B as 0x7a binary frame when negotiated.
+		if slices.Contains(caps, CompressedFramesCapability) && len(item.text) >= CompressedFrameMinBytes {
+			if gzFrame, err := EncodeCompressedFrame(CompressedKindText, []byte(item.text)); err == nil && len(gzFrame) < len(item.text) {
+				sealed, sErr := sess.SealBinary(gzFrame)
+				if sErr != nil {
+					c.closeWithCode(E2EEV2DecryptErrorCloseCode, "Seal failed")
+					return
+				}
+				_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+				if err := c.conn.WriteMessage(websocket.BinaryMessage, sealed); err != nil {
+					c.terminate()
+				}
+				return
+			}
+		}
+		sealed, err := sess.SealText(item.text)
+		if err != nil {
+			c.closeWithCode(E2EEV2DecryptErrorCloseCode, "Seal failed")
+			return
+		}
+		_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := c.conn.WriteMessage(websocket.TextMessage, []byte(sealed)); err != nil {
+			c.terminate()
+		}
+	case wsOutboundSealedBinary:
+		c.mu.Lock()
+		sess := c.session
+		c.mu.Unlock()
+		if sess == nil {
+			return
+		}
+		sealed, err := sess.SealBinary(item.binary)
+		if err != nil {
+			c.closeWithCode(E2EEV2DecryptErrorCloseCode, "Seal failed")
+			return
+		}
+		_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if err := c.conn.WriteMessage(websocket.BinaryMessage, sealed); err != nil {
+			c.terminate()
+		}
+	case wsOutboundClose:
+		c.closeWithCode(item.closeCode, item.reason)
+	}
+}
+
+func (s *WSServer) readLoop(_ context.Context, c *wsClientConn) {
 	defer func() {
 		c.terminate()
-		dispWG.Wait()
+		c.dispWG.Wait()
 		s.cleanupConn(c)
 		s.wg.Done()
 	}()
@@ -602,20 +658,7 @@ func (s *WSServer) readLoop(connCtx context.Context, c *wsClientConn) {
 				dev := c.device
 				caps := slices.Clone(c.caps)
 				c.mu.Unlock()
-				select {
-				case dispSem <- struct{}{}:
-					dispWG.Add(1)
-					go func(payload string) {
-						defer func() {
-							<-dispSem
-							dispWG.Done()
-						}()
-						s.dispatchRPC(connCtx, c, dev, caps, payload)
-					}(plain)
-				default:
-					s.sendRPCResponse(c, contracts.NewRPCFailure("unknown", s.opts.Router.RuntimeID(),
-						contracts.NewCodedError("runtime_busy", "too many concurrent requests", nil, contracts.ErrUnavailable)))
-				}
+				s.enqueueDispatchRPC(c, dev, caps, plain)
 			} else if msgType == websocket.BinaryMessage {
 				plain, decErr := sess.OpenBinary(raw)
 				if decErr != nil {
@@ -642,44 +685,126 @@ func (s *WSServer) readLoop(connCtx context.Context, c *wsClientConn) {
 	}
 }
 
+func (s *WSServer) enqueueDispatchRPC(c *wsClientConn, dev DeviceIdentity, caps []string, plaintext string) {
+	select {
+	case c.dispSem <- struct{}{}:
+		c.mu.Lock()
+		if c.closed || c.state != wsStateReady {
+			c.mu.Unlock()
+			<-c.dispSem
+			return
+		}
+		c.dispWG.Add(1)
+		c.mu.Unlock()
+		go func(payload string) {
+			defer func() {
+				<-c.dispSem
+				c.dispWG.Done()
+			}()
+			s.dispatchRPC(c.connCtx, c, dev, caps, payload)
+		}(plaintext)
+	default:
+		s.sendRPCResponse(c, contracts.NewRPCFailure("unknown", s.opts.Router.RuntimeID(),
+			contracts.NewCodedError("runtime_busy", "too many concurrent requests", nil, contracts.ErrUnavailable)))
+	}
+}
+
+func (s *WSServer) sendAuthErrorAndClose(c *wsClientConn, code, message string, closeCode int) {
+	errJSON, _ := json.Marshal(map[string]any{
+		"type":    "e2ee_error",
+		"code":    code,
+		"message": message,
+	})
+	flushed := make(chan struct{})
+	if c.enqueue(wsOutboundItem{kind: wsOutboundSealedText, text: string(errJSON), flushed: flushed}) {
+		select {
+		case <-flushed:
+		case <-c.done:
+		case <-time.After(time.Second):
+		}
+	}
+	c.closeWithCode(closeCode, message)
+}
+
 func (s *WSServer) handleAuthFrame(c *wsClientConn, sess *V2Session, plaintext string) bool {
 	var authFrame struct {
 		Type               string   `json:"type"`
+		V                  int      `json:"v"`
+		TranscriptHashB64  string   `json:"transcriptHashB64"`
 		DeviceToken        string   `json:"deviceToken"`
 		Token              string   `json:"token"`
+		DeviceID           string   `json:"deviceId"`
+		DeviceProofB64     string   `json:"deviceProofB64"`
 		Capabilities       []string `json:"capabilities"`
 		ClientCapabilities []string `json:"clientCapabilities"`
 	}
 	if err := json.Unmarshal([]byte(plaintext), &authFrame); err != nil {
-		c.closeWithCode(E2EEV2DowngradeCloseCode, "Invalid auth frame")
+		s.sendAuthErrorAndClose(c, "invalid_auth_frame", "Invalid auth frame", E2EEV2DowngradeCloseCode)
 		return false
 	}
+	if authFrame.Type != "e2ee_auth" {
+		s.sendAuthErrorAndClose(c, "invalid_auth_type", "Expected e2ee_auth frame", E2EEV2DowngradeCloseCode)
+		return false
+	}
+	if authFrame.V != 0 && authFrame.V != 2 {
+		s.sendAuthErrorAndClose(c, "unsupported_e2ee_version", "Expected E2EE protocol version 2", E2EEV2DowngradeCloseCode)
+		return false
+	}
+	if authFrame.TranscriptHashB64 != "" && subtle.ConstantTimeCompare([]byte(authFrame.TranscriptHashB64), []byte(sess.TranscriptHashB64())) != 1 {
+		s.sendAuthErrorAndClose(c, "transcript_mismatch", "E2EE transcript hash mismatch", E2EEV2DowngradeCloseCode)
+		return false
+	}
+
 	tok := authFrame.DeviceToken
 	if tok == "" {
 		tok = authFrame.Token
 	}
-	if tok == "" || s.opts.ResolveDevice == nil {
-		c.closeWithCode(E2EEV2DowngradeCloseCode, "Unauthorized")
+	var (
+		dev DeviceIdentity
+		ok  bool
+	)
+	switch {
+	case authFrame.DeviceProofB64 != "":
+		if authFrame.DeviceID == "" || s.opts.VerifyDeviceKey == nil {
+			s.sendAuthErrorAndClose(c, "invalid_device_proof", "Device key authentication unavailable", E2EEV2DowngradeCloseCode)
+			return false
+		}
+		dev, ok = s.opts.VerifyDeviceKey(authFrame.DeviceID, authFrame.DeviceProofB64, sess.TranscriptHashB64())
+		if !ok || dev.DeviceID == "" {
+			s.sendAuthErrorAndClose(c, "invalid_device_proof", "Invalid device key proof", E2EEV2DowngradeCloseCode)
+			return false
+		}
+	case tok != "":
+		if s.opts.ResolveDevice == nil {
+			s.sendAuthErrorAndClose(c, "unauthorized", "Unauthorized", E2EEV2DowngradeCloseCode)
+			return false
+		}
+		dev, ok = s.opts.ResolveDevice(tok)
+		if !ok || dev.DeviceID == "" {
+			s.sendAuthErrorAndClose(c, "unauthorized", "Invalid device token", E2EEV2DowngradeCloseCode)
+			return false
+		}
+	default:
+		s.sendAuthErrorAndClose(c, "unauthorized", "Unauthorized", E2EEV2DowngradeCloseCode)
 		return false
 	}
-	dev, ok := s.opts.ResolveDevice(tok)
-	if !ok || dev.DeviceID == "" {
-		c.closeWithCode(E2EEV2DowngradeCloseCode, "Invalid device token")
+	if authFrame.DeviceID != "" && dev.DeviceID != authFrame.DeviceID {
+		s.sendAuthErrorAndClose(c, "unauthorized", "Device ID mismatch", E2EEV2DowngradeCloseCode)
 		return false
 	}
 	if s.opts.AuthManager != nil && s.opts.AuthManager.IsPairingRevoked(dev.DeviceID) {
-		c.closeWithCode(E2EEV2DowngradeCloseCode, "Pairing revoked")
+		s.sendAuthErrorAndClose(c, contracts.ErrPairingRevoked.Error(), "Pairing revoked", E2EEV2DowngradeCloseCode)
 		return false
 	}
 
 	// Permanently latch v2 on both default host key and specific device ID via internal/auth.
 	if err := sess.MarkAuthenticated("default"); err != nil {
-		c.closeWithCode(E2EEV2DowngradeCloseCode, "Failed to latch E2EE v2")
+		s.sendAuthErrorAndClose(c, "latch_failed", "Failed to latch E2EE v2", E2EEV2DowngradeCloseCode)
 		return false
 	}
 	if dev.DeviceID != "default" {
 		if err := sess.MarkAuthenticated(dev.DeviceID); err != nil {
-			c.closeWithCode(E2EEV2DowngradeCloseCode, "Failed to latch E2EE v2")
+			s.sendAuthErrorAndClose(c, "latch_failed", "Failed to latch E2EE v2", E2EEV2DowngradeCloseCode)
 			return false
 		}
 	}
@@ -692,7 +817,6 @@ func (s *WSServer) handleAuthFrame(c *wsClientConn, sess *V2Session, plaintext s
 	c.mu.Lock()
 	c.device = dev
 	c.caps = slices.Clone(caps)
-	c.state = wsStateReady
 	c.mu.Unlock()
 
 	s.mu.Lock()
@@ -719,9 +843,26 @@ func (s *WSServer) handleAuthFrame(c *wsClientConn, sess *V2Session, plaintext s
 		}
 	}
 	if s.opts.AuthManager != nil && s.opts.AuthManager.IsPairingRevoked(dev.DeviceID) {
-		c.closeWithCode(E2EEV2DowngradeCloseCode, "Pairing revoked")
+		s.sendAuthErrorAndClose(c, contracts.ErrPairingRevoked.Error(), "Pairing revoked", E2EEV2DowngradeCloseCode)
 		return false
 	}
+
+	c.mu.Lock()
+	c.state = wsStateReady
+	c.mu.Unlock()
+
+	// Route inflated 0x7a CompressedKindText RPC requests through the JSON-RPC dispatcher.
+	_, _ = s.opts.BinaryRouter.RegisterText(c.id, func(inflated []byte) {
+		c.mu.Lock()
+		curDev := c.device
+		curCaps := slices.Clone(c.caps)
+		ready := c.state == wsStateReady && !c.closed
+		c.mu.Unlock()
+		if !ready {
+			return
+		}
+		s.enqueueDispatchRPC(c, curDev, curCaps, string(inflated))
+	})
 
 	_ = c.conn.SetReadDeadline(time.Now().Add(s.opts.HeartbeatInterval * 4))
 	if s.opts.OnConnectionReady != nil {
@@ -793,6 +934,7 @@ func (s *WSServer) cleanupConn(c *wsClientConn) {
 	c.terminate()
 	c.mu.Lock()
 	dev := c.device
+	sess := c.session
 	c.mu.Unlock()
 
 	hasOther := false
@@ -810,6 +952,11 @@ func (s *WSServer) cleanupConn(c *wsClientConn) {
 	}
 	s.mu.Unlock()
 
+	if sess != nil && sess.RxLatchKey() != "" && s.opts.HostLatch != nil {
+		if rem, ok := s.opts.HostLatch.(rxPeerRemover); ok {
+			rem.RemoveRxPeer(sess.RxLatchKey())
+		}
+	}
 	s.opts.BinaryRouter.DeleteConnection(c.id)
 	s.opts.Router.StagedReplies().DropSocket(c.id)
 	if s.opts.OnConnectionClose != nil && dev.DeviceID != "" {

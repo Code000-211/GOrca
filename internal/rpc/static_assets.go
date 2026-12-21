@@ -112,14 +112,10 @@ func serveStaticAsset(w http.ResponseWriter, r *http.Request, embedded fs.FS, ro
 	}
 
 	relName := strings.TrimPrefix(cleanPath, "/")
-	var (
-		data []byte
-		err  error
-	)
-	if embedded != nil {
-		data, err = readFromFS(embedded, relName)
-	} else {
-		data, err = readFromRootDir(rootDir, relName)
+	data, err := readStaticAsset(embedded, rootDir, relName)
+	if err != nil && cleanPath == "/web-index.html" {
+		// Fall back cleanly from web-index.html to index.html when only index.html exists.
+		data, err = readStaticAsset(embedded, rootDir, "index.html")
 	}
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
@@ -159,6 +155,13 @@ func serveStaticAsset(w http.ResponseWriter, r *http.Request, embedded fs.FS, ro
 	gz := gzip.NewWriter(w)
 	_, _ = gz.Write(data)
 	_ = gz.Close()
+}
+
+func readStaticAsset(embedded fs.FS, rootDir, relName string) ([]byte, error) {
+	if embedded != nil {
+		return readFromFS(embedded, relName)
+	}
+	return readFromRootDir(rootDir, relName)
 }
 
 func readFromFS(fsys fs.FS, relName string) ([]byte, error) {
@@ -225,8 +228,10 @@ func parseStaticPathname(rawURLPath string) (string, bool) {
 }
 
 func mapProxyPrefixedStaticPathname(pathname string) string {
-	if pathname == "/web-index.html" || strings.HasSuffix(pathname, "/web-index.html") {
-		return "/web-index.html"
+	for _, page := range []string{"/web-index.html", "/popout.html", "/space.html"} {
+		if pathname == page || strings.HasSuffix(pathname, page) {
+			return page
+		}
 	}
 	deepest := -1
 	for _, prefix := range staticWebAllowedPrefixes {
@@ -241,7 +246,8 @@ func mapProxyPrefixedStaticPathname(pathname string) string {
 }
 
 func isAllowedStaticWebPath(pathname string) bool {
-	if pathname == "/web-index.html" {
+	switch pathname {
+	case "/web-index.html", "/index.html", "/popout.html", "/space.html":
 		return true
 	}
 	for _, prefix := range staticWebAllowedPrefixes {

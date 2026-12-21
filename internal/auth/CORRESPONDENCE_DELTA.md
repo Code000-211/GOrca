@@ -46,3 +46,9 @@ Differential oracle test: `internal/auth/fuzz_oracle_test.go` (`//go:build leano
 - `ErrStaleRelayConnection` wraps `contracts.ErrRelayHostMismatch`.
 - `ErrReplayDetected` and `ErrPairingRevoked` alias `contracts.ErrReplayDetected` and `contracts.ErrPairingRevoked` directly.
 - `go.mod` already declares `github.com/zalando/go-keyring v0.2.9` (pre-vendored); Wave 3 integration can instantiate `NewAccountsService(NewOSKeyring())` directly in `orcad` (and `NewMemoryKeyring()` in tests/CI).
+
+## Wave A2 Addendum
+
+- `HostLatch.RemoveRxPeer(peerKey string)` (and `Manager.RemoveRxPeer` facade) deletes only the ephemeral per-session `rxPeers` replay tracker on connection teardown and never mutates the monotonic `latched` set (`v2_latch_monotonic` preserved).
+- `Manager.WithPersistence(get, set)` loads/persists `revoked` device IDs under `RevokedDevicesPersistenceKey` (`"auth.revoked_devices.v1"`) with `persistMu -> mu` lock order; hooks always execute outside both locks and read/corrupt errors fail closed.
+- `AccountsService.WithPersistence(get, set)` loads/persists strictly non-secret account metadata, `selectedId`, and `credentialConfigured` flags under `AccountsMetadataPersistenceKey` (`"auth.accounts_metadata.v1"`) with `opMu -> persistMu -> mu` lock order. Secret values are never passed to persistence hooks.

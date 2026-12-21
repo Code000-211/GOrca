@@ -408,9 +408,9 @@ func TestSchemeJiraPluginAndConnectorAvatar(t *testing.T) {
 
 func TestBootStateInjectionAndThreeHTMLRoots(t *testing.T) {
 	assets := fstest.MapFS{
-		"index.html":  {Data: []byte("<!doctype html><html><head><title>Orca</title></head><body><div id='root'></div></body></html>")},
-		"popout.html": {Data: []byte("<!doctype html><html><head><title>Popout</title></head><body><div id='root'></div></body></html>")},
-		"space.html":  {Data: []byte("<!doctype html><html><head><title>Space</title></head><body><div id='root'></div></body></html>")},
+		"index.html":  {Data: []byte("<!doctype html><html><head><title>Orca</title><script type=\"module\" src=\"./assets/index.js\"></script></head><body><div id='root'></div></body></html>")},
+		"popout.html": {Data: []byte("<!doctype html><html><head><title>Popout</title><script type=\"module\" src=\"./assets/popout.js\"></script></head><body><div id='root'></div></body></html>")},
+		"space.html":  {Data: []byte("<!doctype html><html><head><title>Space</title><script type=\"module\" src=\"./assets/space.js\"></script></head><body><div id='root'></div></body></html>")},
 	}
 	sh := NewShell(ShellOptions{
 		Assets: assets,
@@ -434,8 +434,14 @@ func TestBootStateInjectionAndThreeHTMLRoots(t *testing.T) {
 			t.Fatalf("%s returned %d", tc.path, rr.Code)
 		}
 		body := rr.Body.String()
-		if !strings.Contains(body, `window.__ORCA_BOOT__=`) {
-			t.Fatalf("%s missing boot state injection", tc.path)
+		bootIdx := strings.Index(body, `window.__ORCA_BOOT__=`)
+		wailsIdx := strings.Index(body, `<script type="module" src="/wails/runtime.js"></script>`)
+		appIdx := strings.Index(body, `src="./assets/`)
+		if bootIdx < 0 || wailsIdx < 0 || appIdx < 0 {
+			t.Fatalf("%s missing boot/wails/app script tags: %s", tc.path, body)
+		}
+		if !(bootIdx < wailsIdx && wailsIdx < appIdx) {
+			t.Fatalf("%s script order wrong: boot=%d wails=%d app=%d", tc.path, bootIdx, wailsIdx, appIdx)
 		}
 		if strings.Contains(body, `</script><script>alert(1)`) {
 			t.Fatalf("%s failed to escape script tag breakout", tc.path)
@@ -443,6 +449,16 @@ func TestBootStateInjectionAndThreeHTMLRoots(t *testing.T) {
 		if !strings.Contains(body, `"windowRoot":"`+string(tc.root)+`"`) {
 			t.Fatalf("%s missing windowRoot=%s in %s", tc.path, tc.root, body)
 		}
+	}
+
+	// Idempotent runtime script tag check.
+	already := []byte(`<html><head><script type="module" src="/wails/runtime.js"></script></head></html>`)
+	out, err := InjectBootState(already, BootState{WindowKey: "index", WindowRoot: WindowRootMain, Platform: "linux"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(out), "/wails/runtime.js") != 1 {
+		t.Fatalf("expected single /wails/runtime.js tag, got %s", string(out))
 	}
 
 	// Traversal rejected on asset handler.
@@ -556,12 +572,19 @@ func TestAutoSpawnerUnixSocketAndMismatch(t *testing.T) {
 	rtID := "rt-test-123"
 	srcID := "profile-a"
 
+	var (
+		mu      sync.Mutex
+		methods []string
+	)
 	srv := rpc.NewUnixServer(rpc.UnixServerOptions{
 		SocketPath: sockPath,
 		RuntimeID:  rtID,
 		SourceID:   srcID,
 		AuthToken:  token,
 		Handler: testRPCHandlerFunc(func(_ context.Context, req contracts.RPCRequest) contracts.RPCResponse {
+			mu.Lock()
+			methods = append(methods, req.Method)
+			mu.Unlock()
 			resp, err := contracts.NewRPCSuccess(req.ID, rtID, map[string]any{"pong": true, "method": req.Method})
 			if err != nil {
 				return contracts.NewRPCFailure(req.ID, rtID, err)
@@ -590,18 +613,107 @@ func TestAutoSpawnerUnixSocketAndMismatch(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Happy path connect + RPC call.
+	// Happy path connect + persistent stream + event/binary forwarding + RPC fallback.
+	rt := newFakeRuntime()
 	spawner := NewAutoSpawner(AutoSpawnerOptions{UserDataPath: userData, SourceID: srcID})
-	client, err := spawner.Connect(context.Background())
-	if err != nil {
+	sh := NewShell(ShellOptions{Runtime: rt, Spawner: spawner})
+	if err := sh.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = sh.Shutdown(context.Background()) }()
+
+	client := spawner.Client()
+	if !client.StreamConnected() {
+		t.Fatal("expected persistent DialUnixStream connected")
+	}
+	mu.Lock()
+	probed := slicesContains(methods, "status.get")
+	pinged := slicesContains(methods, "runtime.ping")
+	mu.Unlock()
+	if !probed || pinged {
+		t.Fatalf("expected status.get probe without runtime.ping, got methods=%v", methods)
+	}
+
 	resp, err := client.Call(context.Background(), "settings.get", json.RawMessage(`{}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if resp.OK == nil || !*resp.OK || !strings.Contains(string(resp.Result), `"method":"settings.get"`) {
 		t.Fatalf("unexpected rpc response: %+v", resp)
+	}
+
+	// Broadcast event, 0x74 PTY binary, and 0x62 screencast binary over UnixStream.
+	srv.PushEvent("worktree.changed", map[string]any{"id": "wt-1"})
+	ptyWire := rpc.EncodeTerminalFrame(rpc.TerminalStreamFrame{
+		Opcode:   rpc.TerminalOpcodeOutput,
+		StreamID: 7,
+		Seq:      2,
+		Payload:  []byte("hello-pty"),
+	})
+	srv.PushBinary(contracts.BinaryTagTerminal, ptyWire)
+	w, h := 640.0, 480.0
+	scWire, err := screencast.EncodeFrame(screencast.Frame{
+		Opcode:   screencast.OpcodeFrame,
+		Seq:      3,
+		Format:   screencast.FormatJPEG,
+		Metadata: screencast.FrameMetadata{DeviceWidth: &w, DeviceHeight: &h},
+		Image:    []byte{0xff, 0xd8, 0xff, 0xd9},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.PushBinary(contracts.BinaryTagScreencast, scWire)
+
+	waitForEvent := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			rt.mu.Lock()
+			win := rt.windows[string(WindowRootMain)]
+			rt.mu.Unlock()
+			if win != nil {
+				win.mu.Lock()
+				found := slicesContains(win.events, want)
+				win.mu.Unlock()
+				if found {
+					return
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for forwarded event %q", want)
+	}
+	waitForEvent("worktree.changed")
+	waitForEvent("pty.binary")
+	waitForEvent("terminal.data")
+	waitForEvent("browser.screencast.frame")
+
+	// Control packet RPC fallback (ScreencastSink nil -> browser.screencast.ack & browser.screencast).
+	if err := sh.RelayScreencastControl(context.Background(), "page-1", screencast.EncodeAck(5)); err != nil {
+		t.Fatalf("ack rpc fallback failed: %v", err)
+	}
+	vpW := 1024.0
+	vpH := 768.0
+	vpPkt, err := screencast.EncodeUpdateViewport(screencast.ViewportUpdate{
+		ViewportWidth:  &vpW,
+		ViewportHeight: &vpH,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sh.RelayScreencastControl(context.Background(), "page-1", vpPkt); err != nil {
+		t.Fatalf("viewport rpc fallback failed: %v", err)
+	}
+	if err := sh.Bridge().SendTerminalBinary("pty-1", ptyWire); err != nil {
+		t.Fatalf("terminal binary rpc fallback failed: %v", err)
+	}
+	mu.Lock()
+	hasAck := slicesContains(methods, "browser.screencast.ack")
+	hasViewport := slicesContains(methods, "browser.screencast")
+	hasTermSend := slicesContains(methods, "terminal.send")
+	mu.Unlock()
+	if !hasAck || !hasViewport || !hasTermSend {
+		t.Fatalf("expected screencast/terminal rpc fallbacks, got methods=%v", methods)
 	}
 
 	// Wrong SourceID rejected fail-closed.
@@ -694,4 +806,13 @@ func TestScreencastBridgeExternalURLAndMenus(t *testing.T) {
 	if status["total"] != 107 || status["active"] != 62 || status["consolidated"] != 15 || status["drop_backend"] != 19 || status["drop"] != 11 {
 		t.Fatalf("unexpected window api status counts: %+v", status)
 	}
+}
+
+func slicesContains(items []string, want string) bool {
+	for _, it := range items {
+		if it == want {
+			return true
+		}
+	}
+	return false
 }

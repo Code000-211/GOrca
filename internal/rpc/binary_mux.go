@@ -555,6 +555,7 @@ type BinaryMuxRouter struct {
 	terminalHandlers   map[string]map[uint32]func(TerminalStreamFrame)
 	screencastHandlers map[string]func(ScreencastFrame)
 	downloadHandlers   map[string]func([]byte)
+	textHandlers       map[string]func([]byte)
 	rawHandlers        map[string]func([]byte)
 }
 
@@ -566,6 +567,7 @@ func NewBinaryMuxRouter() *BinaryMuxRouter {
 		terminalHandlers:   make(map[string]map[uint32]func(TerminalStreamFrame)),
 		screencastHandlers: make(map[string]func(ScreencastFrame)),
 		downloadHandlers:   make(map[string]func([]byte)),
+		textHandlers:       make(map[string]func([]byte)),
 		rawHandlers:        make(map[string]func([]byte)),
 	}
 }
@@ -663,6 +665,23 @@ func (r *BinaryMuxRouter) RegisterDownload(connID string, fn func([]byte)) (func
 	}, nil
 }
 
+// RegisterText registers a handler for inflated 0x7a CompressedKindText JSON-RPC
+// frames on connID without conflicting with terminal/screencast/download handlers.
+// When a raw handler is also registered on connID, the raw handler takes precedence.
+func (r *BinaryMuxRouter) RegisterText(connID string, fn func([]byte)) (func(), error) {
+	if connID == "" || fn == nil {
+		return func() {}, nil
+	}
+	r.mu.Lock()
+	r.textHandlers[connID] = fn
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		delete(r.textHandlers, connID)
+		r.mu.Unlock()
+	}, nil
+}
+
 // DeleteConnection removes all handlers and closes all channels for connID.
 func (r *BinaryMuxRouter) DeleteConnection(connID string) {
 	r.channels.CloseSocket(connID)
@@ -670,6 +689,7 @@ func (r *BinaryMuxRouter) DeleteConnection(connID string) {
 	delete(r.terminalHandlers, connID)
 	delete(r.screencastHandlers, connID)
 	delete(r.downloadHandlers, connID)
+	delete(r.textHandlers, connID)
 	delete(r.rawHandlers, connID)
 	r.mu.Unlock()
 }
@@ -698,12 +718,15 @@ func (r *BinaryMuxRouter) dispatchDepth(connID string, data []byte, depth int) e
 		if kind == CompressedKindBinary {
 			return r.dispatchDepth(connID, inflated, depth+1)
 		}
-		// Inflated text frame: deliver to raw handler if registered.
+		// Inflated text frame: prefer raw handler, otherwise deliver to text handler.
 		r.mu.Lock()
 		rawFn := r.rawHandlers[connID]
+		textFn := r.textHandlers[connID]
 		r.mu.Unlock()
 		if rawFn != nil {
 			rawFn(inflated)
+		} else if textFn != nil {
+			textFn(inflated)
 		}
 		return nil
 

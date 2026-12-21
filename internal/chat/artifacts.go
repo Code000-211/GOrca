@@ -133,6 +133,82 @@ func (a *ArtifactService) persist(ctx context.Context, key string, value any) er
 	return err
 }
 
+// HydrateFromStore reloads persisted artifact create-intents and share records
+// from SQLite kv_state (skipping pruned shares). It is idempotent.
+func (a *ArtifactService) HydrateFromStore(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	type kvEntry struct {
+		key     string
+		payload []byte
+	}
+	var entries []kvEntry
+
+	rows, err := a.store.DB().QueryContext(ctx, `SELECT key, payload FROM kv_state WHERE key LIKE 'artifact.%' ORDER BY key`)
+	if err != nil {
+		return fmt.Errorf("hydrate artifact kv_state: %w", err)
+	}
+	for rows.Next() {
+		var e kvEntry
+		if err := rows.Scan(&e.key, &e.payload); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan artifact kv_state: %w", err)
+		}
+		entries = append(entries, e)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close artifact kv_state rows: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate artifact kv_state: %w", err)
+	}
+
+	intents := make(map[string]ArtifactCreateIntent)
+	shares := make(map[string]ArtifactShareRecord)
+	pruned := make(map[string]struct{})
+
+	for _, e := range entries {
+		switch {
+		case strings.HasPrefix(e.key, "artifact.intent."):
+			var intent ArtifactCreateIntent
+			if err := json.Unmarshal(e.payload, &intent); err != nil || intent.ID == "" {
+				continue
+			}
+			intents[intent.ID] = intent
+		case strings.HasPrefix(e.key, "artifact.share.pruned."):
+			pruned[strings.TrimPrefix(e.key, "artifact.share.pruned.")] = struct{}{}
+		case strings.HasPrefix(e.key, "artifact.share."):
+			var rec ArtifactShareRecord
+			if err := json.Unmarshal(e.payload, &rec); err != nil || rec.ID == "" {
+				continue
+			}
+			shares[rec.ID] = rec
+		}
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for id, intent := range intents {
+		a.intents[id] = intent
+	}
+	for id := range pruned {
+		delete(shares, id)
+		delete(a.shares, id)
+	}
+	for id, rec := range shares {
+		a.shares[id] = rec
+		idem := rec.IntentID
+		if intent, ok := a.intents[rec.IntentID]; ok && intent.IdempotencyKey != "" {
+			idem = intent.IdempotencyKey
+		}
+		if idem != "" {
+			a.byIdempotency[idem] = rec.ID
+		}
+	}
+	return nil
+}
+
 // Publish executes the guarded create-intent -> atomic secure write -> optional cloud upload
 // -> committed share record flow. Duplicate idempotency keys return the existing record.
 func (a *ArtifactService) Publish(ctx context.Context, req PublishArtifactRequest) (ArtifactShareRecord, error) {

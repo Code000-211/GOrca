@@ -721,6 +721,110 @@ func TestContractBookAdapter(t *testing.T) {
 	}
 }
 
+func TestAnswerAsPersonApprovesPersonOnlyHold(t *testing.T) {
+	// Guards Lean theorem: person_only_cannot_allow (hook channel remains fail-closed)
+	// and verifies the separate authenticated person channel enforces exactly_once_reply
+	// and stale_incarnation_cannot_approve.
+	book := approvals.NewApprovalBook()
+	cb := book.AsContract()
+
+	if err := cb.Register(contracts.ApprovalHold{ID: "po-allow", BoundIncarnation: 4, PersonOnly: true}); err != nil {
+		t.Fatalf("Register po-allow: %v", err)
+	}
+	// Hook channel remains fail-closed even when callers pass byPerson=true.
+	if dec, err := cb.Answer("po-allow", 4, contracts.ApprovalAllow, true); !errors.Is(err, contracts.ErrPersonOnly) || dec != contracts.ApprovalDeny {
+		t.Fatalf("hook Answer(byPerson=true) got (%v, %v), want (deny, ErrPersonOnly)", dec, err)
+	}
+	// Person channel also enforces stale incarnation fencing.
+	if dec, err := cb.AnswerAsPerson("po-allow", 99, contracts.ApprovalAllow); !errors.Is(err, approvals.ErrBindingStale) || dec != contracts.ApprovalDeny {
+		t.Fatalf("stale AnswerAsPerson got (%v, %v), want (deny, ErrBindingStale)", dec, err)
+	}
+	// Person channel may approve a bound pending personOnly hold.
+	dec, err := cb.AnswerAsPerson("po-allow", 4, contracts.ApprovalAllow)
+	if err != nil || dec != contracts.ApprovalAllow {
+		t.Fatalf("AnswerAsPerson allow got (%v, %v), want (allow, nil)", dec, err)
+	}
+	h, ok := book.Get("po-allow")
+	if !ok {
+		t.Fatal("po-allow missing")
+	}
+	if h.EffectiveDecision() != approvals.VerdictAllow || h.ReplyCount() != 1 || !h.AnsweredByPerson() || !h.WasPersonOnly() {
+		t.Fatalf("unexpected hold after AnswerAsPerson: eff=%v count=%d byPerson=%v wasPO=%v",
+			h.EffectiveDecision(), h.ReplyCount(), h.AnsweredByPerson(), h.WasPersonOnly())
+	}
+	if err := h.State().CheckInvariant(); err != nil {
+		t.Fatalf("State.CheckInvariant failed after AnswerAsPerson: %v", err)
+	}
+	// Second settlement via either channel is rejected as ErrAlreadyReplied.
+	if dec, err := cb.AnswerAsPerson("po-allow", 4, contracts.ApprovalDeny); !errors.Is(err, approvals.ErrAlreadyReplied) || dec != contracts.ApprovalDeny {
+		t.Fatalf("second AnswerAsPerson got (%v, %v), want (deny, ErrAlreadyReplied)", dec, err)
+	}
+	if dec, err := cb.Answer("po-allow", 4, contracts.ApprovalDeny, false); !errors.Is(err, approvals.ErrAlreadyReplied) || dec != contracts.ApprovalDeny {
+		t.Fatalf("post-person hook Answer got (%v, %v), want (deny, ErrAlreadyReplied)", dec, err)
+	}
+
+	// Person channel supports deny on personOnly holds and respects MarkRestarted.
+	if _, err := book.RegisterForWorker("wk-po", "po-restarted", 1); err != nil {
+		t.Fatalf("RegisterForWorker po-restarted: %v", err)
+	}
+	hR, _ := book.Get("po-restarted")
+	if err := hR.MarkPersonOnly(); err != nil {
+		t.Fatalf("MarkPersonOnly: %v", err)
+	}
+	book.MarkRestarted("wk-po")
+	if dec, err := cb.AnswerAsPerson("po-restarted", 1, contracts.ApprovalAllow); !errors.Is(err, approvals.ErrBindingStale) || dec != contracts.ApprovalDeny {
+		t.Fatalf("restarted AnswerAsPerson got (%v, %v), want (deny, ErrBindingStale)", dec, err)
+	}
+
+	// Concurrent race between hook deny, person allow, and timeout settles strictly once.
+	if err := cb.Register(contracts.ApprovalHold{ID: "po-race", BoundIncarnation: 1, PersonOnly: true}); err != nil {
+		t.Fatalf("Register po-race: %v", err)
+	}
+	hRace, _ := book.Get("po-race")
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var wins sync.Map
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			var err error
+			switch idx % 3 {
+			case 0:
+				_, err = cb.AnswerAsPerson("po-race", 1, contracts.ApprovalAllow)
+			case 1:
+				_, err = cb.Answer("po-race", 1, contracts.ApprovalAllow, true)
+			case 2:
+				_, err = cb.Timeout("po-race")
+			}
+			if err == nil {
+				wins.Store(idx, true)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	winCount := 0
+	wins.Range(func(_, _ any) bool {
+		winCount++
+		return true
+	})
+	if winCount != 1 || hRace.ReplyCount() != 1 {
+		t.Fatalf("po-race wins=%d replyCount=%d, want (1, 1)", winCount, hRace.ReplyCount())
+	}
+	if err := hRace.State().CheckInvariant(); err != nil {
+		t.Fatalf("po-race invariant violated: %v", err)
+	}
+	// Invalid decision fails closed.
+	if err := cb.Register(contracts.ApprovalHold{ID: "po-bad", BoundIncarnation: 1, PersonOnly: true}); err != nil {
+		t.Fatalf("Register po-bad: %v", err)
+	}
+	if dec, err := cb.AnswerAsPerson("po-bad", 1, contracts.ApprovalDecision("maybe")); !errors.Is(err, contracts.ErrInvalidParams) || dec != contracts.ApprovalDeny {
+		t.Fatalf("invalid decision got (%v, %v), want (deny, ErrInvalidParams)", dec, err)
+	}
+}
+
 func TestApprovalBookConcurrentStress(t *testing.T) {
 	book := approvals.NewApprovalBook()
 	const workers = 16

@@ -89,7 +89,7 @@ func (b *ApprovalBook) StillBound(holdID string, incarnation uint64) bool {
 	return h.StillBound(incarnation)
 }
 
-// Answer attempts to settle holdID with v for incarnation.
+// Answer attempts to settle holdID with v for incarnation on the hook channel.
 func (b *ApprovalBook) Answer(holdID string, incarnation uint64, v Verdict) error {
 	b.mu.Lock()
 	h := b.holds[holdID]
@@ -98,6 +98,22 @@ func (b *ApprovalBook) Answer(holdID string, incarnation uint64, v Verdict) erro
 		return fmt.Errorf("%w: unknown approval hold %q", contracts.ErrInvalidState, holdID)
 	}
 	err := h.Answer(incarnation, v)
+	b.mu.Unlock()
+	return err
+}
+
+// AnswerAsPerson attempts to settle holdID with v for incarnation via the
+// authenticated person channel (desktop UI / local owner CLI), allowing
+// personOnly holds to be approved while preserving exactly-once settlement
+// and incarnation fencing.
+func (b *ApprovalBook) AnswerAsPerson(holdID string, incarnation uint64, v Verdict) error {
+	b.mu.Lock()
+	h := b.holds[holdID]
+	if h == nil {
+		b.mu.Unlock()
+		return fmt.Errorf("%w: unknown approval hold %q", contracts.ErrInvalidState, holdID)
+	}
+	err := h.AnswerAsPerson(incarnation, v)
 	b.mu.Unlock()
 	return err
 }
@@ -252,6 +268,21 @@ func (c *ContractBook) Answer(id string, currentIncarnation uint64, decision con
 		return contracts.ApprovalDeny, err
 	}
 	if err := c.book.Answer(id, currentIncarnation, v); err != nil {
+		return contracts.ApprovalDeny, err
+	}
+	return v.ToContract(), nil
+}
+
+// AnswerAsPerson settles id via the authenticated person channel (desktop UI /
+// local owner CLI), permitting approval of personOnly holds while preserving
+// exactly-once settlement and incarnation fencing. The hook channel Answer
+// method remains strictly fail-closed per Orca.ApprovalHolds.person_only_cannot_allow.
+func (c *ContractBook) AnswerAsPerson(id string, currentIncarnation uint64, decision contracts.ApprovalDecision) (contracts.ApprovalDecision, error) {
+	v, err := ParseVerdict(decision)
+	if err != nil {
+		return contracts.ApprovalDeny, err
+	}
+	if err := c.book.AnswerAsPerson(id, currentIncarnation, v); err != nil {
 		return contracts.ApprovalDeny, err
 	}
 	return v.ToContract(), nil

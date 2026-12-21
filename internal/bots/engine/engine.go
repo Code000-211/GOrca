@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -12,7 +13,20 @@ import (
 	"github.com/Code000-211/GORCA/internal/bots"
 	"github.com/Code000-211/GORCA/internal/bots/changes"
 	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/store"
 )
+
+// StateSettingKey is the SQLite settings key storing persisted bot engine state.
+const StateSettingKey = "bots.engine.state"
+
+type settingsStore interface {
+	SetSetting(ctx context.Context, key, valueJSON string) error
+	GetSetting(ctx context.Context, key string) (store.SettingRecord, bool, error)
+}
+
+type persistedState struct {
+	Bots []Bot `json:"bots"`
+}
 
 const (
 	// BundleSchemaVersion is the current bot export/import bundle version.
@@ -63,6 +77,8 @@ type Engine struct {
 	changes *changes.Ledger
 	exec    TaskExecutor
 
+	persistMu sync.Mutex
+
 	mu   sync.RWMutex
 	bots map[string]Bot
 }
@@ -110,7 +126,45 @@ func New(opts ...Option) *Engine {
 			opt(e)
 		}
 	}
+	if e.store != nil {
+		_ = e.HydrateFromStore(context.Background())
+	}
 	return e
+}
+
+// HydrateFromStore loads persisted bots from SQLite settings under StateSettingKey.
+// It is a no-op if the attached store does not implement settings persistence or no
+// snapshot has been stored yet.
+func (e *Engine) HydrateFromStore(ctx context.Context) error {
+	ss, ok := e.store.(settingsStore)
+	if !ok {
+		return nil
+	}
+	rec, found, err := ss.GetSetting(ctx, StateSettingKey)
+	if err != nil {
+		return err
+	}
+	if !found || rec.ValueJSON == "" || rec.ValueJSON == "{}" {
+		return nil
+	}
+	var snap persistedState
+	if err := json.Unmarshal([]byte(rec.ValueJSON), &snap); err != nil {
+		return fmt.Errorf("decode %s: %w", StateSettingKey, err)
+	}
+	loaded := make(map[string]Bot, len(snap.Bots))
+	for _, b := range snap.Bots {
+		if err := ValidateBot(b); err != nil {
+			continue
+		}
+		if b.MemoryAnchor == "" {
+			b.MemoryAnchor = MemoryAnchorFor(b.ID)
+		}
+		loaded[b.ID] = cloneBot(b)
+	}
+	e.mu.Lock()
+	e.bots = loaded
+	e.mu.Unlock()
+	return nil
 }
 
 // Changes returns the engine's change-notice ledger.
@@ -161,6 +215,9 @@ func (e *Engine) Create(ctx context.Context, b Bot) (Bot, error) {
 		e.mu.Lock()
 		delete(e.bots, b.ID)
 		e.mu.Unlock()
+		return Bot{}, err
+	}
+	if err := e.persistState(ctx); err != nil {
 		return Bot{}, err
 	}
 	e.changes.Record(b.ID, changes.NoticeBotCreated, "engine", nil, nil)
@@ -216,6 +273,9 @@ func (e *Engine) Update(ctx context.Context, b Bot) (Bot, error) {
 		e.mu.Unlock()
 		return Bot{}, err
 	}
+	if err := e.persistState(ctx); err != nil {
+		return Bot{}, err
+	}
 
 	diff := changes.DiffDispatch(b.ID,
 		map[string]any{"name": prev.Name, "agent": prev.Agent, "soulPrompt": prev.SoulPrompt, "quietResults": prev.QuietResults, "toolAccess": prev.ToolAccess, "settings": prev.Settings},
@@ -249,6 +309,9 @@ func (e *Engine) Delete(ctx context.Context, id string) error {
 		if _, err := e.store.Flush(ctx); err != nil {
 			return err
 		}
+	}
+	if err := e.persistState(ctx); err != nil {
+		return err
 	}
 	e.changes.Record(id, changes.NoticeBotDeleted, "engine", nil, nil)
 	return nil
@@ -359,6 +422,33 @@ func (e *Engine) persist(ctx context.Context, key string, b Bot) error {
 	}
 	_, err = e.store.Flush(ctx)
 	return err
+}
+
+func (e *Engine) persistState(ctx context.Context) error {
+	ss, ok := e.store.(settingsStore)
+	if !ok {
+		return nil
+	}
+	e.persistMu.Lock()
+	defer e.persistMu.Unlock()
+
+	e.mu.RLock()
+	ids := make([]string, 0, len(e.bots))
+	for id := range e.bots {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	list := make([]Bot, 0, len(ids))
+	for _, id := range ids {
+		list = append(list, cloneBot(e.bots[id]))
+	}
+	e.mu.RUnlock()
+
+	payload, err := json.Marshal(persistedState{Bots: list})
+	if err != nil {
+		return err
+	}
+	return ss.SetSetting(ctx, StateSettingKey, string(payload))
 }
 
 func cloneBot(b Bot) Bot {

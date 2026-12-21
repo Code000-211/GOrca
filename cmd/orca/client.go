@@ -507,9 +507,12 @@ func dialRemoteE2EEV2(ctx context.Context, wsURL, token string) (*websocket.Conn
 	}
 
 	authMsg, _ := json.Marshal(map[string]any{
-		"type":         "e2ee_auth",
-		"deviceToken":  token,
-		"capabilities": DefaultClientCapabilities,
+		"type":               "e2ee_auth",
+		"v":                  2,
+		"transcriptHashB64":  sess.TranscriptHashB64(),
+		"deviceToken":        token,
+		"capabilities":       DefaultClientCapabilities,
+		"clientCapabilities": DefaultClientCapabilities,
 	})
 	sealedAuth, err := sess.SealText(string(authMsg))
 	if err != nil {

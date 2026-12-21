@@ -24,11 +24,17 @@ func NewAtspiBridge(_ DBusClient, _ func(string) string) *AtspiBridge {
 	return &AtspiBridge{}
 }
 
-// Execute returns ErrUnavailable on non-Linux platforms.
-func (b *AtspiBridge) Execute(_ context.Context, _ AtspiOperation) AtspiResponse {
+// Execute refuses blocked apps and otherwise returns ErrUnavailable on non-Linux platforms.
+func (b *AtspiBridge) Execute(_ context.Context, op AtspiOperation) AtspiResponse {
+	if IsBlockedComputerUseApp(op.App) {
+		return AtspiResponse{
+			OK:    false,
+			Error: fmt.Sprintf("computer_blocked_app: refused: %q is blocked for computer use", op.App),
+		}
+	}
 	return AtspiResponse{
 		OK:    false,
-		Error: fmt.Errorf("%w: Linux AT-SPI computer use is only supported on linux", contracts.ErrUnavailable).Error(),
+		Error: fmt.Errorf("computer_unavailable: %w: Linux AT-SPI computer use is only supported on linux", contracts.ErrUnavailable).Error(),
 	}
 }
 

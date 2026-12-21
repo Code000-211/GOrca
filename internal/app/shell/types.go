@@ -149,11 +149,20 @@ type BootState struct {
 // five custom URL schemes through Go's SchemeHandler.
 const DefaultSchemeBase = "/__orca_scheme"
 
-var headCloseRE = regexp.MustCompile(`(?i)</head>`)
+// DefaultWailsRuntimeScript is the Wails v3 ES module runtime served by the
+// application middleware before custom asset handlers run.
+const DefaultWailsRuntimeScript = "/wails/runtime.js"
 
-// InjectBootState embeds a JSON-encoded window.__ORCA_BOOT__ script tag inside
-// <head> (or prepends it if no </head> tag is found). It escapes `<` inside the
-// JSON payload so untrusted settings values can never break out of <script>.
+var (
+	headCloseRE    = regexp.MustCompile(`(?i)</head>`)
+	scriptOpenRE   = regexp.MustCompile(`(?i)<script[\s>]`)
+	wailsRuntimeRE = regexp.MustCompile(`(?i)/wails/runtime\.js`)
+)
+
+// InjectBootState embeds a JSON-encoded window.__ORCA_BOOT__ script tag and
+// the Wails v3 runtime module script inside <head> BEFORE any module script
+// executes (or prepends them if no </head> tag is found). It escapes `<` inside
+// the JSON payload so untrusted settings values can never break out of <script>.
 func InjectBootState(html []byte, state BootState) ([]byte, error) {
 	if state.BootVersion == 0 {
 		state.BootVersion = 1
@@ -175,20 +184,36 @@ func InjectBootState(html []byte, state BootState) ([]byte, error) {
 	safe = strings.ReplaceAll(safe, "\u2028", `\u2028`)
 	safe = strings.ReplaceAll(safe, "\u2029", `\u2029`)
 
-	snippet := []byte(`<script>window.__ORCA_BOOT__=` + safe + `;</script>`)
-	loc := headCloseRE.FindIndex(html)
-	if loc == nil {
+	var snippetBuf bytes.Buffer
+	snippetBuf.WriteString(`<script>window.__ORCA_BOOT__=`)
+	snippetBuf.WriteString(safe)
+	snippetBuf.WriteString(`;</script>`)
+	if !wailsRuntimeRE.Match(html) {
+		snippetBuf.WriteString("\n<script type=\"module\" src=\"")
+		snippetBuf.WriteString(DefaultWailsRuntimeScript)
+		snippetBuf.WriteString(`"></script>`)
+	}
+	snippet := snippetBuf.Bytes()
+
+	headLoc := headCloseRE.FindIndex(html)
+	if headLoc == nil {
 		out := make([]byte, 0, len(snippet)+1+len(html))
 		out = append(out, snippet...)
 		out = append(out, '\n')
 		out = append(out, html...)
 		return out, nil
 	}
+	// Insert before the first <script> in <head> so /wails/runtime.js executes
+	// before any bundled module script (HTML spec guarantees document order).
+	insertAt := headLoc[0]
+	if scriptLoc := scriptOpenRE.FindIndex(html[:headLoc[0]]); scriptLoc != nil {
+		insertAt = scriptLoc[0]
+	}
 	out := make([]byte, 0, len(html)+len(snippet)+1)
-	out = append(out, html[:loc[0]]...)
+	out = append(out, html[:insertAt]...)
 	out = append(out, snippet...)
 	out = append(out, '\n')
-	out = append(out, html[loc[0]:]...)
+	out = append(out, html[insertAt:]...)
 	return out, nil
 }
 
