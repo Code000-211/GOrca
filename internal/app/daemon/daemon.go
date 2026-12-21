@@ -2534,7 +2534,7 @@ func (d *Daemon) resolveDevice(token string) (rpc.DeviceIdentity, bool) {
 	}
 	d.pairedMu.Unlock()
 	if !found {
-		return rpc.DeviceIdentity{}, false
+		return d.claimPendingMobileOffer(token, hashHex)
 	}
 	if d.authManager != nil && d.authManager.IsPairingRevoked(matched.DeviceID) {
 		return rpc.DeviceIdentity{}, false

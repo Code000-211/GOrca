@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -105,6 +106,13 @@ type chatAuthPairedDeviceRecord struct {
 	LastSeenAt      time.Time `json:"lastSeenAt"`
 }
 
+type pendingMobileOfferRecord struct {
+	DeviceID       string
+	TokenSHA256Hex string
+	DesktopID      string
+	ExpiresAt      time.Time
+}
+
 type chatAuthPairingOfferRecord struct {
 	OfferID         string    `json:"offerId"`
 	Code            string    `json:"code"`
@@ -173,10 +181,11 @@ type chatAuthFacadeState struct {
 	orca chatAuthOrcaAccountState
 
 	// pairing
-	offers   map[string]*chatAuthPairingOfferRecord
-	tickets  map[string]string // ticketHash -> offerID
-	devices  map[string]*chatAuthPairedDeviceRecord
-	relayCfg chatAuthRelayProvisionState
+	offers              map[string]*chatAuthPairingOfferRecord
+	tickets             map[string]string // ticketHash -> offerID
+	devices             map[string]*chatAuthPairedDeviceRecord
+	pendingMobileTokens map[string]*pendingMobileOfferRecord // tokenSHA256Hex -> pending offer
+	relayCfg            chatAuthRelayProvisionState
 }
 
 func (d *Daemon) chatAuthState() *chatAuthFacadeState {
@@ -205,9 +214,10 @@ func (d *Daemon) chatAuthState() *chatAuthFacadeState {
 			hostLaunchEnvs:     make(map[string]map[string]string),
 			flows:              make(map[string]*chatAuthSignInFlow),
 			terminalAccountMap: make(map[string]string),
-			offers:             make(map[string]*chatAuthPairingOfferRecord),
-			tickets:            make(map[string]string),
-			devices:            make(map[string]*chatAuthPairedDeviceRecord),
+			offers:              make(map[string]*chatAuthPairingOfferRecord),
+			tickets:             make(map[string]string),
+			devices:             make(map[string]*chatAuthPairedDeviceRecord),
+			pendingMobileTokens: make(map[string]*pendingMobileOfferRecord),
 		}
 		chatAuthStates[d] = st
 		created = true
@@ -3484,6 +3494,126 @@ func (d *Daemon) revokeDeviceByID(deviceID string) (int, error) {
 	return closed, nil
 }
 
+func isLoopbackEndpointURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return true
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" || strings.HasPrefix(h, "127.") {
+		return true
+	}
+	return false
+}
+
+func (d *Daemon) resolveMobilePairingEndpoint(clientEndpoint string) (string, bool) {
+	if ep := strings.TrimSpace(clientEndpoint); ep != "" && !isLoopbackEndpointURL(ep) {
+		return ep, true
+	}
+	port := d.WSPort()
+	if port == 0 {
+		port = d.cfg.WSPort
+	}
+	if port <= 0 {
+		port = contracts.DefaultWebSocketPort
+	}
+	// Prefer Tailscale CGNAT (100.64.0.0/10) IPv4, then private LAN IPv4.
+	var tailscaleIP, lanIP string
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				ipNet, ok := a.(*net.IPNet)
+				if !ok || ipNet.IP == nil {
+					continue
+				}
+				ip4 := ipNet.IP.To4()
+				if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+					continue
+				}
+				if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+					if tailscaleIP == "" {
+						tailscaleIP = ip4.String()
+					}
+				} else if lanIP == "" {
+					lanIP = ip4.String()
+				}
+			}
+		}
+	}
+	if tailscaleIP != "" {
+		return fmt.Sprintf("ws://%s:%d", tailscaleIP, port), true
+	}
+	if lanIP != "" {
+		return fmt.Sprintf("ws://%s:%d", lanIP, port), true
+	}
+	if ep := strings.TrimSpace(clientEndpoint); ep != "" {
+		return ep, false
+	}
+	bind := d.cfg.BindHost
+	if bind == "" || bind == "0.0.0.0" {
+		bind = "127.0.0.1"
+	}
+	return fmt.Sprintf("ws://%s:%d", bind, port), false
+}
+
+func (d *Daemon) claimPendingMobileOffer(token, hashHex string) (rpc.DeviceIdentity, bool) {
+	chatAuthStatesMu.Lock()
+	st := chatAuthStates[d]
+	chatAuthStatesMu.Unlock()
+	if st == nil {
+		return rpc.DeviceIdentity{}, false
+	}
+	now := time.Now().UTC()
+	st.mu.Lock()
+	var matched *pendingMobileOfferRecord
+	for h, rec := range st.pendingMobileTokens {
+		if now.After(rec.ExpiresAt) {
+			delete(st.pendingMobileTokens, h)
+			continue
+		}
+		if h == hashHex {
+			matched = rec
+			delete(st.pendingMobileTokens, h)
+		}
+	}
+	st.mu.Unlock()
+	if matched == nil {
+		return rpc.DeviceIdentity{}, false
+	}
+	if d.authManager != nil && d.authManager.IsPairingRevoked(matched.DeviceID) {
+		return rpc.DeviceIdentity{}, false
+	}
+	if err := d.RegisterPairedDeviceToken(matched.DeviceID, token, rpc.CallerScopeMobile); err != nil {
+		return rpc.DeviceIdentity{}, false
+	}
+	st.mu.Lock()
+	st.devices[matched.DeviceID] = &chatAuthPairedDeviceRecord{
+		DeviceID:        matched.DeviceID,
+		DesktopID:       matched.DesktopID,
+		Name:            "Orca Mobile",
+		Kind:            "mobile",
+		Scope:           string(rpc.CallerScopeMobile),
+		E2EEVersion:     2,
+		DelegatedMobile: true,
+		CreatedAt:       now,
+		LastSeenAt:      now,
+	}
+	st.mu.Unlock()
+	return rpc.DeviceIdentity{
+		DeviceID:        matched.DeviceID,
+		Scope:           rpc.CallerScopeMobile,
+		Token:           token,
+		DelegatedMobile: true,
+	}, true
+}
+
 func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 	r.Register("pairing.createOffer", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3730,18 +3860,98 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 		}, nil
 	})
 
-	r.Register("pairing.pairedDesktop.createMobileOffer", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("pairing.pairedDesktop.createMobileOffer", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			DesktopID  string `json:"desktopId"`
-			TTLSeconds int64  `json:"ttlSeconds"`
+			DesktopID      string `json:"desktopId"`
+			TTLSeconds     int64  `json:"ttlSeconds"`
+			ConnectionMode string `json:"connectionMode"`
+			Rotate         bool   `json:"rotate"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.DesktopID != "" && d.authManager.IsPairingRevoked(p.DesktopID) {
+		desktopID := chatAuthFirstNonEmpty(p.DesktopID, call.DeviceID)
+		if desktopID != "" && d.authManager != nil && d.authManager.IsPairingRevoked(desktopID) {
 			return nil, contracts.ErrPairingRevoked
 		}
-		return d.createPairingOffer("mobile", p.DesktopID, true, p.TTLSeconds)
+		base, err := d.createPairingOffer("mobile", desktopID, true, p.TTLSeconds)
+		if err != nil {
+			return nil, err
+		}
+
+		// Mint a genuine upstream PairingOffer v2 QR payload (orca://pair?code=<base64url(JSON)>)
+		// with a real X25519 host public key and pending mobile device token that automatically
+		// promotes into a persisted mobile device when the phone connects.
+		deviceID, err := chatAuthOpaqueToken("mob_", 8)
+		if err != nil {
+			return nil, err
+		}
+		devToken, err := chatAuthOpaqueToken("tok_", 24)
+		if err != nil {
+			return nil, err
+		}
+		endpoint, direct := d.resolveMobilePairingEndpoint(call.ClientEndpoint)
+		var zeroKey [32]byte
+		pubBytes := d.wsKeyPair.PublicKey
+		if pubBytes == zeroKey {
+			if kp, kerr := loadOrGenerateHostKeyPair(d.cfg.DataRoot); kerr == nil {
+				pubBytes = kp.PublicKey
+			}
+		}
+		pubStdB64 := base64.StdEncoding.EncodeToString(pubBytes[:])
+
+		payloadObj := map[string]any{
+			"v":              2,
+			"endpoint":       endpoint,
+			"deviceToken":    devToken,
+			"publicKeyB64":   pubStdB64,
+			"pairedDeviceId": deviceID,
+			"scope":          "mobile",
+		}
+		payloadJSON, err := json.Marshal(payloadObj)
+		if err != nil {
+			return nil, err
+		}
+		pairingURL := "orca://pair?code=" + base64.RawURLEncoding.EncodeToString(payloadJSON)
+
+		ttl := defaultOfferTTL
+		if p.TTLSeconds > 0 {
+			ttl = time.Duration(p.TTLSeconds) * time.Second
+		}
+		exp := time.Now().UTC().Add(ttl)
+
+		sum := sha256.Sum256([]byte(devToken))
+		hashHex := hex.EncodeToString(sum[:])
+		st := d.chatAuthState()
+		st.mu.Lock()
+		if p.Rotate {
+			for h, existing := range st.pendingMobileTokens {
+				if existing.DesktopID == desktopID {
+					delete(st.pendingMobileTokens, h)
+				}
+			}
+		}
+		st.pendingMobileTokens[hashHex] = &pendingMobileOfferRecord{
+			DeviceID:       deviceID,
+			TokenSHA256Hex: hashHex,
+			DesktopID:      desktopID,
+			ExpiresAt:      exp,
+		}
+		st.mu.Unlock()
+
+		connMode := "local-only"
+		if p.ConnectionMode == "automatic" && d.RelayConnected() {
+			connMode = "automatic"
+		}
+
+		base["available"] = true
+		base["pairingUrl"] = pairingURL
+		base["deviceId"] = deviceID
+		base["connectionMode"] = connMode
+		base["direct"] = direct
+		base["offerExpiresAt"] = exp.UnixMilli()
+		base["endpoint"] = endpoint
+		return base, nil
 	})
 
 	r.Register("pairing.pairedDesktop.listMobile", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3752,7 +3962,7 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 			return nil, err
 		}
 		all := d.mergedPairedDevices()
-		out := make([]chatAuthPairedDeviceRecord, 0)
+		out := make([]map[string]any, 0)
 		for _, dev := range all {
 			if !dev.DelegatedMobile && dev.Kind != "mobile" && dev.Kind != "delegated-mobile" {
 				continue
@@ -3760,7 +3970,24 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 			if p.DesktopID != "" && dev.DesktopID != p.DesktopID {
 				continue
 			}
-			out = append(out, dev)
+			var lastSeen any = nil
+			if !dev.LastSeenAt.IsZero() {
+				lastSeen = dev.LastSeenAt.UnixMilli()
+			}
+			name := dev.Name
+			if name == "" {
+				name = "Orca Mobile"
+			}
+			out = append(out, map[string]any{
+				"deviceId":        dev.DeviceID,
+				"desktopId":       dev.DesktopID,
+				"name":            name,
+				"kind":            dev.Kind,
+				"scope":           dev.Scope,
+				"delegatedMobile": dev.DelegatedMobile,
+				"pairedAt":        dev.CreatedAt.UnixMilli(),
+				"lastSeenAt":      lastSeen,
+			})
 		}
 		return map[string]any{"devices": out}, nil
 	})
@@ -3772,11 +3999,22 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		existed := false
+		for _, dev := range d.mergedPairedDevices() {
+			if dev.DeviceID == p.DeviceID {
+				existed = true
+				break
+			}
+		}
 		closed, err := d.revokeDeviceByID(p.DeviceID)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "deviceId": p.DeviceID, "socketsClosed": closed}, nil
+		status := "revoked"
+		if !existed && closed == 0 {
+			status = "not_found"
+		}
+		return map[string]any{"status": status, "ok": true, "deviceId": p.DeviceID, "socketsClosed": closed}, nil
 	})
 
 	r.Register("pairing.delegatedMobileDevice.createOffer", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {

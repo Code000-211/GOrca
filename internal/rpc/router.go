@@ -31,6 +31,7 @@ const (
 	PairingDeviceLabelRefreshCap     = "pairing.device-label-refresh.v1"
 	PairingE2EEV2TokenCapsCapability = "pairing.e2ee-v2-token-capabilities.v1"
 	PairingE2EEV2AES256GCMCapability = "pairing.e2ee-v2-aes256gcm.v1"
+	PairedDesktopMobileOffersCap     = "pairing.paired-desktop-mobile-offers.v1"
 	RuntimeClientRelayCap            = "runtime.client-relay.v1"
 
 	// Core host/runtime capabilities matching upstream host-runtime-capabilities.ts,
@@ -159,6 +160,7 @@ var DefaultServerCapabilities = []string{
 	PairingDeviceLabelRefreshCap,
 	PairingE2EEV2TokenCapsCapability,
 	PairingE2EEV2AES256GCMCapability,
+	PairedDesktopMobileOffersCap,
 	RuntimeClientRelayCap,
 	RuntimeStatusCompatCapability,
 	RuntimeEnvironmentsCapability,
@@ -279,6 +281,7 @@ type CallContext struct {
 	Capabilities          []string
 	DelegatedMobile       bool
 	BinaryChannel         uint32
+	ClientEndpoint        string
 	SendBinary            func(payload []byte) bool
 	Emit                  func(result any) bool
 	OpenScreencastChannel func(onClose func()) (ScreencastChannelBinding, error)

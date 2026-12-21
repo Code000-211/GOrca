@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -103,9 +104,10 @@ type wsOutboundItem struct {
 }
 
 type wsClientConn struct {
-	id         string
-	conn       *websocket.Conn
-	outCh      chan wsOutboundItem
+	id             string
+	conn           *websocket.Conn
+	clientEndpoint string
+	outCh          chan wsOutboundItem
 	done       chan struct{}
 	closeOnce  sync.Once
 	connCtx    context.Context
@@ -447,9 +449,10 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	connCtx, cancelConn := context.WithCancel(context.Background())
 	id := fmt.Sprintf("ws-%d", s.connSeq.Add(1))
 	client := &wsClientConn{
-		id:         id,
-		conn:       conn,
-		outCh:      make(chan wsOutboundItem, s.opts.OutboundQueueSize),
+		id:             id,
+		conn:           conn,
+		clientEndpoint: deriveWSClientEndpoint(r),
+		outCh:          make(chan wsOutboundItem, s.opts.OutboundQueueSize),
 		done:       make(chan struct{}),
 		connCtx:    connCtx,
 		cancelConn: cancelConn,
@@ -469,6 +472,32 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 	s.wg.Add(2)
 	go s.writeLoop(client)
 	go s.readLoop(connCtx, client)
+}
+
+func deriveWSClientEndpoint(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
+		if strings.HasPrefix(orig, "https://") {
+			return "wss://" + strings.TrimRight(strings.TrimPrefix(orig, "https://"), "/")
+		}
+		if strings.HasPrefix(orig, "http://") {
+			return "ws://" + strings.TrimRight(strings.TrimPrefix(orig, "http://"), "/")
+		}
+	}
+	host := strings.TrimSpace(r.Header.Get("X-Forwarded-Host"))
+	if host == "" {
+		host = strings.TrimSpace(r.Host)
+	}
+	if host == "" {
+		return ""
+	}
+	scheme := "ws"
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") || r.TLS != nil {
+		scheme = "wss"
+	}
+	return scheme + "://" + host
 }
 
 func (s *WSServer) writeLoop(c *wsClientConn) {
@@ -933,6 +962,7 @@ func (s *WSServer) dispatchRPC(connCtx context.Context, c *wsClientConn, dev Dev
 		Capabilities:    caps,
 		DelegatedMobile: dev.DelegatedMobile,
 		BinaryChannel:   binChan,
+		ClientEndpoint:  c.clientEndpoint,
 		SendBinary:      rawSendBinary,
 		Emit: func(result any) bool {
 			evResp, err := contracts.NewRPCSuccess(reqID, s.opts.Router.RuntimeID(), result)

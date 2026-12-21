@@ -981,3 +981,84 @@ func TestFacadeChatAuthAiVaultMicroPi(t *testing.T) {
 		t.Fatalf("expected outcome=deleted for micropi session, got %+v", del)
 	}
 }
+
+func TestPairedDesktopMobileOfferQRAndClaim(t *testing.T) {
+	d, r := newFacadeChatAuthTestDaemon(t)
+	ctx := context.Background()
+
+	// 1. Call pairing.pairedDesktop.createMobileOffer as a Tailscale Web client.
+	rawParams, _ := json.Marshal(map[string]any{
+		"connectionMode": "local-only",
+		"rotate":         true,
+	})
+	resp := r.Dispatch(ctx, rpc.CallContext{
+		Scope:          rpc.CallerScopePaired,
+		DeviceID:       "web-client-1",
+		ClientEndpoint: "wss://inference.taileba890.ts.net",
+	}, contracts.RPCRequest{
+		ID:     "qr-1",
+		Method: "pairing.pairedDesktop.createMobileOffer",
+		Params: rawParams,
+	})
+	if resp.OK == nil || !*resp.OK {
+		t.Fatalf("createMobileOffer failed: %+v", resp.Error)
+	}
+	var res map[string]any
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if res["available"] != true || res["direct"] != true || res["connectionMode"] != "local-only" {
+		t.Fatalf("unexpected mobile offer shape: %+v", res)
+	}
+	pairingURL, _ := res["pairingUrl"].(string)
+	if !strings.HasPrefix(pairingURL, "orca://pair?code=") {
+		t.Fatalf("expected orca://pair?code= URL, got %q", pairingURL)
+	}
+	u, err := url.Parse(pairingURL)
+	if err != nil {
+		t.Fatalf("parse pairingUrl: %v", err)
+	}
+	codeBytes, err := base64.RawURLEncoding.DecodeString(u.Query().Get("code"))
+	if err != nil {
+		t.Fatalf("decode base64url code: %v", err)
+	}
+	var offerPayload struct {
+		V              int    `json:"v"`
+		Endpoint       string `json:"endpoint"`
+		DeviceToken    string `json:"deviceToken"`
+		PublicKeyB64   string `json:"publicKeyB64"`
+		PairedDeviceID string `json:"pairedDeviceId"`
+		Scope          string `json:"scope"`
+	}
+	if err := json.Unmarshal(codeBytes, &offerPayload); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if offerPayload.V != 2 || offerPayload.Endpoint != "wss://inference.taileba890.ts.net" || offerPayload.Scope != "mobile" || len(offerPayload.PublicKeyB64) != 44 {
+		t.Fatalf("unexpected decoded PairingOffer v2: %+v", offerPayload)
+	}
+
+	// 2. Pending QR must not pollute paired device list before phone connects.
+	before := mustFacadeOK(t, r, "pairing.pairedDesktop.listMobile", nil)
+	if len(before["devices"].([]any)) != 0 {
+		t.Fatalf("expected 0 mobile devices before scan, got %+v", before)
+	}
+
+	// 3. Phone connecting with deviceToken claims the pending offer & persists it!
+	ident, ok := d.resolveDevice(offerPayload.DeviceToken)
+	if !ok || ident.DeviceID != offerPayload.PairedDeviceID || ident.Scope != rpc.CallerScopeMobile || !ident.DelegatedMobile {
+		t.Fatalf("expected pending mobile token claimed, got ok=%v ident=%+v", ok, ident)
+	}
+	after := mustFacadeOK(t, r, "pairing.pairedDesktop.listMobile", nil)
+	if len(after["devices"].([]any)) != 1 {
+		t.Fatalf("expected 1 paired mobile device after claim, got %+v", after)
+	}
+
+	// 4. Revoke returns status=revoked and invalidates token.
+	rev := mustFacadeOK(t, r, "pairing.pairedDesktop.revokeMobile", map[string]any{"deviceId": offerPayload.PairedDeviceID})
+	if rev["status"] != "revoked" {
+		t.Fatalf("expected status=revoked, got %+v", rev)
+	}
+	if _, ok := d.resolveDevice(offerPayload.DeviceToken); ok {
+		t.Fatal("expected revoked mobile token rejected")
+	}
+}
