@@ -17,9 +17,11 @@ package daemon
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -98,7 +100,8 @@ const (
 // TokenSHA256Hex holds only the hex-encoded SHA-256 digest of the device token.
 type PairedDeviceRecord struct {
 	DeviceID       string          `json:"deviceId"`
-	TokenSHA256Hex string          `json:"tokenSha256"`
+	TokenSHA256Hex string          `json:"tokenSha256,omitempty"`
+	PublicKeyB64   string          `json:"publicKeyB64,omitempty"`
 	Scope          rpc.CallerScope `json:"scope"`
 	CreatedAt      int64           `json:"createdAt"`
 	Revoked        bool            `json:"revoked,omitempty"`
@@ -720,6 +723,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 			BinaryRouter:      d.binaryRouter,
 			StaticRoot:        d.cfg.WebRoot,
 			ResolveDevice:     d.resolveDevice,
+			VerifyDeviceKey:   d.verifyDeviceKey,
 			OnConnectionReady: d.onWSConnectionReady,
 			OnConnectionClose: d.onWSConnectionClose,
 		}
@@ -1356,6 +1360,119 @@ func (d *Daemon) RegisterPairedDeviceToken(deviceID, token string, scope rpc.Cal
 		}
 	}
 	return nil
+}
+
+// RegisterPairedDeviceKey persists an Ed25519 device public key (base64, 32 bytes)
+// so browsers/clients can authenticate over E2EE v2 using device-key proofs.
+func (d *Daemon) RegisterPairedDeviceKey(deviceID, publicKeyB64 string, scope rpc.CallerScope) error {
+	if strings.TrimSpace(deviceID) == "" || strings.TrimSpace(publicKeyB64) == "" {
+		return fmt.Errorf("%w: deviceID and publicKeyB64 are required", contracts.ErrInvalidParams)
+	}
+	pub, err := base64.StdEncoding.DecodeString(strings.TrimSpace(publicKeyB64))
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: publicKeyB64 must be canonical base64 32-byte Ed25519 key", contracts.ErrInvalidParams)
+	}
+	if scope != rpc.CallerScopeMobile && scope != rpc.CallerScopePaired {
+		scope = rpc.CallerScopePaired
+	}
+	if d.authManager != nil && d.authManager.IsPairingRevoked(deviceID) {
+		return contracts.ErrPairingRevoked
+	}
+
+	canonicalPub := base64.StdEncoding.EncodeToString(pub)
+	d.pairedPersistMu.Lock()
+	defer d.pairedPersistMu.Unlock()
+
+	d.pairedMu.Lock()
+	if d.pairedDevices == nil {
+		d.pairedDevices = make(map[string]PairedDeviceRecord)
+	}
+	prev, hadPrev := d.pairedDevices[deviceID]
+	rec := prev
+	if !hadPrev {
+		rec = PairedDeviceRecord{
+			DeviceID:  deviceID,
+			Scope:     scope,
+			CreatedAt: time.Now().UnixMilli(),
+		}
+	}
+	rec.PublicKeyB64 = canonicalPub
+	if rec.Scope == "" {
+		rec.Scope = scope
+	}
+	d.pairedDevices[deviceID] = rec
+	encoded, encErr := d.encodePairedDevicesLocked()
+	if encErr != nil {
+		if hadPrev {
+			d.pairedDevices[deviceID] = prev
+		} else {
+			delete(d.pairedDevices, deviceID)
+		}
+		d.pairedMu.Unlock()
+		return encErr
+	}
+	d.pairedMu.Unlock()
+
+	if st := d.getStore(); st != nil {
+		wctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := st.SetSetting(wctx, pairedDevicesSettingKey, encoded)
+		cancel()
+		if err != nil {
+			d.pairedMu.Lock()
+			if hadPrev {
+				d.pairedDevices[deviceID] = prev
+			} else {
+				delete(d.pairedDevices, deviceID)
+			}
+			d.pairedMu.Unlock()
+			return fmt.Errorf("persist %s: %w", pairedDevicesSettingKey, err)
+		}
+	}
+	return nil
+}
+
+// verifyDeviceKey verifies upstream's Ed25519 device-key auth proof:
+// message = "orca-device-proof/v1\x00auth\x00" || transcriptHash (32 bytes).
+func (d *Daemon) verifyDeviceKey(deviceID, proofB64, transcriptHashB64 string) (rpc.DeviceIdentity, bool) {
+	if deviceID == "" || proofB64 == "" || transcriptHashB64 == "" {
+		return rpc.DeviceIdentity{}, false
+	}
+	if d.authManager != nil && d.authManager.IsPairingRevoked(deviceID) {
+		return rpc.DeviceIdentity{}, false
+	}
+	d.pairedMu.Lock()
+	rec, ok := d.pairedDevices[deviceID]
+	d.pairedMu.Unlock()
+	if !ok || rec.Revoked || rec.PublicKeyB64 == "" {
+		return rpc.DeviceIdentity{}, false
+	}
+	pub, err := base64.StdEncoding.DecodeString(rec.PublicKeyB64)
+	if err != nil || len(pub) != ed25519.PublicKeySize {
+		return rpc.DeviceIdentity{}, false
+	}
+	sig, err := base64.StdEncoding.DecodeString(proofB64)
+	if err != nil || len(sig) != ed25519.SignatureSize {
+		return rpc.DeviceIdentity{}, false
+	}
+	th, err := base64.StdEncoding.DecodeString(transcriptHashB64)
+	if err != nil || len(th) != 32 {
+		return rpc.DeviceIdentity{}, false
+	}
+	msg := make([]byte, 0, len("orca-device-proof/v1\x00auth\x00")+32)
+	msg = append(msg, "orca-device-proof/v1\x00auth\x00"...)
+	msg = append(msg, th...)
+	if !ed25519.Verify(ed25519.PublicKey(pub), msg, sig) {
+		return rpc.DeviceIdentity{}, false
+	}
+	scope := rec.Scope
+	if scope == "" {
+		scope = rpc.CallerScopePaired
+	}
+	return rpc.DeviceIdentity{
+		DeviceID:        deviceID,
+		Scope:           scope,
+		DelegatedMobile: scope == rpc.CallerScopeMobile,
+	}, true
 }
 
 // RevokePairedDeviceToken permanently revokes deviceID in AuthManager, removes

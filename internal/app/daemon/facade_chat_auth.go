@@ -3387,53 +3387,78 @@ func (d *Daemon) registerPairingFacades(r *rpc.Router) {
 		}, nil
 	})
 
-	r.Register("pairing.registerDeviceKey", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("pairing.registerDeviceKey", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			DeviceID    string `json:"deviceId"`
-			PublicKey   string `json:"publicKey"`
-			Name        string `json:"name"`
-			E2EEVersion int    `json:"e2eeVersion"`
+			DeviceID           string `json:"deviceId"`
+			PublicKey          string `json:"publicKey"`
+			DevicePublicKeyB64 string `json:"devicePublicKeyB64"`
+			DeviceProofB64     string `json:"deviceProofB64"`
+			DeviceLabel        string `json:"deviceLabel"`
+			Name               string `json:"name"`
+			E2EEVersion        int    `json:"e2eeVersion"`
+			Ephemeral          bool   `json:"ephemeral"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.DeviceID) == "" || strings.TrimSpace(p.PublicKey) == "" {
+		pubKey := strings.TrimSpace(p.PublicKey)
+		if pubKey == "" {
+			pubKey = strings.TrimSpace(p.DevicePublicKeyB64)
+		}
+		devID := strings.TrimSpace(p.DeviceID)
+		if devID == "" && pubKey != "" {
+			genID, err := chatAuthOpaqueToken("dev", 8)
+			if err != nil {
+				return nil, err
+			}
+			devID = genID
+		}
+		if devID == "" || pubKey == "" {
 			return nil, fmt.Errorf("%w: deviceId and publicKey are required", contracts.ErrInvalidParams)
 		}
-		if d.authManager.IsPairingRevoked(p.DeviceID) {
+		if d.authManager.IsPairingRevoked(devID) {
 			return nil, contracts.ErrPairingRevoked
 		}
+		if p.E2EEVersion == 0 && p.DevicePublicKeyB64 != "" {
+			p.E2EEVersion = 2
+		}
 		if p.E2EEVersion >= 2 && d.authLatch != nil {
-			if err := d.authLatch.MarkV2Authenticated(p.DeviceID); err != nil {
+			if err := d.authLatch.MarkV2Authenticated(devID); err != nil {
 				return nil, err
 			}
 		}
+		scope := call.Scope
+		if scope != rpc.CallerScopeMobile && scope != rpc.CallerScopePaired {
+			scope = rpc.CallerScopePaired
+		}
+		_ = d.RegisterPairedDeviceKey(devID, pubKey, scope)
 		now := time.Now().UTC()
 		st := d.chatAuthState()
 		st.mu.Lock()
-		dev, ok := st.devices[p.DeviceID]
+		dev, ok := st.devices[devID]
 		if !ok {
 			dev = &chatAuthPairedDeviceRecord{
-				DeviceID:  p.DeviceID,
-				Name:      chatAuthFirstNonEmpty(p.Name, p.DeviceID),
+				DeviceID:  devID,
+				Name:      chatAuthFirstNonEmpty(p.DeviceLabel, p.Name, devID),
 				Kind:      "desktop",
-				Scope:     string(rpc.CallerScopePaired),
+				Scope:     string(scope),
 				CreatedAt: now,
 			}
-			st.devices[p.DeviceID] = dev
+			st.devices[devID] = dev
 		}
-		dev.PublicKey = p.PublicKey
+		dev.PublicKey = pubKey
 		if p.E2EEVersion > dev.E2EEVersion {
 			dev.E2EEVersion = p.E2EEVersion
 		}
 		dev.LastSeenAt = now
 		st.mu.Unlock()
 		return map[string]any{
-			"ok":          true,
-			"deviceId":    p.DeviceID,
-			"publicKey":   p.PublicKey,
-			"e2eeVersion": dev.E2EEVersion,
-			"v2Latched":   d.authLatch != nil && d.authLatch.IsPeerV2Latched(p.DeviceID),
+			"ok":                 true,
+			"deviceId":           devID,
+			"publicKey":          pubKey,
+			"devicePublicKeyB64": pubKey,
+			"e2eeVersion":        dev.E2EEVersion,
+			"v2Latched":          d.authLatch != nil && d.authLatch.IsPeerV2Latched(devID),
 		}, nil
 	})
 
