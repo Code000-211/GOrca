@@ -1269,9 +1269,39 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 	if req.InMemory {
 		inc, err = d.ptyMux.Spawn(ctx, sid, cols, rows)
 	} else {
+		var sshTargetID, remoteCwd string
+		if req.WorktreeID != "" {
+			if wtPath, tid, werr := d.wsResolveWorktreeHost(ctx, "", req.WorktreeID, ""); werr == nil && tid != "" {
+				sshTargetID = tid
+				remoteCwd = firstNonEmptyTUI(req.Cwd, wtPath)
+			}
+		}
+		if sshTargetID == "" && req.Cwd != "" {
+			if tid := d.wsConnectionIDForPath(ctx, req.Cwd); tid != "" {
+				sshTargetID = tid
+				remoteCwd = req.Cwd
+			}
+		}
+
 		cmdName := req.Command
 		cmdArgs := append([]string(nil), req.Args...)
-		if cmdName != "" && len(cmdArgs) == 0 {
+		spawnCwd := req.Cwd
+		if sshTargetID != "" {
+			sshBin, sshArgs, sshErr := d.sshTerminalCommand(ctx, sshTargetID, remoteCwd, cmdName, cmdArgs)
+			if sshErr != nil {
+				return terminalMeta{}, sshErr
+			}
+			cmdName = sshBin
+			cmdArgs = sshArgs
+			if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+				spawnCwd = home
+			} else {
+				spawnCwd = "/"
+			}
+			if req.Cwd == "" {
+				req.Cwd = remoteCwd
+			}
+		} else if cmdName != "" && len(cmdArgs) == 0 {
 			if resolved, lookErr := registry.LookPathUser(cmdName); lookErr == nil && resolved != "" {
 				cmdName = resolved
 			} else if strings.ContainsAny(cmdName, " \t;|&><") {
@@ -1288,7 +1318,7 @@ func (d *Daemon) spawnTrackedTerminal(ctx context.Context, st *terminalUIState, 
 			spawnCtx = ctx
 		}
 		inc, err = d.ptyMux.SpawnWithOptions(spawnCtx, sid, pty.SpawnOptions{
-			Cwd:       req.Cwd,
+			Cwd:       spawnCwd,
 			Shell:     shell,
 			Command:   cmdName,
 			Args:      cmdArgs,

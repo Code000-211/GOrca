@@ -44,6 +44,7 @@ const (
 	WorkspaceRunContextCapability  = "workspace-run-context.v1"
 	ManagedServerCapability        = "managedServer.v1"
 	RemoteServerUpdateCapability   = "updater.remote-control.v1"
+	SSHTargetManagementCapability  = "ssh.target-management.v1"
 
 	// Skill capabilities matching upstream skill-install-capability.ts.
 	SkillInstallCapability               = "skills.install.v1"
@@ -168,6 +169,7 @@ var DefaultServerCapabilities = []string{
 	WorkspaceRunContextCapability,
 	ManagedServerCapability,
 	RemoteServerUpdateCapability,
+	SSHTargetManagementCapability,
 	SkillInstallCapability,
 	SkillBundleInstallCapability,
 	SkillInstallCancelCapability,

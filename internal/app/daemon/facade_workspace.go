@@ -186,6 +186,7 @@ type wsRepoMeta struct {
 	DisplayName  string `json:"displayName,omitempty"`
 	BadgeColor   string `json:"badgeColor,omitempty"`
 	Kind         string `json:"kind,omitempty"`
+	ConnectionID string `json:"connectionId,omitempty"`
 }
 
 type wsWorktreeMeta struct {
@@ -544,6 +545,13 @@ func wsRepoDTO(rec store.RepoRecord, rm wsRepoMeta) map[string]any {
 	if addedAt == 0 && updatedAt != 0 {
 		addedAt = updatedAt
 	}
+	connID := wsFirstNonEmpty(strFromMeta("connectionId"), rm.ConnectionID)
+	execHostID := "local"
+	var connVal any = nil
+	if connID != "" {
+		execHostID = "ssh:" + connID
+		connVal = connID
+	}
 	dto := map[string]any{
 		"id":              rec.ID,
 		"path":            rec.Path,
@@ -555,8 +563,8 @@ func wsRepoDTO(rec store.RepoRecord, rm wsRepoMeta) map[string]any {
 		"updatedAt":       updatedAt,
 		"kind":            kind,
 		"defaultBranch":   defBranch,
-		"executionHostId": "local",
-		"connectionId":    nil,
+		"executionHostId": execHostID,
+		"connectionId":    connVal,
 	}
 	if rm.BaseRef != "" {
 		dto["worktreeBaseRef"] = rm.BaseRef
@@ -730,6 +738,10 @@ func (d *Daemon) wsInspectExternalWorktreeDTO(ctx context.Context, repoID, wtPat
 	wtID := repoID + "::" + wtPath
 	var head, branch string
 	var isBare, isMain bool
+	connID := d.wsRepoConnectionID(ctx, repoID)
+	if connID != "" {
+		ctx = d.withSSHTarget(ctx, connID)
+	}
 	if d.store != nil && repoID != "" {
 		if repo, ok, err := d.store.GetRepo(ctx, repoID); err == nil && ok && repo.Path != "" && repo.Path != "." {
 			isMain = normalizeWorktreePath(repo.Path) == normalizeWorktreePath(wtPath)
@@ -744,7 +756,7 @@ func (d *Daemon) wsInspectExternalWorktreeDTO(ctx context.Context, repoID, wtPat
 	if out, err := wsRunGit(ctx, wtPath, true, "rev-parse", "--is-bare-repository"); err == nil {
 		isBare = strings.TrimSpace(out) == "true"
 	}
-	return wsExternalWorktreeDTO(wtID, repoID, wtPath, head, branch, isBare, isMain, wm, time.Now().UnixMilli())
+	return wsAttachWorktreeSSH(wsExternalWorktreeDTO(wtID, repoID, wtPath, head, branch, isBare, isMain, wm, time.Now().UnixMilli()), connID)
 }
 
 func wsHasGitMarker(dir string) bool {
@@ -1138,7 +1150,30 @@ func wsNormalizeGitRelPath(relPath string) (string, error) {
 	return strings.Join(parts, "/"), nil
 }
 
+func wsAttachWorktreeSSH(dto map[string]any, connID string) map[string]any {
+	if dto != nil && connID != "" {
+		dto["connectionId"] = connID
+		dto["hostId"] = "ssh:" + connID
+	}
+	return dto
+}
+
+func wsExitCode(err error) (int, bool) {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), true
+	}
+	var sshErr *sshExitError
+	if errors.As(err, &sshErr) {
+		return sshErr.ExitCode(), true
+	}
+	return 0, false
+}
+
 func wsRunGitBytes(ctx context.Context, dir string, readOnly bool, maxBytes int, args ...string) ([]byte, string, error) {
+	if d, targetID, ok := sshExecFromCtx(ctx); ok {
+		return d.sshRunGitBytes(ctx, targetID, dir, readOnly, maxBytes, args...)
+	}
 	if strings.TrimSpace(dir) == "" {
 		return nil, "", fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
 	}
@@ -1189,8 +1224,7 @@ func wsReadGitBlob(ctx context.Context, wtPath, spec string) (wsGitDiffBlob, err
 	if errors.Is(err, errGitBlobTooLarge) {
 		return wsGitDiffBlob{exists: true, isBinary: true, tooLarge: true}, nil
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 128 {
+	if code, ok := wsExitCode(err); ok && code == 128 {
 		lower := strings.ToLower(stderr)
 		if strings.Contains(lower, "not a valid object name") ||
 			strings.Contains(lower, "invalid object name") ||
@@ -1206,7 +1240,10 @@ func wsReadGitBlob(ctx context.Context, wtPath, spec string) (wsGitDiffBlob, err
 	return wsGitDiffBlob{}, err
 }
 
-func wsReadWorkingTreeFile(wtPath, relPath string) (wsGitDiffBlob, error) {
+func wsReadWorkingTreeFile(ctx context.Context, wtPath, relPath string) (wsGitDiffBlob, error) {
+	if d, targetID, ok := sshExecFromCtx(ctx); ok {
+		return d.sshReadWorkingTreeFile(ctx, targetID, wtPath, relPath)
+	}
 	safePath, err := workfs.ResolveSafePath(wtPath, relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
@@ -1238,16 +1275,22 @@ func wsReadWorkingTreeFile(wtPath, relPath string) (wsGitDiffBlob, error) {
 }
 
 func wsIsUnbornHeadError(ctx context.Context, repoPath string, err error) bool {
-	var exitErr *exec.ExitError
-	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 128 {
+	if code, ok := wsExitCode(err); !ok || code != 128 {
 		return false
 	}
 	_, headErr := wsRunGit(ctx, repoPath, true, "rev-parse", "--verify", "HEAD")
-	var headExit *exec.ExitError
-	return errors.As(headErr, &headExit) && headExit.ExitCode() == 128
+	headCode, headOK := wsExitCode(headErr)
+	return headOK && headCode == 128
 }
 
 func wsRunGit(ctx context.Context, dir string, readOnly bool, args ...string) (string, error) {
+	if d, targetID, ok := sshExecFromCtx(ctx); ok {
+		b, _, err := d.sshRunGitBytes(ctx, targetID, dir, readOnly, 0, args...)
+		if err != nil {
+			return "", err
+		}
+		return string(b), nil
+	}
 	if strings.TrimSpace(dir) == "" {
 		return "", fmt.Errorf("%w: worktreePath is required", contracts.ErrInvalidParams)
 	}
@@ -1682,6 +1725,13 @@ func wsIsGitRepoRoot(ctx context.Context, dir string) bool {
 	if strings.TrimSpace(dir) == "" {
 		return false
 	}
+	if _, _, isSSH := sshExecFromCtx(ctx); isSSH {
+		if out, err := wsRunGit(ctx, dir, true, "rev-parse", "--is-inside-work-tree"); err == nil && strings.TrimSpace(out) == "true" {
+			return true
+		}
+		out, err := wsRunGit(ctx, dir, true, "rev-parse", "--is-bare-repository")
+		return err == nil && strings.TrimSpace(out) == "true"
+	}
 	fi, err := os.Stat(dir)
 	if err != nil || !fi.IsDir() {
 		return false
@@ -1733,6 +1783,27 @@ func wsParseSyntheticWorktreeID(ref string) (repoID, wtPath string, ok bool) {
 func (d *Daemon) wsResolveSyntheticWorktree(ctx context.Context, idRef string) (repoID, wtPath string, ok bool) {
 	repoID, wtPath, parsed := wsParseSyntheticWorktreeID(idRef)
 	if !parsed {
+		return "", "", false
+	}
+	if d.wsRepoConnectionID(ctx, repoID) != "" {
+		if d.store == nil {
+			return repoID, wtPath, true
+		}
+		if repo, found, err := d.store.GetRepo(ctx, repoID); err == nil && found {
+			normWT := normalizeWorktreePath(wtPath)
+			if repo.Path != "" && normalizeWorktreePath(repo.Path) == normWT {
+				return repoID, wtPath, true
+			}
+			if rows, err := d.store.ListWorktrees(ctx, repoID); err == nil {
+				for _, row := range rows {
+					if row.Path != "" && normalizeWorktreePath(row.Path) == normWT {
+						return repoID, wtPath, true
+					}
+				}
+			}
+			// Allow any remote worktree belonging to this SSH repo.
+			return repoID, wtPath, true
+		}
 		return "", "", false
 	}
 	fi, err := os.Stat(wtPath)
@@ -1835,69 +1906,14 @@ func (d *Daemon) wsResolveWorktreeID(ctx context.Context, idOrPath string) strin
 }
 
 func (d *Daemon) wsResolveWorktreeOrDir(ctx context.Context, direct, worktreeRef, missingErr string) (string, error) {
-	if direct != "" {
-		return direct, nil
+	resolved, targetID, err := d.wsResolveWorktreeHost(ctx, direct, worktreeRef, missingErr)
+	if err != nil {
+		return "", err
 	}
-	rawRef := strings.TrimSpace(worktreeRef)
-	if rawRef == "" {
-		return "", fmt.Errorf("%w: %s", contracts.ErrInvalidParams, missingErr)
+	if targetID != "" {
+		d.setSSHTargetOnSlot(ctx, targetID)
 	}
-	if strings.HasPrefix(rawRef, "path:") {
-		trimmedPath := strings.TrimSpace(strings.TrimPrefix(rawRef, "path:"))
-		if trimmedPath == "" || strings.ContainsRune(trimmedPath, 0) {
-			return "", fmt.Errorf("%w: %s", contracts.ErrInvalidParams, missingErr)
-		}
-		pathRef := filepath.Clean(trimmedPath)
-		if d.store != nil {
-			if rows, err := d.store.ListWorktrees(ctx, ""); err == nil {
-				normRef := normalizeWorktreePath(pathRef)
-				for _, row := range rows {
-					if row.Path != "" && normalizeWorktreePath(row.Path) == normRef {
-						return row.Path, nil
-					}
-				}
-			}
-		}
-		if fi, err := os.Stat(pathRef); err == nil && fi.IsDir() {
-			return pathRef, nil
-		}
-		return "", fmt.Errorf("%w: unknown worktree %q", contracts.ErrInvalidParams, rawRef)
-	}
-	hasIDPrefix := strings.HasPrefix(rawRef, "id:")
-	idRef := wsStripIDPrefix(rawRef)
-	if folderID, isFolder := wsNormalizeFolderWorkspaceID(idRef); isFolder {
-		if fw, ok := d.wsLookupFolderWorkspace(ctx, folderID); ok {
-			return fw.FolderPath, nil
-		}
-		return "", fmt.Errorf("%w: unknown worktree %q", contracts.ErrInvalidParams, rawRef)
-	}
-	if d.worktrees != nil && idRef != "" {
-		if rec, err := d.worktrees.Get(idRef); err == nil && rec.Path != "" {
-			return rec.Path, nil
-		}
-	}
-	if d.store != nil {
-		if rows, err := d.store.ListWorktrees(ctx, ""); err == nil {
-			normRef := normalizeWorktreePath(idRef)
-			for _, row := range rows {
-				if row.ID == idRef && row.Path != "" {
-					return row.Path, nil
-				}
-				if !hasIDPrefix && row.Path != "" && normalizeWorktreePath(row.Path) == normRef {
-					return row.Path, nil
-				}
-			}
-		}
-	}
-	if _, wtPath, ok := d.wsResolveSyntheticWorktree(ctx, idRef); ok {
-		return wtPath, nil
-	}
-	if !hasIDPrefix {
-		if fi, err := os.Stat(rawRef); err == nil && fi.IsDir() {
-			return rawRef, nil
-		}
-	}
-	return "", fmt.Errorf("%w: unknown worktree %q", contracts.ErrInvalidParams, rawRef)
+	return resolved, nil
 }
 
 func (d *Daemon) wsResolveRepoPathForWorktree(ctx context.Context, ws *workspaceDomainState, wtID, wtPath string) string {
@@ -2071,7 +2087,8 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 			if rec.Status == contracts.WorktreeDeleted {
 				continue
 			}
-			out = append(out, wsWorktreeDTO(rec, row.RepoID, row.CreatedAt, row.UpdatedAt, wtMetas[row.ID]))
+			dto := wsAttachWorktreeSSH(wsWorktreeDTO(rec, row.RepoID, row.CreatedAt, row.UpdatedAt, wtMetas[row.ID]), d.wsRepoConnectionID(ctx, row.RepoID))
+			out = append(out, dto)
 			if p.Limit > 0 && len(out) >= p.Limit {
 				break
 			}
@@ -2105,7 +2122,7 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		ws.mu.Lock()
 		wm := ws.worktreeMeta[id]
 		ws.mu.Unlock()
-		return map[string]any{"worktree": wsWorktreeDTO(rec, repoID, createdAt, updatedAt, wm)}, nil
+		return map[string]any{"worktree": wsAttachWorktreeSSH(wsWorktreeDTO(rec, repoID, createdAt, updatedAt, wm), d.wsRepoConnectionID(ctx, repoID))}, nil
 	})
 
 	r.Register("worktree.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2141,6 +2158,13 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		if repoID == "" && repoPath != "" {
 			repoID = d.wsFindRepoIDByPath(ctx, repoPath)
 		}
+		connID := d.wsRepoConnectionID(ctx, repoID)
+		if connID == "" && repoPath != "" {
+			connID = d.wsConnectionIDForPath(ctx, repoPath)
+		}
+		if connID != "" {
+			ctx = d.withSSHTarget(ctx, connID)
+		}
 
 		branch := wsFirstNonEmpty(p.BranchNameOverride, p.Branch, p.Name)
 		if err := wsRejectFlagValue("branch", branch); err != nil {
@@ -2156,7 +2180,11 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		}
 		wtPath := p.Path
 		if wtPath == "" && repoPath != "" && id != "" {
-			wtPath = filepath.Join(d.cfg.DataRoot, "worktrees", wsSlugify(id))
+			if connID != "" {
+				wtPath = filepath.ToSlash(filepath.Join(filepath.Dir(repoPath), "."+filepath.Base(repoPath)+"-worktrees", wsSlugify(id)))
+			} else {
+				wtPath = filepath.Join(d.cfg.DataRoot, "worktrees", wsSlugify(id))
+			}
 		}
 		if id == "" || wtPath == "" {
 			return nil, fmt.Errorf("%w: id and path are required", contracts.ErrInvalidParams)
@@ -2180,14 +2208,23 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		}
 
 		if repoPath != "" && wsIsGitRepoRoot(ctx, repoPath) {
-			absPath, err := filepath.Abs(wtPath)
-			if err != nil {
-				rollbackCreate()
-				return nil, err
-			}
-			if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
-				rollbackCreate()
-				return nil, err
+			absPath := wtPath
+			if connID == "" {
+				var err error
+				absPath, err = filepath.Abs(wtPath)
+				if err != nil {
+					rollbackCreate()
+					return nil, err
+				}
+				if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+					rollbackCreate()
+					return nil, err
+				}
+			} else {
+				if _, err := d.sshFSCreateDir(ctx, connID, "/", strings.TrimPrefix(filepath.Dir(absPath), "/"), false); err != nil {
+					rollbackCreate()
+					return nil, err
+				}
 			}
 			var args []string
 			switch {
@@ -2248,7 +2285,7 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 				createdAt, updatedAt = row.CreatedAt, row.UpdatedAt
 			}
 		}
-		dto := wsWorktreeDTO(rec, repoID, createdAt, updatedAt, wm)
+		dto := wsAttachWorktreeSSH(wsWorktreeDTO(rec, repoID, createdAt, updatedAt, wm), connID)
 		return map[string]any{
 			"worktree": dto,
 			"id":       rec.ID,
@@ -2367,6 +2404,13 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		prevRec, _ := d.worktrees.Get(id)
 		repoPath := d.wsResolveRepoPathForWorktree(ctx, ws, id, prevRec.Path)
 		branch := prevRec.Branch
+		connID := d.wsConnectionIDForPath(ctx, repoPath)
+		if connID == "" && prevRec.Path != "" {
+			connID = d.wsConnectionIDForPath(ctx, prevRec.Path)
+		}
+		if connID != "" {
+			ctx = d.withSSHTarget(ctx, connID)
+		}
 
 		rec, err := d.worktrees.RequestDelete(ctx, contracts.WorktreeDeleteRequest{
 			WorktreeID:       id,
@@ -2381,13 +2425,18 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		var branchErr error
 		if rec.Status == contracts.WorktreeDraining &&
 			rec.LivePtys == 0 && rec.LiveBrowsers == 0 && rec.StructuredSessionsLive == 0 {
+			wtExists := connID != "" || wsFileExists(rec.Path)
 			if repoPath != "" && wsIsGitRepoRoot(ctx, repoPath) && rec.Path != "" &&
 				normalizeWorktreePath(rec.Path) != normalizeWorktreePath(repoPath) &&
-				wsFileExists(rec.Path) && wsIsRegisteredGitWorktree(ctx, repoPath, rec.Path) {
-				absPath, err := filepath.Abs(rec.Path)
-				if err != nil {
-					_ = d.worktrees.FinalizeDeleteFail(ctx, id)
-					return nil, err
+				wtExists && wsIsRegisteredGitWorktree(ctx, repoPath, rec.Path) {
+				absPath := rec.Path
+				if connID == "" {
+					var err error
+					absPath, err = filepath.Abs(rec.Path)
+					if err != nil {
+						_ = d.worktrees.FinalizeDeleteFail(ctx, id)
+						return nil, err
+					}
 				}
 				args := []string{"worktree", "remove"}
 				if p.Force {
@@ -2469,7 +2518,7 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 			ws.mu.Lock()
 			wm := ws.worktreeMeta[id]
 			ws.mu.Unlock()
-			return map[string]any{"ok": true, "worktree": wsWorktreeDTO(rec, repoID, createdAt, updatedAt, wm)}, nil
+			return map[string]any{"ok": true, "worktree": wsAttachWorktreeSSH(wsWorktreeDTO(rec, repoID, createdAt, updatedAt, wm), d.wsRepoConnectionID(ctx, repoID))}, nil
 		}
 		if repoID, wtPath, ok := d.wsResolveSyntheticWorktree(ctx, id); ok {
 			ws.mu.Lock()
@@ -2619,6 +2668,13 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 		if repoID == "" && repoPath != "" {
 			repoID = d.wsFindRepoIDByPath(ctx, repoPath)
 		}
+		repoConnID := d.wsRepoConnectionID(ctx, repoID)
+		if repoConnID == "" && repoPath != "" {
+			repoConnID = d.wsConnectionIDForPath(ctx, repoPath)
+		}
+		if repoConnID != "" {
+			ctx = d.withSSHTarget(ctx, repoConnID)
+		}
 		if p.RepoPath != "" && repoID == "" {
 			out, err := wsRunGit(ctx, p.RepoPath, true, "worktree", "list", "--porcelain")
 			if err != nil {
@@ -2695,7 +2751,7 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 			if rec.Status == contracts.WorktreeDeleted {
 				continue
 			}
-			dto := wsWorktreeDTO(rec, row.RepoID, row.CreatedAt, row.UpdatedAt, wtMetas[row.ID])
+			dto := wsAttachWorktreeSSH(wsWorktreeDTO(rec, row.RepoID, row.CreatedAt, row.UpdatedAt, wtMetas[row.ID]), d.wsRepoConnectionID(ctx, row.RepoID))
 			dto["ownership"] = "orca-managed"
 			dto["selectedCheckout"] = false
 			dto["visible"] = true
@@ -2732,7 +2788,7 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 					if repoID != "" {
 						wtID = repoID + "::" + wtPath
 					}
-					detected = append(detected, wsExternalWorktreeDTO(wtID, repoID, wtPath, cur["HEAD"], branch, cur["bare"] != "", isMain, wtMetas[wtID], nowMs))
+					detected = append(detected, wsAttachWorktreeSSH(wsExternalWorktreeDTO(wtID, repoID, wtPath, cur["HEAD"], branch, cur["bare"] != "", isMain, wtMetas[wtID], nowMs), repoConnID))
 					cur = map[string]string{}
 				}
 				for _, line := range strings.Split(out, "\n") {
@@ -3299,7 +3355,8 @@ func (d *Daemon) registerWorktreeDomain(r *rpc.Router, ws *workspaceDomainState)
 // 2. git (56 methods)
 // =============================================================================
 
-func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
+func (d *Daemon) registerGitDomain(router *rpc.Router, ws *workspaceDomainState) {
+	r := sshSlotReg{r: router, d: d}
 	type wtPathParams struct {
 		WorktreePath string `json:"worktreePath"`
 		Path         string `json:"path"`
@@ -3318,6 +3375,36 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err != nil {
 			return nil, err
 		}
+		var status, branch string
+		var gen, epoch uint64
+		stale := false
+		if _, _, isSSH := sshExecFromCtx(ctx); isSSH {
+			out, gerr := wsRunGit(ctx, wtPath, true, "status", "--porcelain=v1", "-b")
+			if gerr != nil {
+				return nil, gerr
+			}
+			status = out
+			if bout, berr := wsRunGit(ctx, wtPath, true, "branch", "--show-current"); berr == nil {
+				branch = strings.TrimSpace(bout)
+			}
+			if branch == "" {
+				branch, _ = wsParseGitStatusPorcelain(status)
+			}
+			gen = 1
+			_, files := wsParseGitStatusPorcelain(status)
+			entries := wsParseGitStatusEntries(status)
+			return map[string]any{
+				"status":            status,
+				"branch":            branch,
+				"files":             files,
+				"entries":           entries,
+				"conflictOperation": "unknown",
+				"gen":               gen,
+				"catalogEpoch":      epoch,
+				"stale":             false,
+				"scheduler":         d.gitScheduler.Stats(),
+			}, nil
+		}
 		cache := d.gitCacheFor(wtPath)
 		snap, err := cache.Scan(ctx, gitcache.PriorityInteractive, gitcache.NewExecGitRunner())
 		if err != nil {
@@ -3327,9 +3414,6 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 				return nil, err
 			}
 		}
-		var status, branch string
-		var gen, epoch uint64
-		stale := false
 		if snap.Git != nil {
 			status = snap.Git.Status
 			branch = snap.Git.Branch
@@ -3423,7 +3507,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 				if err != nil {
 					return nil, err
 				}
-				mod, err = wsReadWorkingTreeFile(wtPath, gitPath)
+				mod, err = wsReadWorkingTreeFile(ctx, wtPath, gitPath)
 				if err != nil {
 					return nil, err
 				}
@@ -3438,7 +3522,7 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 						return nil, err
 					}
 				}
-				mod, err = wsReadWorkingTreeFile(wtPath, gitPath)
+				mod, err = wsReadWorkingTreeFile(ctx, wtPath, gitPath)
 				if err != nil {
 					return nil, err
 				}
@@ -3481,6 +3565,17 @@ func (d *Daemon) registerGitDomain(r *rpc.Router, ws *workspaceDomainState) {
 				return nil, err
 			}
 			return map[string]any{"diff": diff, "staged": p.Staged, "filePath": p.FilePath}, nil
+		}
+		if _, _, isSSH := sshExecFromCtx(ctx); isSSH {
+			diff, err := wsRunGit(ctx, wtPath, true, "diff")
+			if err != nil {
+				return nil, err
+			}
+			branch := ""
+			if out, berr := wsRunGit(ctx, wtPath, true, "branch", "--show-current"); berr == nil {
+				branch = strings.TrimSpace(out)
+			}
+			return map[string]any{"diff": diff, "branch": branch, "gen": uint64(1), "catalogEpoch": uint64(0), "stale": false}, nil
 		}
 		cache := d.gitCacheFor(wtPath)
 		snap, err := cache.Scan(ctx, gitcache.PriorityInteractive, gitcache.NewExecGitRunner())
@@ -4804,12 +4899,16 @@ func wsFileExists(p string) bool {
 // =============================================================================
 
 func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
-	readRel := func(ctx context.Context, root, worktreeRef, relPath, relativePath, path string) (string, string, error) {
-		resolvedRoot, err := d.wsResolveWorktreeOrDir(ctx, root, worktreeRef, "root or worktree is required")
+	readRelHost := func(ctx context.Context, root, worktreeRef, relPath, relativePath, path string) (string, string, string, error) {
+		resolvedRoot, targetID, err := d.wsResolveWorktreeHost(ctx, root, worktreeRef, "root or worktree is required")
 		if err != nil {
-			return "", "", err
+			return "", "", "", err
 		}
-		return resolvedRoot, wsFirstNonEmpty(relativePath, relPath, path), nil
+		return resolvedRoot, targetID, wsFirstNonEmpty(relativePath, relPath, path), nil
+	}
+	readRel := func(ctx context.Context, root, worktreeRef, relPath, relativePath, path string) (string, string, error) {
+		resolvedRoot, _, rel, err := readRelHost(ctx, root, worktreeRef, relPath, relativePath, path)
+		return resolvedRoot, rel, err
 	}
 	checkWriteLimit := func(n int) error {
 		if n > wsDefaultMaxWriteBytes {
@@ -4844,7 +4943,7 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
 		}
@@ -4852,6 +4951,13 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 			p.Limit = wsDefaultMaxReadBytes
 		} else if p.Limit > wsDefaultMaxWriteBytes {
 			return nil, fmt.Errorf("%w: limit %d exceeds max read size %d", contracts.ErrInvalidParams, p.Limit, wsDefaultMaxWriteBytes)
+		}
+		if targetID != "" {
+			data, st, err := d.sshFSReadFile(ctx, targetID, root, rel, p.Limit)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"content": string(data), "size": st.Size}, nil
 		}
 		data, info, err := workfs.ReadRegularFileBounded(root, rel, p.Limit)
 		if err != nil {
@@ -4874,13 +4980,16 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
 		}
 		maxBytes := p.MaxBytes
 		if maxBytes <= 0 && p.Length > 0 {
 			maxBytes = p.Length
+		}
+		if targetID != "" {
+			return d.sshFSReadChunk(ctx, targetID, root, rel, p.Offset, maxBytes)
 		}
 		chunk, err := workfs.ReadFileChunk(root, rel, p.Offset, maxBytes)
 		if err != nil {
@@ -4925,12 +5034,26 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
 		}
 		if p.MaxBytes <= 0 || p.MaxBytes > 256*1024 {
 			p.MaxBytes = 64 * 1024
+		}
+		if targetID != "" {
+			ch, err := d.sshFSReadChunk(ctx, targetID, root, rel, 0, p.MaxBytes)
+			if err != nil {
+				return nil, err
+			}
+			content, _ := ch["content"].(string)
+			return map[string]any{
+				"path":      ch["path"],
+				"content":   content,
+				"totalSize": ch["totalSize"],
+				"truncated": ch["truncated"],
+				"isBinary":  ch["isBinary"],
+			}, nil
 		}
 		chunk, err := workfs.ReadFileChunk(root, rel, 0, p.MaxBytes)
 		if err != nil {
@@ -4958,9 +5081,20 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			data, st, err := d.sshFSReadFile(ctx, targetID, root, rel, wsDefaultMaxWriteBytes)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"dataBase64": base64.StdEncoding.EncodeToString(data),
+				"size":       st.Size,
+				"mimeType":   http.DetectContentType(data),
+			}, nil
 		}
 		data, info, err := workfs.ReadRegularFileBounded(root, rel, wsDefaultMaxWriteBytes)
 		if err != nil {
@@ -4984,9 +5118,24 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			st, err := d.sshFSStat(ctx, targetID, root, rel)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"path":        st.Path,
+				"size":        st.Size,
+				"isDirectory": st.IsDirectory,
+				"isDir":       st.IsDirectory,
+				"mtime":       st.MtimeMs,
+				"mode":        st.Mode,
+				"modTime":     time.UnixMilli(st.MtimeMs).UTC().Format(time.RFC3339Nano),
+			}, nil
 		}
 		safe, err := workfs.ResolveSafePath(root, rel)
 		if err != nil {
@@ -5018,9 +5167,29 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			safe, err := sshResolveSafePath(root, rel)
+			if err != nil {
+				return nil, err
+			}
+			resolved, entries, err := d.sshBrowseDir(ctx, targetID, safe, false)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]map[string]any, 0, len(entries))
+			for _, e := range entries {
+				out = append(out, map[string]any{
+					"name":        e.Name,
+					"isDir":       e.IsDirectory,
+					"isDirectory": e.IsDirectory,
+					"isSymlink":   e.IsSymlink,
+				})
+			}
+			return map[string]any{"path": resolved, "entries": out}, nil
 		}
 		safe, err := wsResolveDir(root, rel)
 		if err != nil {
@@ -5060,15 +5229,7 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
-		if err != nil {
-			return nil, err
-		}
-		safe, err := wsResolveDir(root, rel)
-		if err != nil {
-			return nil, err
-		}
-		entries, err := os.ReadDir(safe)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
 		}
@@ -5077,28 +5238,56 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 			IsDirectory bool   `json:"isDirectory"`
 			IsSymlink   bool   `json:"isSymlink"`
 		}
-		out := make([]dirEntryDTO, 0, len(entries))
-		for _, e := range entries {
-			name := e.Name()
-			if name == "." || name == ".." {
-				continue
+		var out []dirEntryDTO
+		if targetID != "" {
+			safe, err := sshResolveSafePath(root, rel)
+			if err != nil {
+				return nil, err
 			}
-			isSymlink := e.Type()&os.ModeSymlink != 0
-			isDir := e.IsDir()
-			if !isDir && isSymlink && p.FollowSymlinks {
-				if sfi, serr := os.Stat(filepath.Join(safe, name)); serr == nil && sfi.IsDir() {
-					isDir = true
+			_, entries, err := d.sshBrowseDir(ctx, targetID, safe, false)
+			if err != nil {
+				return nil, err
+			}
+			out = make([]dirEntryDTO, 0, len(entries))
+			for _, e := range entries {
+				out = append(out, dirEntryDTO{
+					Name:        e.Name,
+					IsDirectory: e.IsDirectory,
+					IsSymlink:   e.IsSymlink,
+				})
+			}
+		} else {
+			safe, err := wsResolveDir(root, rel)
+			if err != nil {
+				return nil, err
+			}
+			entries, err := os.ReadDir(safe)
+			if err != nil {
+				return nil, err
+			}
+			out = make([]dirEntryDTO, 0, len(entries))
+			for _, e := range entries {
+				name := e.Name()
+				if name == "." || name == ".." {
+					continue
 				}
+				isSymlink := e.Type()&os.ModeSymlink != 0
+				isDir := e.IsDir()
+				if !isDir && isSymlink && p.FollowSymlinks {
+					if sfi, serr := os.Stat(filepath.Join(safe, name)); serr == nil && sfi.IsDir() {
+						isDir = true
+					}
+				}
+				out = append(out, dirEntryDTO{
+					Name:        name,
+					IsDirectory: isDir,
+					IsSymlink:   isSymlink,
+				})
 			}
-			out = append(out, dirEntryDTO{
-				Name:        name,
-				IsDirectory: isDir,
-				IsSymlink:   isSymlink,
+			sort.Slice(out, func(i, j int) bool {
+				return wsCompareDirEntry(out[i].Name, out[i].IsDirectory, out[j].Name, out[j].IsDirectory) < 0
 			})
 		}
-		sort.Slice(out, func(i, j int) bool {
-			return wsCompareDirEntry(out[i].Name, out[i].IsDirectory, out[j].Name, out[j].IsDirectory) < 0
-		})
 		// Matches upstream files.ts: bare DirEntry[] when neither after nor limit is specified.
 		if p.After == nil && p.Limit == nil {
 			return out, nil
@@ -5206,11 +5395,7 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
-		if err != nil {
-			return nil, err
-		}
-		safeRoot, err := wsResolveDir(root, "")
+		root, targetID, err := d.wsResolveWorktreeHost(ctx, p.Root, p.Worktree, "root or worktree is required")
 		if err != nil {
 			return nil, err
 		}
@@ -5227,6 +5412,13 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 			if ep != "" {
 				excludePrefixes = append(excludePrefixes, ep)
 			}
+		}
+		if targetID != "" {
+			return d.sshFSListAll(ctx, targetID, root, limit, excludePrefixes)
+		}
+		safeRoot, err := wsResolveDir(root, "")
+		if err != nil {
+			return nil, err
 		}
 		paths := make([]string, 0)
 		_ = filepath.WalkDir(safeRoot, func(path string, de fs.DirEntry, err error) error {
@@ -5273,9 +5465,12 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
+		root, targetID, err := d.wsResolveWorktreeHost(ctx, p.Root, p.Worktree, "root or worktree is required")
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			return d.sshFSListMarkdown(ctx, targetID, root)
 		}
 		safeRoot, err := wsResolveDir(root, "")
 		if err != nil {
@@ -5332,9 +5527,16 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := checkWriteLimit(len(p.Content)); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			target, err := d.sshFSWriteFile(ctx, targetID, root, rel, []byte(p.Content), false, false)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "path": target, "bytesWritten": len(p.Content)}, nil
 		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
@@ -5368,9 +5570,19 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := checkWriteLimit(len(p.Content)); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			var expSig string
+			var allowMissing, reqUTF8 bool
+			if p.DiskPrecondition != nil {
+				expSig = p.DiskPrecondition.ExpectedSignature
+				allowMissing = p.DiskPrecondition.AllowMissing
+				reqUTF8 = p.DiskPrecondition.RequireLosslessUtf8
+			}
+			return d.sshFSWriteIfUnchanged(ctx, targetID, root, rel, p.Content, p.ExpectedMtimeMs, expSig, p.DiskPrecondition != nil, allowMissing, reqUTF8)
 		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
@@ -5433,15 +5645,22 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
-		if err != nil {
-			return nil, err
-		}
-		target, err := wsResolveSafeWritePath(root, rel)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
 		}
 		raw, err := decodeBoundedBase64(wsFirstNonEmpty(p.ContentBase64, p.Base64, p.Data))
+		if err != nil {
+			return nil, err
+		}
+		if targetID != "" {
+			target, err := d.sshFSWriteFile(ctx, targetID, root, rel, raw, false, p.Append)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "path": target, "bytesWritten": len(raw)}, nil
+		}
+		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
 			return nil, err
 		}
@@ -5488,9 +5707,16 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := checkWriteLimit(len(p.Content)); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			target, err := d.sshFSWriteFile(ctx, targetID, root, rel, []byte(p.Content), true, false)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "path": target}, nil
 		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
@@ -5525,9 +5751,16 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			target, err := d.sshFSCreateDir(ctx, targetID, root, rel, false)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "path": target}, nil
 		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
@@ -5550,9 +5783,16 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			target, err := d.sshFSCreateDir(ctx, targetID, root, rel, true)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "path": target}, nil
 		}
 		target, err := wsResolveSafeWritePath(root, rel)
 		if err != nil {
@@ -5576,9 +5816,16 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			safe, err := d.sshFSDelete(ctx, targetID, root, rel, p.Recursive)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "path": safe}, nil
 		}
 		safe, err := workfs.ResolveSafePath(root, rel)
 		if err != nil {
@@ -5607,12 +5854,19 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
+		root, targetID, err := d.wsResolveWorktreeHost(ctx, p.Root, p.Worktree, "root or worktree is required")
 		if err != nil {
 			return nil, err
 		}
 		from := wsFirstNonEmpty(p.OldRelativePath, p.From)
 		to := wsFirstNonEmpty(p.NewRelativePath, p.To)
+		if targetID != "" {
+			src, dst, err := d.sshFSRename(ctx, targetID, root, from, to)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "from": src, "to": dst}, nil
+		}
 		src, err := workfs.ResolveSafePath(root, from)
 		if err != nil {
 			return nil, err
@@ -5644,12 +5898,19 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
+		root, targetID, err := d.wsResolveWorktreeHost(ctx, p.Root, p.Worktree, "root or worktree is required")
 		if err != nil {
 			return nil, err
 		}
 		from := wsFirstNonEmpty(p.SourceRelativePath, p.OldRelativePath, p.From)
 		to := wsFirstNonEmpty(p.DestinationRelativePath, p.NewRelativePath, p.To)
+		if targetID != "" {
+			src, dst, err := d.sshFSCopy(ctx, targetID, root, from, to)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"ok": true, "from": src, "to": dst}, nil
+		}
 		src, err := workfs.ResolveSafePath(root, from)
 		if err != nil {
 			return nil, err
@@ -5696,10 +5957,21 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 			return nil, err
 		}
 		root := p.Root
+		targetID := ""
 		if root == "" && p.Worktree != "" {
-			if resolved, err := d.wsResolveWorktreeOrDir(ctx, "", p.Worktree, ""); err == nil {
+			if resolved, tid, err := d.wsResolveWorktreeHost(ctx, "", p.Worktree, ""); err == nil {
 				root = resolved
+				targetID = tid
 			}
+		} else if root != "" {
+			targetID = d.wsConnectionIDForPath(ctx, root)
+		}
+		if targetID != "" {
+			exists, err := d.sshFSPathsExist(ctx, targetID, root, p.Paths)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"exists": exists}, nil
 		}
 		exists := make(map[string]bool, len(p.Paths))
 		for _, target := range p.Paths {
@@ -5726,9 +5998,16 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			st, err := d.sshFSStat(ctx, targetID, root, rel)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"opened": true, "path": st.Path, "size": st.Size, "isDir": st.IsDirectory, "headless": true}, nil
 		}
 		safe, err := workfs.ResolveSafePath(root, rel)
 		if err != nil {
@@ -5752,9 +6031,19 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, rel, err := readRel(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
+		root, targetID, rel, err := readRelHost(ctx, p.Root, p.Worktree, p.RelPath, p.RelativePath, p.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetID != "" {
+			if _, err := sshResolveSafePath(root, rel); err != nil {
+				return nil, err
+			}
+			diff, err := wsRunGit(d.withSSHTarget(ctx, targetID), root, true, "diff", "--", rel)
+			if err != nil {
+				return map[string]any{"path": rel, "diff": ""}, nil
+			}
+			return map[string]any{"path": rel, "diff": diff}, nil
 		}
 		if _, err := workfs.ResolveSafePath(root, rel); err != nil {
 			return nil, err
@@ -5784,12 +6073,23 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.Root, p.RootPath), p.Worktree, "root and query are required")
+		root, targetID, err := d.wsResolveWorktreeHost(ctx, wsFirstNonEmpty(p.Root, p.RootPath), p.Worktree, "root and query are required")
 		if err != nil {
 			return nil, err
 		}
 		if p.Query == "" {
 			return nil, fmt.Errorf("%w: root and query are required", contracts.ErrInvalidParams)
+		}
+		if targetID != "" {
+			files, total, trunc, err := d.sshFSSearchContent(ctx, targetID, root, p.Query, p.CaseSensitive, p.WholeWord, p.UseRegex, p.MaxResults)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"files":        files,
+				"totalMatches": total,
+				"truncated":    trunc,
+			}, nil
 		}
 		includes := append([]string(nil), p.IncludePatterns...)
 		if strings.TrimSpace(p.IncludePattern) != "" {
@@ -5889,11 +6189,7 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, err := d.wsResolveWorktreeOrDir(ctx, p.Root, p.Worktree, "root or worktree is required")
-		if err != nil {
-			return nil, err
-		}
-		safeRoot, err := wsResolveDir(root, "")
+		root, targetID, err := d.wsResolveWorktreeHost(ctx, p.Root, p.Worktree, "root or worktree is required")
 		if err != nil {
 			return nil, err
 		}
@@ -5903,6 +6199,49 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		}
 		if limit <= 0 || limit > wsMaxSearchResults {
 			limit = 200
+		}
+		if targetID != "" {
+			all, err := d.sshFSListAll(ctx, targetID, root, wsMaxListAllEntries, nil)
+			if err != nil {
+				return nil, err
+			}
+			q := strings.ToLower(strings.TrimSpace(p.Query))
+			files := make([]map[string]any, 0)
+			matches := make([]string, 0)
+			totalCount := 0
+			for _, slash := range all {
+				if q != "" && !strings.Contains(strings.ToLower(slash), q) {
+					continue
+				}
+				totalCount++
+				if len(files) < limit {
+					matches = append(matches, slash)
+					files = append(files, map[string]any{
+						"relativePath": slash,
+						"basename":     filepath.Base(filepath.FromSlash(slash)),
+						"kind":         wsIsBinaryFilePath(slash),
+					})
+				}
+			}
+			worktreeID := root
+			if p.Worktree != "" {
+				if resolved := d.wsResolveWorktreeID(ctx, p.Worktree); resolved != "" {
+					worktreeID = resolved
+				}
+			}
+			return map[string]any{
+				"worktree":               worktreeID,
+				"rootPath":               root,
+				"files":                  files,
+				"totalCount":             totalCount,
+				"truncated":              totalCount > limit,
+				"quickOpenSearchVersion": 1,
+				"paths":                  matches,
+			}, nil
+		}
+		safeRoot, err := wsResolveDir(root, "")
+		if err != nil {
+			return nil, err
 		}
 		_ = p.FollowSymlinks
 		_ = p.AllowLegacyIncludeIgnored
@@ -6050,11 +6389,20 @@ func (d *Daemon) registerFilesDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		root, err := d.wsResolveWorktreeOrDir(ctx, wsFirstNonEmpty(p.Root, p.Path), p.Worktree, "root is required")
+		root, targetID, err := d.wsResolveWorktreeHost(ctx, wsFirstNonEmpty(p.Root, p.Path), p.Worktree, "root is required")
 		if err != nil {
 			return nil, err
 		}
 		id := wsFirstNonEmpty(p.SubscriptionID, p.ID, wsNewID("watch"))
+		if targetID != "" {
+			return map[string]any{
+				"id":             id,
+				"subscriptionId": id,
+				"watching":       true,
+				"remote":         true,
+				"root":           root,
+			}, nil
+		}
 		worktreeLabel := wsFirstNonEmpty(p.Worktree, root)
 		emit := call.Emit
 		watchCtx, watchCancel := context.WithCancel(d.LiveContext())
@@ -6532,6 +6880,9 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 		}
 		if v, ok := meta["kind"].(string); ok && v != "" {
 			rm.Kind = v
+		}
+		if v, ok := meta["connectionId"].(string); ok && v != "" {
+			rm.ConnectionID = v
 		}
 		if v, ok := meta["worktreeBaseRef"]; ok {
 			if v == nil {
@@ -7058,7 +7409,15 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 	})
 
 	r.Register("repo.addRemote", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		ws.ensureLoaded(ctx)
 		var p struct {
+			// Upstream SSH remote-repo admission fields:
+			ConnectionID string `json:"connectionId"`
+			RemotePath   string `json:"remotePath"`
+			DisplayName  string `json:"displayName"`
+			Kind         string `json:"kind"`
+			BadgeColor   string `json:"badgeColor"`
+			// Legacy git-remote-add fields:
 			RepoPath string `json:"repoPath"`
 			Name     string `json:"name"`
 			URL      string `json:"url"`
@@ -7066,6 +7425,107 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		if strings.TrimSpace(p.ConnectionID) != "" && strings.TrimSpace(p.RemotePath) != "" {
+			connID := strings.TrimSpace(p.ConnectionID)
+			rawPath := strings.TrimSpace(p.RemotePath)
+			client, _, err := d.sshGetOrConnect(ctx, connID)
+			if err != nil {
+				return nil, err
+			}
+			// Resolve ~ and verify directory exists on remote SSH host.
+			var cdExpr string
+			switch {
+			case rawPath == "~" || rawPath == "~/":
+				cdExpr = `cd "$HOME"`
+			case strings.HasPrefix(rawPath, "~/"):
+				cdExpr = `cd "$HOME/"` + extShellQuote(strings.TrimPrefix(rawPath, "~/"))
+			default:
+				cdExpr = `cd -- ` + extShellQuote(rawPath)
+			}
+			res, err := client.Exec(ctx, cdExpr+` && pwd -P`, nil)
+			if err != nil {
+				return nil, err
+			}
+			if res.ExitCode != 0 {
+				msg := strings.TrimSpace(res.Stderr)
+				if msg == "" {
+					msg = fmt.Sprintf("directory %q does not exist on %s", rawPath, connID)
+				}
+				return nil, fmt.Errorf("%w: %s", contracts.ErrInvalidParams, msg)
+			}
+			resolvedPath := strings.TrimSpace(res.Stdout)
+			sshCtx := d.withSSHTarget(ctx, connID)
+			isGit := wsIsGitRepoRoot(sshCtx, resolvedPath)
+			kind := strings.TrimSpace(p.Kind)
+			if kind == "" {
+				if !isGit {
+					return nil, fmt.Errorf("%w: Not a valid git repository", contracts.ErrInvalidParams)
+				}
+				kind = "git"
+			}
+			defBranch := "main"
+			if kind == "git" && isGit {
+				if top, terr := wsRunGit(sshCtx, resolvedPath, true, "rev-parse", "--show-toplevel"); terr == nil && strings.TrimSpace(top) != "" {
+					resolvedPath = strings.TrimSpace(top)
+				}
+				if b, berr := wsRunGit(sshCtx, resolvedPath, true, "rev-parse", "--abbrev-ref", "HEAD"); berr == nil {
+					b = strings.TrimSpace(b)
+					if b != "" && b != "HEAD" {
+						defBranch = b
+					}
+				}
+			}
+
+			// Reuse existing repo if same connectionId + resolvedPath already added.
+			if d.store != nil {
+				if existing, lerr := d.store.ListRepos(ctx); lerr == nil {
+					for _, ex := range existing {
+						if d.wsRepoConnectionID(ctx, ex.ID) == connID && ex.Path == resolvedPath {
+							ws.mu.Lock()
+							rm := ws.repoMeta[ex.ID]
+							ws.mu.Unlock()
+							return map[string]any{"repo": wsRepoDTO(ex, rm)}, nil
+						}
+					}
+				}
+			}
+
+			baseName := filepath.Base(resolvedPath)
+			if baseName == "" || baseName == "/" {
+				baseName = connID
+			}
+			displayName := wsFirstNonEmpty(strings.TrimSpace(p.DisplayName), baseName)
+			id := wsNewID("repo")
+			meta := map[string]any{
+				"displayName":  displayName,
+				"kind":         kind,
+				"badgeColor":   wsFirstNonEmpty(strings.TrimSpace(p.BadgeColor), wsDefaultBadgeColor),
+				"connectionId": connID,
+			}
+			rec := store.RepoRecord{
+				ID:            id,
+				Name:          displayName,
+				Path:          resolvedPath,
+				DefaultBranch: defBranch,
+			}
+			dto, err := persistRepo(ctx, rec, meta)
+			if err != nil {
+				return nil, err
+			}
+			wtID := id + "::" + resolvedPath
+			if d.store != nil {
+				_ = d.store.UpsertWorktree(ctx, store.WorktreeRow{
+					ID:     wtID,
+					RepoID: id,
+					Path:   resolvedPath,
+					Branch: defBranch,
+					Status: string(contracts.WorktreeActive),
+					IsMain: true,
+				})
+			}
+			return map[string]any{"repo": dto}, nil
+		}
+
 		if p.RepoPath == "" || p.Name == "" || p.URL == "" {
 			return nil, fmt.Errorf("%w: repoPath, name, and url are required", contracts.ErrInvalidParams)
 		}
@@ -7074,6 +7534,9 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 		}
 		if err := wsRejectFlagValue("url", p.URL); err != nil {
 			return nil, err
+		}
+		if connID := d.wsConnectionIDForPath(ctx, p.RepoPath); connID != "" {
+			ctx = d.withSSHTarget(ctx, connID)
 		}
 		if _, err := d.wsRunGitMutation(ctx, p.RepoPath, "remote", "add", "--", p.Name, p.URL); err != nil {
 			return nil, err
@@ -7296,19 +7759,26 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 			return nil, err
 		}
 		repoPath := p.RepoPath
+		repoConnID := ""
 		if repoPath == "" {
 			rid := wsFirstNonEmpty(p.RepoID, p.Repo, p.ID)
 			if rid != "" && d.store != nil {
 				if rec, ok, err := d.store.GetRepo(ctx, rid); err == nil && ok {
 					repoPath = rec.Path
+					repoConnID = d.wsRepoConnectionID(ctx, rec.ID)
 				}
 			}
 			if repoPath == "" && wsIsGitRepoRoot(ctx, rid) {
 				repoPath = rid
 			}
+		} else {
+			repoConnID = d.wsConnectionIDForPath(ctx, repoPath)
 		}
 		if repoPath == "" {
 			return nil, fmt.Errorf("%w: repoPath or repo is required", contracts.ErrInvalidParams)
+		}
+		if repoConnID != "" {
+			ctx = d.withSSHTarget(ctx, repoConnID)
 		}
 		out, err := wsRunGit(ctx, repoPath, true, "for-each-ref", "--format=%(refname:short)")
 		if err != nil {

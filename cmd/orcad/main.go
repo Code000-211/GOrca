@@ -59,6 +59,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.RelayBaseURL, "relay-url", "", "optional cloud relay base URL")
 	fs.StringVar(&cfg.RelayHostID, "relay-host-id", "", "optional pinned relay host ID")
 	fs.BoolVar(&cfg.UseMemoryKeyring, "memory-keyring", false, "use in-memory keyring (headless/CI only)")
+	fs.BoolVar(&cfg.AutoImportSSHConfig, "import-ssh-config", true, "automatically seed SSH hosts from ~/.ssh/config")
 	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 	fs.BoolVar(&smokeCheck, "smoke-check", false, "probe a running orcad via orca-runtime.json and status.get")
 	fs.BoolVar(&healthCheck, "health-check", false, "alias for --smoke-check")

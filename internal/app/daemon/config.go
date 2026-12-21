@@ -64,6 +64,7 @@ type Config struct {
 	UseMemoryKeyring        bool
 	DisableCLITokenFallback bool
 	DisableLiveBrowser      bool
+	AutoImportSSHConfig     bool
 	LockOptions             daemonpkg.LockOptions
 }
 

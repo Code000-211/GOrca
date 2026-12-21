@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/ext/runtime/mcp"
 	"github.com/Code000-211/GORCA/internal/ext/runtime/plugins"
@@ -100,6 +102,9 @@ type remoteExtState struct {
 	skillUploads        map[string]*skillUploadSession
 	skillProgress       map[string]*skillInstallProgress
 	sshClients          map[string]*transport.SSHClient
+	sshConnGen          map[string]uint64
+	sshLastErr          map[string]string
+	sshDialMu           sync.Mutex
 	localPortForwards   *transport.PortForwardManager
 	sshPortForwards     map[string]*transport.PortForwardManager
 	forwardByExternalID map[string]forwardRef
@@ -129,6 +134,8 @@ func (d *Daemon) extState() *remoteExtState {
 			skillUploads:        make(map[string]*skillUploadSession),
 			skillProgress:       make(map[string]*skillInstallProgress),
 			sshClients:          make(map[string]*transport.SSHClient),
+			sshConnGen:          make(map[string]uint64),
+			sshLastErr:          make(map[string]string),
 			sshPortForwards:     make(map[string]*transport.PortForwardManager),
 			forwardByExternalID: make(map[string]forwardRef),
 			migrations:          make(map[string]*migrationStage),
@@ -231,10 +238,12 @@ func fileExistsRegular(p string) bool {
 
 func buildSSHDialOptions(host string, port int, user, identityFile, knownHostsFile string, timeout time.Duration) transport.SSHDialOptions {
 	opts := transport.SSHDialOptions{
-		Host:           host,
-		Port:           port,
-		User:           user,
-		ConnectTimeout: timeout,
+		Host:              host,
+		Port:              port,
+		User:              user,
+		ConnectTimeout:    timeout,
+		KeepAliveInterval: 30 * time.Second,
+		KeepAliveCountMax: 4,
 		Auth: transport.SSHAuthConfig{
 			AgentSocketPath: os.Getenv("SSH_AUTH_SOCK"),
 		},
@@ -260,13 +269,34 @@ func buildSSHDialOptions(host string, port int, user, identityFile, knownHostsFi
 		addIdentity(filepath.Join(home, ".ssh", "id_rsa"))
 	}
 
+	var khPath string
 	if kh := expandSSHPath(knownHostsFile); kh != "" {
+		khPath = kh
 		opts.KnownHostsFiles = []string{kh}
 	} else if home, err := os.UserHomeDir(); err == nil && home != "" {
 		defaultKH := filepath.Join(home, ".ssh", "known_hosts")
+		khPath = defaultKH
 		if fileExistsRegular(defaultKH) {
 			opts.KnownHostsFiles = []string{defaultKH}
 		}
+	}
+	// Accept first-seen host keys (matching OpenSSH StrictHostKeyChecking=accept-new)
+	// and persist them to known_hosts; mismatched/revoked keys still fail closed in
+	// transport.NewHostKeyCallback.
+	opts.AcceptUnknownKey = func(hostname string, _ net.Addr, key ssh.PublicKey) bool {
+		if khPath != "" && key != nil {
+			h := host
+			if port > 0 && port != 22 {
+				h = fmt.Sprintf("[%s]:%d", host, port)
+			}
+			line := transport.FormatKnownHostsLine([]string{h}, key) + "\n"
+			_ = os.MkdirAll(filepath.Dir(khPath), 0o700)
+			if f, err := os.OpenFile(khPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+				_, _ = f.WriteString(line)
+				_ = f.Close()
+			}
+		}
+		return true
 	}
 	return opts
 }
@@ -938,12 +968,16 @@ type skillInstallProgress struct {
 type sshTargetRecord struct {
 	ID             string   `json:"id"`
 	Label          string   `json:"label"`
+	ConfigHost     string   `json:"configHost,omitempty"`
 	Host           string   `json:"host"`
 	Port           int      `json:"port"`
 	User           string   `json:"user,omitempty"`
+	Username       string   `json:"username,omitempty"`
 	IdentityFile   string   `json:"identityFile,omitempty"`
 	KnownHostsFile string   `json:"knownHostsFile,omitempty"`
 	JumpHost       string   `json:"jumpHost,omitempty"`
+	Source         string   `json:"source,omitempty"`
+	Generation     uint64   `json:"generation,omitempty"`
 	Tags           []string `json:"tags,omitempty"`
 	CreatedAt      string   `json:"createdAt"`
 	UpdatedAt      string   `json:"updatedAt"`
@@ -4195,9 +4229,16 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 	}
 
 	r.Register("ssh.addTarget", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
-		var p sshTargetRecord
-		if err := decodeParams(params, &p); err != nil {
+		var wrapper struct {
+			Target *sshTargetRecord `json:"target"`
+			sshTargetRecord
+		}
+		if err := decodeParams(params, &wrapper); err != nil {
 			return nil, err
+		}
+		p := wrapper.sshTargetRecord
+		if wrapper.Target != nil {
+			p = *wrapper.Target
 		}
 		if strings.TrimSpace(p.Host) == "" {
 			return nil, fmt.Errorf("%w: host is required", contracts.ErrInvalidParams)
@@ -4210,6 +4251,15 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 		}
 		if p.Port <= 0 {
 			p.Port = 22
+		}
+		user := sshTargetUsername(p)
+		p.User = user
+		p.Username = user
+		if p.Source == "" {
+			p.Source = "manual"
+		}
+		if p.Generation == 0 {
+			p.Generation = 1
 		}
 		now := extNowISO()
 		p.CreatedAt = now
@@ -4227,7 +4277,12 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 		if d.hostMgr != nil {
 			d.hostMgr.SetStatus(p.ID, transport.HostStatusDisconnected, nil)
 		}
-		return map[string]any{"ok": true, "target": p, "status": targetStatus(p.ID)}, nil
+		return map[string]any{
+			"ok":              true,
+			"target":          d.sshTargetDTO(p),
+			"repoReadoptions": []any{},
+			"status":          targetStatus(p.ID),
+		}, nil
 	})
 
 	r.Register("ssh.browseDir", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4235,6 +4290,7 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			TargetID string `json:"targetId"`
 			HostID   string `json:"hostId"`
 			Path     string `json:"path"`
+			DirPath  string `json:"dirPath"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -4243,28 +4299,21 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 		if id == "" {
 			return nil, fmt.Errorf("%w: targetId is required", contracts.ErrInvalidParams)
 		}
-		if d.hostMgr == nil {
-			return nil, fmt.Errorf("%w: host manager unavailable", contracts.ErrUnavailable)
-		}
-		client, ok := d.hostMgr.Get(id)
-		if !ok || client == nil {
-			return nil, fmt.Errorf("%w: ssh target %q is not connected", contracts.ErrUnavailable, id)
-		}
-		dir := extFirstNonEmpty(p.Path, ".")
-		res, err := client.Exec(ctx, "ls -1p -- "+extShellQuote(dir), nil)
+		dir := extFirstNonEmpty(p.DirPath, p.Path, "~")
+		// Upstream web UI passes dirPath; auto-connect if needed when dirPath is used,
+		// while keeping strict requireConnected when called with legacy `path` only and disconnected.
+		requireConnected := p.DirPath == ""
+		resolvedPath, entries, err := d.sshBrowseDir(ctx, id, dir, requireConnected)
 		if err != nil {
 			return nil, err
 		}
-		lines := strings.Split(strings.TrimSpace(res.Stdout), "\n")
-		entries := make([]map[string]any, 0, len(lines))
-		for _, line := range lines {
-			if line == "" {
-				continue
-			}
-			isDir := strings.HasSuffix(line, "/")
-			entries = append(entries, map[string]any{"name": strings.TrimSuffix(line, "/"), "isDir": isDir})
-		}
-		return map[string]any{"targetId": id, "path": dir, "entries": entries}, nil
+		return map[string]any{
+			"targetId":     id,
+			"path":         resolvedPath,
+			"resolvedPath": resolvedPath,
+			"pathFlavor":   "posix",
+			"entries":      entries,
+		}, nil
 	})
 
 	r.Register("ssh.connect", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4274,81 +4323,39 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			Host           string `json:"host"`
 			Port           int    `json:"port"`
 			User           string `json:"user"`
+			Username       string `json:"username"`
 			IdentityFile   string `json:"identityFile"`
 			KnownHostsFile string `json:"knownHostsFile"`
 			TimeoutMs      int    `json:"timeoutMs"`
+			Automatic      bool   `json:"automatic"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		id := extFirstNonEmpty(p.TargetID, p.ID)
-		host := p.Host
-		port := p.Port
-		user := p.User
-		identityFile := p.IdentityFile
-		knownHosts := p.KnownHostsFile
-		if id != "" {
-			targets, err := loadExtJSON(ctx, d, extKeySSHTargets, map[string]sshTargetRecord{})
-			if err != nil {
-				return nil, err
-			}
-			if rec, ok := targets[id]; ok {
-				host = extFirstNonEmpty(host, rec.Host)
-				if port <= 0 {
-					port = rec.Port
-				}
-				user = extFirstNonEmpty(user, rec.User)
-				identityFile = extFirstNonEmpty(identityFile, rec.IdentityFile)
-				knownHosts = extFirstNonEmpty(knownHosts, rec.KnownHostsFile)
-			}
-		}
-		if host == "" {
-			return nil, fmt.Errorf("%w: targetId or host is required", contracts.ErrInvalidParams)
-		}
-		if port <= 0 {
-			port = 22
-		}
-		if id == "" {
-			id = fmt.Sprintf("%s:%d", host, port)
-		}
-		if d.hostMgr != nil {
-			d.hostMgr.SetStatus(id, transport.HostStatusConnecting, nil)
-		}
 		timeout := 10 * time.Second
 		if p.TimeoutMs > 0 {
 			timeout = time.Duration(p.TimeoutMs) * time.Millisecond
 		}
-		dialOpts := buildSSHDialOptions(host, port, user, identityFile, knownHosts, timeout)
-		client, err := transport.DialSSH(ctx, dialOpts)
+		client, _, gen, err := d.sshConnectTarget(
+			ctx,
+			id,
+			p.Host,
+			p.Port,
+			extFirstNonEmpty(p.Username, p.User),
+			p.IdentityFile,
+			p.KnownHostsFile,
+			timeout,
+		)
 		if err != nil {
-			if d.hostMgr != nil {
-				d.hostMgr.SetStatus(id, transport.HostStatusReconnectFailed, err)
-			}
 			return nil, err
 		}
-		fwdMgr := transport.NewPortForwardManager(client, transport.NewSavedForwardRegistry())
-		st.mu.Lock()
-		oldClient := st.sshClients[id]
-		oldFwd := st.sshPortForwards[id]
-		st.sshClients[id] = client
-		st.sshPortForwards[id] = fwdMgr
-		if oldFwd != nil {
-			for extID, ref := range st.forwardByExternalID {
-				if ref.mgr == oldFwd {
-					delete(st.forwardByExternalID, extID)
-				}
+		if id == "" {
+			port := p.Port
+			if port <= 0 {
+				port = 22
 			}
-		}
-		st.mu.Unlock()
-		if oldFwd != nil {
-			oldFwd.CloseAll()
-		}
-		if oldClient != nil {
-			_ = oldClient.Close()
-		}
-		gen := uint64(0)
-		if d.hostMgr != nil {
-			gen = d.hostMgr.Register(id, client)
+			id = fmt.Sprintf("%s:%d", p.Host, port)
 		}
 		probe, probeErr := client.ProbeRemoteOrcad(ctx, "", "")
 		resp := map[string]any{
@@ -4356,6 +4363,7 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			"targetId":   id,
 			"status":     targetStatus(id),
 			"generation": gen,
+			"state":      d.sshConnectionStateDTO(id),
 			"orcadProbe": probe,
 		}
 		if probeErr != nil {
@@ -4377,7 +4385,13 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			return nil, fmt.Errorf("%w: targetId is required", contracts.ErrInvalidParams)
 		}
 		closed := d.disconnectSSHTarget(st, id)
-		return map[string]any{"ok": true, "targetId": id, "closed": closed, "status": targetStatus(id)}, nil
+		return map[string]any{
+			"ok":       true,
+			"targetId": id,
+			"closed":   closed,
+			"status":   targetStatus(id),
+			"state":    d.sshConnectionStateDTO(id),
+		}, nil
 	})
 
 	r.Register("ssh.getState", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4395,11 +4409,16 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 		id := extFirstNonEmpty(p.TargetID, p.ID)
 		if id != "" {
 			rec, ok := targets[id]
+			var state any
+			if ok {
+				state = d.sshConnectionStateDTO(id)
+			}
 			return map[string]any{
 				"targetId": id,
 				"found":    ok,
 				"target":   rec,
 				"status":   targetStatus(id),
+				"state":    state,
 			}, nil
 		}
 		states := make([]map[string]any, 0, len(targets))
@@ -4409,12 +4428,10 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			if status == transport.HostStatusConnected {
 				connected++
 			}
-			states = append(states, map[string]any{
-				"targetId": tid,
-				"label":    rec.Label,
-				"host":     rec.Host,
-				"status":   status,
-			})
+			stDTO := d.sshConnectionStateDTO(tid)
+			stDTO["label"] = rec.Label
+			stDTO["host"] = rec.Host
+			states = append(states, stDTO)
 		}
 		sort.Slice(states, func(i, j int) bool { return states[i]["targetId"].(string) < states[j]["targetId"].(string) })
 		return map[string]any{"states": states, "count": len(states), "connected": connected}, nil
@@ -4426,21 +4443,8 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			return nil, err
 		}
 		out := make([]map[string]any, 0, len(targets))
-		for id, rec := range targets {
-			out = append(out, map[string]any{
-				"id":             rec.ID,
-				"label":          rec.Label,
-				"host":           rec.Host,
-				"port":           rec.Port,
-				"user":           rec.User,
-				"identityFile":   rec.IdentityFile,
-				"knownHostsFile": rec.KnownHostsFile,
-				"jumpHost":       rec.JumpHost,
-				"tags":           rec.Tags,
-				"status":         targetStatus(id),
-				"createdAt":      rec.CreatedAt,
-				"updatedAt":      rec.UpdatedAt,
-			})
+		for _, rec := range targets {
+			out = append(out, d.sshTargetDTO(rec))
 		}
 		sort.Slice(out, func(i, j int) bool { return out[i]["id"].(string) < out[j]["id"].(string) })
 		return out, nil
@@ -4468,28 +4472,15 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			return nil, err
 		}
 		summaries := make([]map[string]any, 0, len(targets))
-		for id, rec := range targets {
-			summaries = append(summaries, map[string]any{
-				"id":     rec.ID,
-				"label":  rec.Label,
-				"host":   rec.Host,
-				"port":   rec.Port,
-				"user":   rec.User,
-				"status": targetStatus(id),
-			})
+		for _, rec := range targets {
+			summaries = append(summaries, d.sshTargetSummaryDTO(rec))
 		}
 		sort.Slice(summaries, func(i, j int) bool { return summaries[i]["id"].(string) < summaries[j]["id"].(string) })
 		return map[string]any{"targets": summaries, "count": len(summaries)}, nil
 	})
 
 	r.Register("ssh.listRemovedTargetLabels", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		labels, err := loadExtJSON(ctx, d, extKeySSHRemovedLabels, []string{})
-		if err != nil {
-			return nil, err
-		}
-		if labels == nil {
-			labels = []string{}
-		}
+		labels := d.loadSSHRemovedLabelsMap(ctx)
 		return map[string]any{"labels": labels, "count": len(labels)}, nil
 	})
 
@@ -4519,10 +4510,9 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			return nil, err
 		}
 		if removedLabel != "" {
-			_, _ = updateExtJSON(ctx, d, st, extKeySSHRemovedLabels, []string{}, func(labels *[]string) error {
-				*labels = append(*labels, removedLabel)
-				return nil
-			})
+			removedMap := d.loadSSHRemovedLabelsMap(ctx)
+			removedMap[id] = removedLabel
+			_ = saveExtJSON(ctx, d, extKeySSHRemovedLabels, removedMap)
 		}
 		d.disconnectSSHTarget(st, id)
 		return map[string]any{"ok": true, "targetId": id, "removed": removed}, nil
@@ -4533,13 +4523,27 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			ID             string   `json:"id"`
 			TargetID       string   `json:"targetId"`
 			Label          *string  `json:"label"`
+			ConfigHost     *string  `json:"configHost"`
 			Host           *string  `json:"host"`
 			Port           *int     `json:"port"`
 			User           *string  `json:"user"`
+			Username       *string  `json:"username"`
 			IdentityFile   *string  `json:"identityFile"`
 			KnownHostsFile *string  `json:"knownHostsFile"`
 			JumpHost       *string  `json:"jumpHost"`
 			Tags           []string `json:"tags"`
+			Target         *struct {
+				Label          *string  `json:"label"`
+				ConfigHost     *string  `json:"configHost"`
+				Host           *string  `json:"host"`
+				Port           *int     `json:"port"`
+				User           *string  `json:"user"`
+				Username       *string  `json:"username"`
+				IdentityFile   *string  `json:"identityFile"`
+				KnownHostsFile *string  `json:"knownHostsFile"`
+				JumpHost       *string  `json:"jumpHost"`
+				Tags           []string `json:"tags"`
+			} `json:"target"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -4547,6 +4551,38 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 		id := extFirstNonEmpty(p.TargetID, p.ID)
 		if id == "" {
 			return nil, fmt.Errorf("%w: targetId is required", contracts.ErrInvalidParams)
+		}
+		if p.Target != nil {
+			if p.Target.Label != nil {
+				p.Label = p.Target.Label
+			}
+			if p.Target.ConfigHost != nil {
+				p.ConfigHost = p.Target.ConfigHost
+			}
+			if p.Target.Host != nil {
+				p.Host = p.Target.Host
+			}
+			if p.Target.Port != nil {
+				p.Port = p.Target.Port
+			}
+			if p.Target.Username != nil {
+				p.Username = p.Target.Username
+			}
+			if p.Target.User != nil {
+				p.User = p.Target.User
+			}
+			if p.Target.IdentityFile != nil {
+				p.IdentityFile = p.Target.IdentityFile
+			}
+			if p.Target.KnownHostsFile != nil {
+				p.KnownHostsFile = p.Target.KnownHostsFile
+			}
+			if p.Target.JumpHost != nil {
+				p.JumpHost = p.Target.JumpHost
+			}
+			if p.Target.Tags != nil {
+				p.Tags = p.Target.Tags
+			}
 		}
 		var updated sshTargetRecord
 		_, err := updateExtJSON(ctx, d, st, extKeySSHTargets, map[string]sshTargetRecord{}, func(m *map[string]sshTargetRecord) error {
@@ -4557,14 +4593,21 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 			if p.Label != nil {
 				rec.Label = *p.Label
 			}
+			if p.ConfigHost != nil {
+				rec.ConfigHost = *p.ConfigHost
+			}
 			if p.Host != nil && strings.TrimSpace(*p.Host) != "" {
 				rec.Host = *p.Host
 			}
 			if p.Port != nil && *p.Port > 0 {
 				rec.Port = *p.Port
 			}
-			if p.User != nil {
+			if p.Username != nil {
+				rec.Username = *p.Username
+				rec.User = *p.Username
+			} else if p.User != nil {
 				rec.User = *p.User
+				rec.Username = *p.User
 			}
 			if p.IdentityFile != nil {
 				rec.IdentityFile = *p.IdentityFile
@@ -4586,7 +4629,7 @@ func (d *Daemon) registerExtSSHFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "target": updated}, nil
+		return map[string]any{"ok": true, "target": d.sshTargetDTO(updated)}, nil
 	})
 }
 

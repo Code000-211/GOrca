@@ -669,6 +669,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	})
 	d.binaryRouter = rpc.NewBinaryMuxRouter()
 	d.registerFacades()
+	d.seedSSHTargetsFromConfig(ctx)
 
 	// 7. Start loopback agent hook server, Unix NDJSON socket (0600), optional
 	//    WebSocket + E2EE v2 listener, and atomically write orca-runtime.json (0600).
