@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/http"
 	"slices"
@@ -437,8 +438,10 @@ func (s *WSServer) handleUpgrade(w http.ResponseWriter, r *http.Request) {
 
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
+		slog.Warn("ws upgrade failed", "remote", r.RemoteAddr, "error", err)
 		return
 	}
+	slog.Info("ws connected", "remote", r.RemoteAddr, "path", r.URL.RequestURI())
 	conn.SetReadLimit(int64(s.opts.MaxFrameBytes))
 
 	connCtx, cancelConn := context.WithCancel(context.Background())
@@ -607,9 +610,11 @@ func (s *WSServer) readLoop(_ context.Context, c *wsClientConn) {
 				if closeCode == 0 {
 					closeCode = E2EEV2DowngradeCloseCode
 				}
+				slog.Warn("ws hello rejected", "connId", c.id, "closeCode", closeCode, "error", hErr, "helloPrefix", string(raw[:min(len(raw), 180)]))
 				c.closeWithCode(closeCode, hErr.Error())
 				return
 			}
+			slog.Info("ws hello accepted", "connId", c.id, "cipher", ready.Selection.Cipher)
 			readyJSON, mErr := json.Marshal(ready)
 			if mErr != nil {
 				c.closeWithCode(E2EEV2DowngradeCloseCode, "Marshal ready failed")
@@ -710,6 +715,7 @@ func (s *WSServer) enqueueDispatchRPC(c *wsClientConn, dev DeviceIdentity, caps 
 }
 
 func (s *WSServer) sendAuthErrorAndClose(c *wsClientConn, code, message string, closeCode int) {
+	slog.Warn("ws auth error", "connId", c.id, "code", code, "message", message, "closeCode", closeCode)
 	errJSON, _ := json.Marshal(map[string]any{
 		"type":    "e2ee_error",
 		"code":    code,
@@ -874,6 +880,7 @@ func (s *WSServer) handleAuthFrame(c *wsClientConn, sess *V2Session, plaintext s
 		"v":                 2,
 		"transcriptHashB64": sess.TranscriptHashB64(),
 	})
+	slog.Info("ws authenticated", "connId", c.id, "deviceId", dev.DeviceID, "scope", dev.Scope)
 	c.enqueue(wsOutboundItem{kind: wsOutboundSealedText, text: string(ack)})
 	return true
 }

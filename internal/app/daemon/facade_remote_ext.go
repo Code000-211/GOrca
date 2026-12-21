@@ -2888,7 +2888,12 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 		if recs == nil {
 			recs = []skills.SkillRecord{}
 		}
-		return map[string]any{"skills": recs, "count": len(recs)}, nil
+		return map[string]any{
+			"skills":    recs,
+			"sources":   []any{},
+			"scannedAt": time.Now().UnixMilli(),
+			"count":     len(recs),
+		}, nil
 	})
 
 	r.Register("skills.planBundledOrca", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {

@@ -3895,7 +3895,7 @@ func (d *Daemon) registerUIMethods(r *rpc.Router, st *terminalUIState) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"key": p.Key, "value": raw}, nil
+		return map[string]any{"ui": raw, "key": p.Key, "value": raw}, nil
 	})
 
 	r.Register("ui.set", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -3911,6 +3911,21 @@ func (d *Daemon) registerUIMethods(r *rpc.Router, st *terminalUIState) {
 			key = uiKeyPrefix + p.Key
 		}
 		val := p.Value
+		if len(val) == 0 && p.Key == "" && len(bytes.TrimSpace(params)) > 0 {
+			// Merge upstream flat UI patch object into stored UI state.
+			curRaw, _ := readUI(ctx, key, json.RawMessage(`{}`))
+			merged := map[string]any{}
+			_ = json.Unmarshal(curRaw, &merged)
+			patch := map[string]any{}
+			if err := json.Unmarshal(params, &patch); err == nil {
+				for k, v := range patch {
+					merged[k] = v
+				}
+				if b, err := json.Marshal(merged); err == nil {
+					val = b
+				}
+			}
+		}
 		if len(val) == 0 {
 			val = json.RawMessage(`{}`)
 		}

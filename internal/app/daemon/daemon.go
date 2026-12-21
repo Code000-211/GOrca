@@ -705,9 +705,9 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 
 	if !d.cfg.DisableWS {
-		kp, err := rpc.GenerateKeyPair()
+		kp, err := loadOrGenerateHostKeyPair(d.cfg.DataRoot)
 		if err != nil {
-			return fmt.Errorf("generate ws e2ee keypair: %w", err)
+			return fmt.Errorf("load/generate ws e2ee keypair: %w", err)
 		}
 		d.wsKeyPair = kp
 		wsOpts := rpc.WSServerOptions{
@@ -1267,8 +1267,8 @@ func (d *Daemon) loadPairedDevices(ctx context.Context) error {
 		if dev.Revoked {
 			continue
 		}
-		if dev.TokenSHA256Hex == "" {
-			return fmt.Errorf("%w: empty tokenSha256 for device %q", contracts.ErrInvalidState, dev.DeviceID)
+		if dev.TokenSHA256Hex == "" && dev.PublicKeyB64 == "" {
+			return fmt.Errorf("%w: empty tokenSha256 and publicKeyB64 for device %q", contracts.ErrInvalidState, dev.DeviceID)
 		}
 		if d.authManager != nil && d.authManager.IsPairingRevoked(dev.DeviceID) {
 			continue
@@ -1360,6 +1360,45 @@ func (d *Daemon) RegisterPairedDeviceToken(deviceID, token string, scope rpc.Cal
 		}
 	}
 	return nil
+}
+
+// loadOrGenerateHostKeyPair persists the daemon's X25519 E2EE host keypair
+// in <dataRoot>/host-e2ee-key.json (0600) so paired browsers keep their pinned
+// host key across orcad restarts.
+func loadOrGenerateHostKeyPair(dataRoot string) (rpc.KeyPair, error) {
+	if strings.TrimSpace(dataRoot) == "" {
+		return rpc.GenerateKeyPair()
+	}
+	keyPath := filepath.Join(dataRoot, "host-e2ee-key.json")
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		var saved struct {
+			SecretKeyB64 string `json:"secretKeyB64"`
+		}
+		if json.Unmarshal(raw, &saved) == nil && saved.SecretKeyB64 != "" {
+			if sec, decErr := base64.StdEncoding.DecodeString(saved.SecretKeyB64); decErr == nil && len(sec) == 32 {
+				var sk [32]byte
+				copy(sk[:], sec)
+				if pub, pubErr := rpc.PublicKeyFromSecret(sk); pubErr == nil {
+					return rpc.KeyPair{PublicKey: pub, SecretKey: sk}, nil
+				}
+			}
+		}
+	}
+	kp, err := rpc.GenerateKeyPair()
+	if err != nil {
+		return rpc.KeyPair{}, err
+	}
+	raw, err := json.Marshal(struct {
+		SecretKeyB64 string `json:"secretKeyB64"`
+		PublicKeyB64 string `json:"publicKeyB64"`
+	}{
+		SecretKeyB64: base64.StdEncoding.EncodeToString(kp.SecretKey[:]),
+		PublicKeyB64: base64.StdEncoding.EncodeToString(kp.PublicKey[:]),
+	})
+	if err == nil {
+		_ = os.WriteFile(keyPath, raw, 0o600)
+	}
+	return kp, nil
 }
 
 // RegisterPairedDeviceKey persists an Ed25519 device public key (base64, 32 bytes)

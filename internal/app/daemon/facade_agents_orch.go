@@ -3165,7 +3165,16 @@ func (d *Daemon) registerPreflightNamespace(r *rpc.Router, st *agentsOrchState) 
 		if d.agentRegistry != nil {
 			regAgents = d.agentRegistry.DetectAllCLI()
 		}
+		_, gitErr := exec.LookPath("git")
+		_, ghErr := exec.LookPath("gh")
+		_, glabErr := exec.LookPath("glab")
 		return map[string]any{
+			"git":                  map[string]any{"installed": gitErr == nil},
+			"gh":                   map[string]any{"installed": ghErr == nil, "authenticated": false},
+			"glab":                 map[string]any{"installed": glabErr == nil, "authenticated": false},
+			"bitbucket":            map[string]any{"configured": false, "authenticated": false, "account": nil},
+			"azureDevOps":          map[string]any{"configured": false, "authenticated": false, "account": nil, "baseUrl": nil, "tokenConfigured": false},
+			"gitea":                map[string]any{"configured": false, "authenticated": false, "account": nil, "baseUrl": nil, "tokenConfigured": false},
 			"health":               d.Health(),
 			"agents":               regAgents,
 			"acpDialectCount":      len(acp.AllAgentIDs()),

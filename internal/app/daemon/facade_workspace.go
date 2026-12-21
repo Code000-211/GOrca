@@ -4312,6 +4312,9 @@ func (d *Daemon) registerRepoDomain(r *rpc.Router, ws *workspaceDomainState) {
 		if err != nil {
 			return nil, err
 		}
+		if repos == nil {
+			repos = []store.RepoRecord{}
+		}
 		ws.mu.Lock()
 		sort.SliceStable(repos, func(i, j int) bool {
 			return ws.repoMeta[repos[i].ID].SortOrder < ws.repoMeta[repos[j].ID].SortOrder
@@ -5462,7 +5465,7 @@ func (d *Daemon) registerFolderWorkspaceDomain(r *rpc.Router, ws *workspaceDomai
 		}
 		ws.mu.Unlock()
 		sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
-		return map[string]any{"workspaces": list}, nil
+		return map[string]any{"folderWorkspaces": list, "workspaces": list}, nil
 	})
 
 	r.Register("folderWorkspace.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
