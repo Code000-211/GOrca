@@ -3507,17 +3507,15 @@ func isLoopbackEndpointURL(raw string) bool {
 }
 
 func (d *Daemon) resolveMobilePairingEndpoint(clientEndpoint string) (string, bool) {
-	if ep := strings.TrimSpace(clientEndpoint); ep != "" && !isLoopbackEndpointURL(ep) {
-		return ep, true
-	}
-	port := d.WSPort()
+	livePort := d.WSPort()
+	port := livePort
 	if port == 0 {
 		port = d.cfg.WSPort
 	}
 	if port <= 0 {
 		port = contracts.DefaultWebSocketPort
 	}
-	// Prefer Tailscale CGNAT (100.64.0.0/10) IPv4, then private LAN IPv4.
+	// Collect Tailscale CGNAT (100.64.0.0/10) IPv4 and private LAN IPv4.
 	var tailscaleIP, lanIP string
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, iface := range ifaces {
@@ -3547,13 +3545,28 @@ func (d *Daemon) resolveMobilePairingEndpoint(clientEndpoint string) (string, bo
 			}
 		}
 	}
+	// If the browser is on a .ts.net HTTPS origin (e.g. Tailscale Serve) AND a direct
+	// Tailscale IP TCP listener is reachable (e.g. `tailscale serve --tcp=6768`), prefer
+	// ws://<tailscaleIP>:<port> for mobile QR codes so iOS 5G / iCloud Private Relay
+	// never blocks .ts.net DNS/HTTPS resolution.
+	ep := strings.TrimSpace(clientEndpoint)
+	if livePort > 0 && tailscaleIP != "" && strings.Contains(strings.ToLower(ep), ".ts.net") {
+		addr := net.JoinHostPort(tailscaleIP, fmt.Sprintf("%d", livePort))
+		if c, err := net.DialTimeout("tcp", addr, 150*time.Millisecond); err == nil {
+			_ = c.Close()
+			return fmt.Sprintf("ws://%s:%d", tailscaleIP, livePort), true
+		}
+	}
+	if ep != "" && !isLoopbackEndpointURL(ep) {
+		return ep, true
+	}
 	if tailscaleIP != "" {
 		return fmt.Sprintf("ws://%s:%d", tailscaleIP, port), true
 	}
 	if lanIP != "" {
 		return fmt.Sprintf("ws://%s:%d", lanIP, port), true
 	}
-	if ep := strings.TrimSpace(clientEndpoint); ep != "" {
+	if ep != "" {
 		return ep, false
 	}
 	bind := d.cfg.BindHost
