@@ -1,0 +1,35 @@
+# Upstream reference clone (never commit stablyai/orca)
+upstream/
+
+# Go build & test artifacts
+bin/
+dist/
+*.test
+*.out
+coverage.*
+
+# Lean 4 build & generated oracle artifacts
+.build/
+.lake/
+*.olean
+*.ilean
+*.trace
+internal/leanoracle/zz_lean.c
+internal/leanoracle/zz_lean.go
+
+# Wails / Frontend
+frontend/dist/
+frontend/node_modules/
+node_modules/
+
+# SQLite / local runtime state
+*.db
+*.db-wal
+*.db-shm
+*.sock
+orca-runtime.json
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,298 @@
+{
+  "project": "orca-go",
+  "root": "/root/orca-go",
+  "total_tickets": 31,
+  "lean_theorems_covered": 108,
+  "lean_modules": 12,
+  "lock_order": "daemon.mu -> own.mu -> worktree.mu -> { pty.mu | gitcache.mu -> pool.mu | browser.pool.mu -> browser.page.execMu | approvals.mu | auth.mu | relay.mu | plugins.mu }",
+  "waves": [
+    {
+      "wave": 0,
+      "name": "Foundation & Differential Fuzz Oracle",
+      "parallel": false,
+      "tickets": [
+        {
+          "id": "T-00",
+          "file": "docs/tickets/T-00.md",
+          "title": "Go Repo Scaffold, Shared Interfaces & Contract-Test Generator",
+          "formality": "formal:tdd-only",
+          "blocked_by": [],
+          "owned_paths": ["go.mod", "go.sum", "Makefile", "internal/contracts/", "scripts/gen-contracts/"]
+        },
+        {
+          "id": "T-01",
+          "file": "docs/tickets/T-01.md",
+          "title": "Lean-4 Differential-Fuzzing Oracle Harness (//go:build leanoracle)",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-00"],
+          "owned_paths": ["formal/OracleExport.lean", "internal/leanoracle/", "scripts/build-lean-oracle.sh"]
+        }
+      ]
+    },
+    {
+      "wave": 1,
+      "name": "All 12 Formal-Lean Core State-Machine Engines (12x Parallel)",
+      "parallel": true,
+      "tickets": [
+        {
+          "id": "T-02",
+          "file": "docs/tickets/T-02.md",
+          "title": "Persistence Group-Commit Writer, Cutover Journal & SQLite WAL Guard",
+          "formality": "formal:lean",
+          "lean_model": "formal/PersistenceCutover.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/store/"]
+        },
+        {
+          "id": "T-03",
+          "file": "docs/tickets/T-03.md",
+          "title": "orcad Instance Lock, Clone-Machine Guard & Managed-Stop Arbitration",
+          "formality": "formal:lean",
+          "lean_model": "formal/InstanceLockStop.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/daemon/"]
+        },
+        {
+          "id": "T-04",
+          "file": "docs/tickets/T-04.md",
+          "title": "Worktree Lifecycle, Archive/Restore, Force-Draining & Startup Reconciler",
+          "formality": "formal:lean",
+          "lean_model": "formal/WorktreeLifecycle.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/workspace/worktree/"]
+        },
+        {
+          "id": "T-05",
+          "file": "docs/tickets/T-05.md",
+          "title": "Tiered GitAdmissionScheduler, Single-Flight Cache & Racy-Write Guard",
+          "formality": "formal:lean",
+          "lean_model": "formal/GitCache.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/workspace/gitcache/"]
+        },
+        {
+          "id": "T-06",
+          "file": "docs/tickets/T-06.md",
+          "title": "POSIX PTY Multiplexer, Ring-Buffer Backpressure, Incarnation Fencing & Handover",
+          "formality": "formal:lean",
+          "lean_model": "formal/PtyMultiplexer.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/pty/"]
+        },
+        {
+          "id": "T-07",
+          "file": "docs/tickets/T-07.md",
+          "title": "Option-C CDP Browser Pool, Computer-Use Leases, HumanTakeover & Partition Gate",
+          "formality": "formal:lean",
+          "lean_model": "formal/BrowserPool.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/browser/pool/"]
+        },
+        {
+          "id": "T-08",
+          "file": "docs/tickets/T-08.md",
+          "title": "Orchestration Task DAG, Circuit Breaker, Dispatch Tokens & Restart Catch-Up",
+          "formality": "formal:lean",
+          "lean_model": "formal/OrchestrationDispatch.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/agent/orchestration/"]
+        },
+        {
+          "id": "T-09",
+          "file": "docs/tickets/T-09.md",
+          "title": "Permission & Approval Hold Queues (122s Claude Hook, stillBound, personOnly)",
+          "formality": "formal:lean",
+          "lean_model": "formal/ApprovalHolds.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/agent/approvals/"]
+        },
+        {
+          "id": "T-10",
+          "file": "docs/tickets/T-10.md",
+          "title": "Single-Flight OAuth Refresh, E2EE v2 Anti-Downgrade Latch & Pairing Auth",
+          "formality": "formal:lean",
+          "lean_model": "formal/OAuthPairing.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/auth/"]
+        },
+        {
+          "id": "T-11",
+          "file": "docs/tickets/T-11.md",
+          "title": "Provider-Relay Ack Cursor & Lossless Reconnect/Replay Engine",
+          "formality": "formal:lean",
+          "lean_model": "formal/RelayAckCursor.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/remote/relay/"]
+        },
+        {
+          "id": "T-12",
+          "file": "docs/tickets/T-12.md",
+          "title": "Multi-Window Single-Owner PTY Claims, Pane-Move Fence & Held-Input Rehydration",
+          "formality": "formal:lean",
+          "lean_model": "formal/WindowOwnership.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/app/ownership/"]
+        },
+        {
+          "id": "T-13",
+          "file": "docs/tickets/T-13.md",
+          "title": "PluginSupervisor Crash-Window Backoff, WorkerSlotPool & Skills Recovery Journals",
+          "formality": "formal:lean",
+          "lean_model": "formal/PluginSupervision.lean",
+          "blocked_by": ["T-01"],
+          "owned_paths": ["internal/ext/supervision/"]
+        }
+      ]
+    },
+    {
+      "wave": 2,
+      "name": "Domain Drivers, Protocols & Connectors (Up to 13x Parallel)",
+      "parallel": true,
+      "tickets": [
+        {
+          "id": "T-14",
+          "file": "docs/tickets/T-14.md",
+          "title": "Protocol v3 Transport & RPC Router (NDJSON Socket, WS + E2EE v2, Binary Mux)",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-10", "T-11"],
+          "owned_paths": ["internal/rpc/"]
+        },
+        {
+          "id": "T-15",
+          "file": "docs/tickets/T-15.md",
+          "title": "Native FS Watcher (inotify), Ripgrep, CoW Clone (FICLONE), Space & Ports",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-04", "T-05"],
+          "owned_paths": ["internal/workspace/fs/"]
+        },
+        {
+          "id": "T-16",
+          "file": "docs/tickets/T-16.md",
+          "title": "Declarative Provider Registry (9 PTY/Hook/BYOK) & Unified Hook Listener",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-06", "T-09"],
+          "owned_paths": ["internal/agent/registry/"]
+        },
+        {
+          "id": "T-17",
+          "file": "docs/tickets/T-17.md",
+          "title": "Unified ACP Client & Dialect Table for All 22 ACP Agents",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-09"],
+          "owned_paths": ["internal/agent/acp/"]
+        },
+        {
+          "id": "T-18",
+          "file": "docs/tickets/T-18.md",
+          "title": "Structured Claude Driver (stream-json stdio, Transcripts & Subagents)",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-09"],
+          "owned_paths": ["internal/agent/claude/"]
+        },
+        {
+          "id": "T-19",
+          "file": "docs/tickets/T-19.md",
+          "title": "Structured Codex Driver (codex app-server JSONL-RPC & TOML Config)",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-09"],
+          "owned_paths": ["internal/agent/codex/"]
+        },
+        {
+          "id": "T-20",
+          "file": "docs/tickets/T-20.md",
+          "title": "Shared jsonl-rpc Peer & Structured Pi Driver (pi --mode rpc)",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-09"],
+          "owned_paths": ["internal/agent/pi/"]
+        },
+        {
+          "id": "T-21",
+          "file": "docs/tickets/T-21.md",
+          "title": "Native Chat Journal, FTS5 AI-Vault, Consolidated Usage/RateLimits & Speech",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-02", "T-10"],
+          "owned_paths": ["internal/chat/"]
+        },
+        {
+          "id": "T-22",
+          "file": "docs/tickets/T-22.md",
+          "title": "Option-C CDP Screencast Stream, Input Proxy, Companion Window & Linux AT-SPI",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-07"],
+          "owned_paths": ["internal/browser/screencast/"]
+        },
+        {
+          "id": "T-23",
+          "file": "docs/tickets/T-23.md",
+          "title": "SSH Transport, Cloud Relay Client, WSL 13B-Framed Relays & Ephemeral VM",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-10", "T-11"],
+          "owned_paths": ["internal/remote/transport/"]
+        },
+        {
+          "id": "T-24",
+          "file": "docs/tickets/T-24.md",
+          "title": "Forge & Issue-Tracker Connectors (GitHub, GitLab, Bitbucket, Gitea, Linear, Jira, Google)",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-02", "T-10"],
+          "owned_paths": ["internal/integrations/"]
+        },
+        {
+          "id": "T-25",
+          "file": "docs/tickets/T-25.md",
+          "title": "Automations/Cron Scheduler, Bot Engine & Messaging Adapters (Telegram, Lark, iMessage)",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-02", "T-08", "T-24"],
+          "owned_paths": ["internal/bots/"]
+        },
+        {
+          "id": "T-26",
+          "file": "docs/tickets/T-26.md",
+          "title": "Plugin Subprocess JSON-RPC Bridge, MCP Server Host & Skills Sync",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-13"],
+          "owned_paths": ["internal/ext/runtime/"]
+        }
+      ]
+    },
+    {
+      "wave": 3,
+      "name": "Assembly, Binaries, Wails v3 Shell & Full Parity Gate",
+      "parallel": false,
+      "tickets": [
+        {
+          "id": "T-27",
+          "file": "docs/tickets/T-27.md",
+          "title": "Assemble orcad Headless Daemon & Wire All 63 Go Service Facades",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-02","T-03","T-04","T-05","T-06","T-07","T-08","T-09","T-10","T-11","T-12","T-13","T-14","T-15","T-16","T-17","T-18","T-19","T-20","T-21","T-22","T-23","T-24","T-25","T-26"],
+          "owned_paths": ["cmd/orcad/", "internal/app/daemon/"]
+        },
+        {
+          "id": "T-28",
+          "file": "docs/tickets/T-28.md",
+          "title": "orca CLI Binary (Local NDJSON + Remote WS/E2EE v2 + All Command Groups)",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-14", "T-27"],
+          "owned_paths": ["cmd/orca/"]
+        },
+        {
+          "id": "T-29",
+          "file": "docs/tickets/T-29.md",
+          "title": "Wails v3 Desktop Shell & Thin window.api TypeScript Adapter",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-12", "T-14", "T-22"],
+          "owned_paths": ["cmd/orca-desktop/", "internal/app/shell/", "frontend/"]
+        },
+        {
+          "id": "T-30",
+          "file": "docs/tickets/T-30.md",
+          "title": "Full-Parity Contract Suite, Lean-Oracle Fuzz Gate & Performance Benchmarks",
+          "formality": "formal:tdd-only",
+          "blocked_by": ["T-27", "T-28", "T-29"],
+          "owned_paths": ["tests/parity/", "tests/bench/"]
+        }
+      ]
+    }
+  ]
+}
