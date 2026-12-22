@@ -23,3 +23,5 @@ A clean, fast **Go (`orcad`) + Wails v3** rewrite of [stablyai/orca](https://git
 ```bash
 for f in formal/*.lean; do lean "$f" && echo "OK: $(basename "$f")"; done
 ```
+## LICENSE
+GOrca is free and open source under the MIT License.
