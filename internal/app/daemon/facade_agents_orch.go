@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -5972,37 +5973,85 @@ func (s *agentsOrchState) buildAvailabilityFrame() map[string]any {
 // 8. agentSessionAttachment (7 methods)
 // ============================================================================
 
+func newAttachmentUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func attachmentImageMimeFromPath(p string) string {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".bmp":
+		return "image/bmp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".avif":
+		return "image/avif"
+	default:
+		return ""
+	}
+}
+
 func (d *Daemon) registerAgentSessionAttachmentNamespace(r *rpc.Router, st *agentsOrchState) {
+	attachmentsRoot := func() string {
+		return filepath.Join(d.cfg.DataRoot, "agent-session-attachments")
+	}
+
 	r.Register("agentSessionAttachment.uploadStart", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID    string `json:"sessionId"`
+			Item         string `json:"item"`
 			AttachmentID string `json:"attachmentId"`
 			Name         string `json:"name"`
 			MimeType     string `json:"mimeType"`
+			ByteLength   int64  `json:"byteLength"`
 			TotalBytes   int64  `json:"totalBytes"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if _, err := st.getOrLoadSession(ctx, p.SessionID); err != nil {
-			return nil, err
+		if p.SessionID != "" {
+			if _, err := st.getOrLoadSession(ctx, p.SessionID); err != nil {
+				return nil, err
+			}
+		} else if strings.TrimSpace(p.Item) == "" {
+			return nil, fmt.Errorf("%w: sessionId or item is required", contracts.ErrInvalidParams)
 		}
-		if p.TotalBytes < 0 || p.TotalBytes > aoMaxUploadBytes {
-			return nil, fmt.Errorf("%w: upload size %d exceeds limit %d", contracts.ErrInvalidParams, p.TotalBytes, aoMaxUploadBytes)
+		expectedBytes := p.ByteLength
+		if expectedBytes == 0 {
+			expectedBytes = p.TotalBytes
+		}
+		if expectedBytes < 0 || expectedBytes > aoMaxUploadBytes {
+			return nil, fmt.Errorf("%w: upload size %d exceeds limit %d", contracts.ErrInvalidParams, expectedBytes, aoMaxUploadBytes)
 		}
 		cleanName := filepath.Base(strings.TrimSpace(p.Name))
 		if cleanName == "" || cleanName == "." || cleanName == ".." {
 			return nil, fmt.Errorf("%w: invalid attachment name", contracts.ErrInvalidParams)
 		}
-		uid := st.nextID("upl")
+		uid := newAttachmentUUIDv4()
 		aid := firstNonEmpty(p.AttachmentID, st.nextID("att"))
+		mime := p.MimeType
+		if mime == "" {
+			mime = attachmentImageMimeFromPath(cleanName)
+		}
 		buf := &aoUploadBuffer{
 			UploadID:     uid,
 			SessionID:    p.SessionID,
 			AttachmentID: aid,
 			Name:         cleanName,
-			MimeType:     p.MimeType,
-			TotalBytes:   p.TotalBytes,
+			MimeType:     mime,
+			TotalBytes:   expectedBytes,
 			CreatedAt:    nowISO(),
 		}
 		st.mu.Lock()
@@ -6013,14 +6062,20 @@ func (d *Daemon) registerAgentSessionAttachmentNamespace(r *rpc.Router, st *agen
 
 	r.Register("agentSessionAttachment.uploadAppend", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			UploadID   string `json:"uploadId"`
-			DataBase64 string `json:"dataBase64"`
-			Text       string `json:"text"`
+			UploadID      string `json:"uploadId"`
+			Offset        int64  `json:"offset"`
+			ContentBase64 string `json:"contentBase64"`
+			DataBase64    string `json:"dataBase64"`
+			Text          string `json:"text"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		chunk, err := aoDecodeBytes(p.DataBase64, p.Text)
+		b64 := p.ContentBase64
+		if b64 == "" {
+			b64 = p.DataBase64
+		}
+		chunk, err := aoDecodeBytes(b64, p.Text)
 		if err != nil {
 			return nil, err
 		}
@@ -6029,6 +6084,10 @@ func (d *Daemon) registerAgentSessionAttachmentNamespace(r *rpc.Router, st *agen
 		if buf == nil {
 			st.mu.Unlock()
 			return nil, fmt.Errorf("%w: upload %q not found", contracts.ErrInvalidState, p.UploadID)
+		}
+		if p.ContentBase64 != "" && p.Offset > 0 && p.Offset != int64(len(buf.Data)) {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: attachment chunk offset %d does not match received %d", contracts.ErrInvalidParams, p.Offset, len(buf.Data))
 		}
 		if int64(len(buf.Data)+len(chunk)) > aoMaxUploadBytes {
 			st.mu.Unlock()
@@ -6054,10 +6113,35 @@ func (d *Daemon) registerAgentSessionAttachmentNamespace(r *rpc.Router, st *agen
 		if buf == nil {
 			return nil, fmt.Errorf("%w: upload %q not found", contracts.ErrInvalidState, p.UploadID)
 		}
-		if d.journal == nil {
-			return nil, contracts.ErrUnavailable
+		if buf.TotalBytes > 0 && int64(len(buf.Data)) != buf.TotalBytes {
+			return nil, fmt.Errorf("%w: attachment upload incomplete (%d of %d bytes)", contracts.ErrInvalidParams, len(buf.Data), buf.TotalBytes)
 		}
-		return d.journal.SaveAttachment(ctx, buf.SessionID, buf.AttachmentID, buf.Name, buf.MimeType, buf.Data)
+		// Persist in upstream's canonical <dataRoot>/agent-session-attachments/<uuid>/<name> layout
+		// so isCommittedAgentSessionAttachmentPath(path) and agentSessionAttachment.read({path}) work.
+		uploadDir := filepath.Join(attachmentsRoot(), buf.UploadID)
+		if err := os.MkdirAll(uploadDir, 0o700); err != nil {
+			return nil, err
+		}
+		finalPath := filepath.Join(uploadDir, buf.Name)
+		tmpPath := filepath.Join(uploadDir, ".upload.part")
+		if err := os.WriteFile(tmpPath, buf.Data, 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(tmpPath, finalPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return nil, err
+		}
+		if d.journal != nil && buf.SessionID != "" {
+			_, _ = d.journal.SaveAttachment(ctx, buf.SessionID, buf.AttachmentID, buf.Name, buf.MimeType, buf.Data)
+		}
+		return map[string]any{
+			"path":       finalPath,
+			"name":       buf.Name,
+			"byteLength": len(buf.Data),
+			"id":         buf.AttachmentID,
+			"sessionId":  buf.SessionID,
+			"mimeType":   buf.MimeType,
+		}, nil
 	})
 
 	r.Register("agentSessionAttachment.uploadAbort", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -6076,17 +6160,22 @@ func (d *Daemon) registerAgentSessionAttachmentNamespace(r *rpc.Router, st *agen
 
 	r.Register("agentSessionAttachment.uploadStream", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SessionID    string `json:"sessionId"`
-			AttachmentID string `json:"attachmentId"`
-			Name         string `json:"name"`
-			MimeType     string `json:"mimeType"`
-			DataBase64   string `json:"dataBase64"`
-			Text         string `json:"text"`
+			SessionID     string `json:"sessionId"`
+			AttachmentID  string `json:"attachmentId"`
+			Name          string `json:"name"`
+			MimeType      string `json:"mimeType"`
+			ContentBase64 string `json:"contentBase64"`
+			DataBase64    string `json:"dataBase64"`
+			Text          string `json:"text"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		data, err := aoDecodeBytes(p.DataBase64, p.Text)
+		b64 := p.ContentBase64
+		if b64 == "" {
+			b64 = p.DataBase64
+		}
+		data, err := aoDecodeBytes(b64, p.Text)
 		if err != nil {
 			return nil, err
 		}
@@ -6102,11 +6191,35 @@ func (d *Daemon) registerAgentSessionAttachmentNamespace(r *rpc.Router, st *agen
 
 	r.Register("agentSessionAttachment.read", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Path         string `json:"path"`
 			SessionID    string `json:"sessionId"`
 			AttachmentID string `json:"attachmentId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
+		}
+		// Upstream preview path: { path: "<dataRoot>/agent-session-attachments/<uuid>/<name>" }
+		if strings.TrimSpace(p.Path) != "" {
+			root := filepath.Clean(attachmentsRoot())
+			target := filepath.Clean(strings.TrimSpace(p.Path))
+			rel, err := filepath.Rel(root, target)
+			if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
+				return nil, fmt.Errorf("%w: Not an attachment image", contracts.ErrInvalidParams)
+			}
+			mime := attachmentImageMimeFromPath(target)
+			if mime == "" {
+				return nil, fmt.Errorf("%w: Not an attachment image", contracts.ErrInvalidParams)
+			}
+			data, err := os.ReadFile(target)
+			if err != nil {
+				return nil, fmt.Errorf("%w: Not an attachment image", contracts.ErrInvalidParams)
+			}
+			return map[string]any{
+				"content":  base64.StdEncoding.EncodeToString(data),
+				"isBinary": true,
+				"isImage":  true,
+				"mimeType": mime,
+			}, nil
 		}
 		if d.journal == nil {
 			return nil, contracts.ErrUnavailable

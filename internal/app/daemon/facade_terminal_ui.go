@@ -277,12 +277,16 @@ type layoutSnapshot struct {
 }
 
 type clipboardUpload struct {
-	ID        string
-	Filename  string
-	MimeType  string
-	Ext       string
-	Buf       bytes.Buffer
-	CreatedAt int64
+	ID                   string
+	Filename             string
+	MimeType             string
+	Ext                  string
+	ConnectionID         string
+	ExpectedBase64Length int
+	Chunks               []string
+	ReceivedBase64Length int
+	Buf                  bytes.Buffer
+	CreatedAt            int64
 }
 
 type notificationEntry struct {
@@ -5934,69 +5938,170 @@ func (d *Daemon) registerUIMethods(r *rpc.Router, st *terminalUIState) {
 	})
 }
 
+func detectClipboardImageExt(data []byte) string {
+	switch {
+	case len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}):
+		return "png"
+	case len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff:
+		return "jpg"
+	case len(data) >= 6 && (bytes.HasPrefix(data, []byte("GIF87a")) || bytes.HasPrefix(data, []byte("GIF89a"))):
+		return "gif"
+	case len(data) >= 12 && bytes.Equal(data[:4], []byte("RIFF")) && bytes.Equal(data[8:12], []byte("WEBP")):
+		return "webp"
+	default:
+		return "png"
+	}
+}
+
+func sanitizeShellInertClipboardName(name string) string {
+	base := filepath.Base(strings.TrimSpace(name))
+	if base == "" || base == "." || base == ".." {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(base))
+	for _, r := range base {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.TrimLeft(b.String(), ".")
+	if out == "" {
+		return ""
+	}
+	return out
+}
+
+func decodeClipboardBase64(raw string) ([]byte, error) {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return nil, fmt.Errorf("%w: empty base64 image data", contracts.ErrInvalidParams)
+	}
+	data, err := base64.StdEncoding.DecodeString(cleaned)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid base64 image data", contracts.ErrInvalidParams)
+	}
+	return data, nil
+}
+
 func (d *Daemon) registerClipboardMethods(r *rpc.Router, st *terminalUIState) {
-	writeClipboardFile := func(ext string, data []byte) (string, error) {
+	const maxClipboardBase64Chars = 24 * 1024 * 1024
+
+	writeClipboardFile := func(ctx context.Context, ext, fileName, connectionID string, data []byte) (string, error) {
 		if len(data) > maxClipboardUploadBytes {
 			return "", contracts.NewCodedError("message_too_large", "clipboard image exceeds maximum size", map[string]int{"maxBytes": maxClipboardUploadBytes}, contracts.ErrMessageTooBig)
 		}
+		resolvedExt := strings.TrimSpace(ext)
+		if resolvedExt == "" && fileName != "" {
+			if fe := strings.TrimPrefix(filepath.Ext(fileName), "."); fe != "" {
+				resolvedExt = fe
+			}
+		}
+		if resolvedExt == "" {
+			resolvedExt = detectClipboardImageExt(data)
+		}
+		resolvedExt = sanitizeUploadExt(resolvedExt, fileName, "")
+
+		safeName := sanitizeShellInertClipboardName(fileName)
+		seq := st.seq.Add(1)
+		if safeName == "" {
+			safeName = fmt.Sprintf("pasted-image-%d-%d.%s", time.Now().UnixMilli(), seq, resolvedExt)
+		}
+
+		// When pasting into an SSH host terminal (e.g. iks), upload the screenshot
+		// directly into /tmp on the remote SSH host so the remote agent/CLI can read it.
+		if connID := strings.TrimSpace(connectionID); connID != "" {
+			remoteRel := fmt.Sprintf("orca-paste-%d-%s", seq, safeName)
+			remotePath, err := d.sshFSWriteFile(ctx, connID, "/tmp", remoteRel, data, false, false)
+			if err != nil {
+				return "", err
+			}
+			return remotePath, nil
+		}
+
 		dir := filepath.Join(d.cfg.DataRoot, "clipboard")
+		if fileName != "" && sanitizeShellInertClipboardName(fileName) != "" {
+			dir = filepath.Join(dir, fmt.Sprintf("orca-paste-%d-%d", time.Now().UnixMilli(), seq))
+		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return "", err
 		}
-		name := fmt.Sprintf("img-%d.%s", st.seq.Add(1), sanitizeUploadExt(ext, "", ""))
-		full := filepath.Join(dir, name)
+		full := filepath.Join(dir, safeName)
 		if err := os.WriteFile(full, data, 0o600); err != nil {
 			return "", err
 		}
 		return full, nil
 	}
 
-	r.Register("clipboard.saveImageAsTempFile", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("clipboard.saveImageAsTempFile", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Base64   string `json:"base64"`
-			Data     string `json:"data"`
-			Ext      string `json:"ext"`
-			Filename string `json:"filename"`
-			MimeType string `json:"mimeType"`
+			ContentBase64 string `json:"contentBase64"`
+			Base64        string `json:"base64"`
+			Data          string `json:"data"`
+			ConnectionID  string `json:"connectionId"`
+			FileName      string `json:"fileName"`
+			Filename      string `json:"filename"`
+			Ext           string `json:"ext"`
+			MimeType      string `json:"mimeType"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		b64 := p.Base64
+		b64 := p.ContentBase64
+		if b64 == "" {
+			b64 = p.Base64
+		}
 		if b64 == "" {
 			b64 = p.Data
 		}
-		if b64 == "" {
-			return nil, fmt.Errorf("%w: base64 image data is required", contracts.ErrInvalidParams)
+		if len(b64) > maxClipboardBase64Chars {
+			return nil, contracts.NewCodedError("message_too_large", "Clipboard image is too large", nil, contracts.ErrMessageTooBig)
 		}
-		data, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			return nil, fmt.Errorf("%w: invalid base64 data", contracts.ErrInvalidParams)
-		}
-		ext := sanitizeUploadExt(p.Ext, p.Filename, p.MimeType)
-		full, err := writeClipboardFile(ext, data)
+		data, err := decodeClipboardBase64(b64)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "path": full, "bytes": len(data)}, nil
+		fileName := p.FileName
+		if fileName == "" {
+			fileName = p.Filename
+		}
+		ext := p.Ext
+		if ext == "" && p.MimeType != "" {
+			ext = sanitizeUploadExt("", "", p.MimeType)
+		}
+		return writeClipboardFile(ctx, ext, fileName, p.ConnectionID, data)
 	})
 
 	r.Register("clipboard.startImageUpload", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			Filename string `json:"filename"`
-			MimeType string `json:"mimeType"`
-			Ext      string `json:"ext"`
+			ExpectedBase64Length int    `json:"expectedBase64Length"`
+			ConnectionID         string `json:"connectionId"`
+			FileName             string `json:"fileName"`
+			Filename             string `json:"filename"`
+			MimeType             string `json:"mimeType"`
+			Ext                  string `json:"ext"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		if p.ExpectedBase64Length < 0 || p.ExpectedBase64Length > maxClipboardBase64Chars {
+			return nil, contracts.NewCodedError("message_too_large", "Clipboard image is too large", nil, contracts.ErrMessageTooBig)
+		}
+		fileName := p.FileName
+		if fileName == "" {
+			fileName = p.Filename
+		}
 		id := st.nextID("upload")
 		up := &clipboardUpload{
-			ID:        id,
-			Filename:  p.Filename,
-			MimeType:  p.MimeType,
-			Ext:       sanitizeUploadExt(p.Ext, p.Filename, p.MimeType),
-			CreatedAt: time.Now().UnixMilli(),
+			ID:                   id,
+			Filename:             fileName,
+			MimeType:             p.MimeType,
+			Ext:                  p.Ext,
+			ConnectionID:         p.ConnectionID,
+			ExpectedBase64Length: p.ExpectedBase64Length,
+			CreatedAt:            time.Now().UnixMilli(),
 		}
 		st.mu.Lock()
 		st.uploads[id] = up
@@ -6006,9 +6111,11 @@ func (d *Daemon) registerClipboardMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("clipboard.appendImageUploadChunk", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			UploadID string `json:"uploadId"`
-			Chunk    string `json:"chunk"`
-			Base64   string `json:"base64"`
+			UploadID      string `json:"uploadId"`
+			Offset        int    `json:"offset"`
+			ContentBase64 string `json:"contentBase64"`
+			Chunk         string `json:"chunk"`
+			Base64        string `json:"base64"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -6016,19 +6123,42 @@ func (d *Daemon) registerClipboardMethods(r *rpc.Router, st *terminalUIState) {
 		if p.UploadID == "" {
 			return nil, fmt.Errorf("%w: uploadId is required", contracts.ErrInvalidParams)
 		}
+		st.mu.Lock()
+		up, ok := st.uploads[p.UploadID]
+		if !ok {
+			st.mu.Unlock()
+			return nil, fmt.Errorf("%w: upload %q not found", contracts.ErrInvalidParams, p.UploadID)
+		}
+		// Upstream wire contract sends raw base64 slices in contentBase64 with character offset.
+		if p.ContentBase64 != "" || up.ExpectedBase64Length > 0 {
+			if p.Offset != up.ReceivedBase64Length {
+				st.mu.Unlock()
+				return nil, fmt.Errorf("%w: clipboard image chunk offset is out of order", contracts.ErrInvalidParams)
+			}
+			nextLen := up.ReceivedBase64Length + len(p.ContentBase64)
+			if nextLen > maxClipboardBase64Chars || (up.ExpectedBase64Length > 0 && nextLen > up.ExpectedBase64Length) {
+				st.mu.Unlock()
+				return nil, contracts.NewCodedError("message_too_large", "Clipboard image upload exceeded expected size", nil, contracts.ErrMessageTooBig)
+			}
+			up.Chunks = append(up.Chunks, p.ContentBase64)
+			up.ReceivedBase64Length = nextLen
+			recvLen := up.ReceivedBase64Length
+			st.mu.Unlock()
+			return map[string]any{
+				"receivedBase64Length": recvLen,
+				"ok":                   true,
+				"uploadId":             p.UploadID,
+			}, nil
+		}
+		// Legacy chunk/base64 callers.
 		b64 := p.Chunk
 		if b64 == "" {
 			b64 = p.Base64
 		}
 		chunk, err := base64.StdEncoding.DecodeString(b64)
 		if err != nil {
-			return nil, fmt.Errorf("%w: invalid base64 chunk", contracts.ErrInvalidParams)
-		}
-		st.mu.Lock()
-		up, ok := st.uploads[p.UploadID]
-		if !ok {
 			st.mu.Unlock()
-			return nil, fmt.Errorf("%w: upload %q not found", contracts.ErrInvalidParams, p.UploadID)
+			return nil, fmt.Errorf("%w: invalid base64 chunk", contracts.ErrInvalidParams)
 		}
 		if up.Buf.Len()+len(chunk) > maxClipboardUploadBytes {
 			st.mu.Unlock()
@@ -6040,7 +6170,7 @@ func (d *Daemon) registerClipboardMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"ok": true, "uploadId": p.UploadID, "bytes": total}, nil
 	})
 
-	r.Register("clipboard.commitImageUpload", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("clipboard.commitImageUpload", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			UploadID string `json:"uploadId"`
 		}
@@ -6059,12 +6189,25 @@ func (d *Daemon) registerClipboardMethods(r *rpc.Router, st *terminalUIState) {
 		if !ok {
 			return nil, fmt.Errorf("%w: upload %q not found", contracts.ErrInvalidParams, p.UploadID)
 		}
-		data := up.Buf.Bytes()
-		full, err := writeClipboardFile(up.Ext, data)
-		if err != nil {
-			return nil, err
+		var data []byte
+		if len(up.Chunks) > 0 || up.ExpectedBase64Length > 0 {
+			if up.ExpectedBase64Length > 0 && up.ReceivedBase64Length != up.ExpectedBase64Length {
+				return nil, fmt.Errorf("%w: clipboard image upload is incomplete", contracts.ErrInvalidParams)
+			}
+			joined := strings.Join(up.Chunks, "")
+			decoded, err := decodeClipboardBase64(joined)
+			if err != nil {
+				return nil, err
+			}
+			data = decoded
+		} else {
+			data = up.Buf.Bytes()
 		}
-		return map[string]any{"ok": true, "uploadId": p.UploadID, "path": full, "bytes": len(data)}, nil
+		ext := up.Ext
+		if ext == "" && up.MimeType != "" {
+			ext = sanitizeUploadExt("", "", up.MimeType)
+		}
+		return writeClipboardFile(ctx, ext, up.Filename, up.ConnectionID, data)
 	})
 
 	r.Register("clipboard.abortImageUpload", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {

@@ -1398,3 +1398,72 @@ func TestFacadeAgentsOrchMicroPiAndFullCLIDetection(t *testing.T) {
 		t.Fatalf("unexpected aider launch: %+v", tuiLaunch)
 	}
 }
+
+func TestAgentSessionAttachmentUpstreamScreenshotUploadAndRead(t *testing.T) {
+	_, r, ctx := newTestAgentsOrchDaemon(t)
+
+	// status.get advertises agent-session.attachments.v1 and agent-session.attachments.phone.v1.
+	stRes := aoCallOK(t, ctx, r, "status.get", nil)
+	capsRaw, _ := stRes["capabilities"].([]any)
+	hasAtt, hasPhoneAtt := false, false
+	for _, c := range capsRaw {
+		if c == rpc.AgentSessionAttachmentsCapability {
+			hasAtt = true
+		}
+		if c == rpc.AgentSessionPhoneAttachmentsCapability {
+			hasPhoneAtt = true
+		}
+	}
+	if !hasAtt || !hasPhoneAtt {
+		t.Fatalf("expected attachment capabilities in status.get, got hasAtt=%v hasPhoneAtt=%v", hasAtt, hasPhoneAtt)
+	}
+
+	// Create session and upload a PNG screenshot via upstream contentBase64 + byteLength wire format.
+	aoCallOK(t, ctx, r, "agentSession.create", map[string]any{"sessionId": "s-shot", "agent": "claude"})
+	pngBytes := []byte("\x89PNG\r\n\x1a\nSCREENSHOT_DATA_1234567890")
+	start := aoCallOK(t, ctx, r, "agentSessionAttachment.uploadStart", map[string]any{
+		"sessionId":  "s-shot",
+		"name":       "pasted-image.png",
+		"byteLength": len(pngBytes),
+	})
+	uid := start["uploadId"].(string)
+	chunk1 := pngBytes[:12]
+	chunk2 := pngBytes[12:]
+	aoCallOK(t, ctx, r, "agentSessionAttachment.uploadAppend", map[string]any{
+		"uploadId":      uid,
+		"offset":        0,
+		"contentBase64": base64.StdEncoding.EncodeToString(chunk1),
+	})
+	aoCallOK(t, ctx, r, "agentSessionAttachment.uploadAppend", map[string]any{
+		"uploadId":      uid,
+		"offset":        len(chunk1),
+		"contentBase64": base64.StdEncoding.EncodeToString(chunk2),
+	})
+	committed := aoCallOK(t, ctx, r, "agentSessionAttachment.uploadCommit", map[string]any{
+		"uploadId": uid,
+	})
+	savedPath, _ := committed["path"].(string)
+	if !strings.Contains(savedPath, filepath.Join("agent-session-attachments", uid, "pasted-image.png")) {
+		t.Fatalf("expected canonical agent-session-attachments/<uuid>/pasted-image.png path, got %q", savedPath)
+	}
+	if int(committed["byteLength"].(float64)) != len(pngBytes) {
+		t.Fatalf("expected byteLength=%d, got %+v", len(pngBytes), committed)
+	}
+
+	// Upstream preview read by { path } returns { content, isBinary, isImage, mimeType }.
+	preview := aoCallOK(t, ctx, r, "agentSessionAttachment.read", map[string]any{
+		"path": savedPath,
+	})
+	if preview["isBinary"] != true || preview["isImage"] != true || preview["mimeType"] != "image/png" {
+		t.Fatalf("unexpected image preview response: %+v", preview)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(preview["content"].(string))
+	if err != nil || string(decoded) != string(pngBytes) {
+		t.Fatalf("unexpected preview bytes: err=%v got=%q", err, string(decoded))
+	}
+
+	// Traversal outside agent-session-attachments must fail closed.
+	aoCallErrCode(t, ctx, r, "agentSessionAttachment.read", map[string]any{
+		"path": "/etc/passwd",
+	})
+}

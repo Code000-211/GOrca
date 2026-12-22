@@ -394,35 +394,44 @@ func TestFacadeTerminalUIWindowLayoutTabsSidebarSettingsClipboardAndEvents(t *te
 	callFacadeOK(t, ctx, r, "settings.mutateNativeChatSessionOptions", map[string]any{"streaming": true})
 	callFacadeOK(t, ctx, r, "settings.updatePRBotAuthorOverride", map[string]any{"override": "orca-bot"})
 
-	// Clipboard chunked upload & direct save.
-	imgBytes := []byte("fake-png-bytes")
+	// Clipboard chunked upload & direct save (matching upstream string path return).
+	imgBytes := []byte("\x89PNG\r\n\x1a\nfake-png-bytes")
 	b64 := base64.StdEncoding.EncodeToString(imgBytes)
-	var saved struct {
-		Path  string `json:"path"`
-		Bytes int    `json:"bytes"`
+	var savedPath string
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "clipboard.saveImageAsTempFile", map[string]any{"contentBase64": b64}), &savedPath); err != nil {
+		t.Fatalf("expected string path from clipboard.saveImageAsTempFile: %v", err)
 	}
-	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "clipboard.saveImageAsTempFile", map[string]any{"base64": b64, "ext": "png"}), &saved)
-	if saved.Bytes != len(imgBytes) {
-		t.Fatalf("expected %d bytes saved, got %d", len(imgBytes), saved.Bytes)
-	}
-	if _, err := os.Stat(saved.Path); err != nil {
-		t.Fatalf("expected clipboard file to exist at %s: %v", saved.Path, err)
+	gotBytes, err := os.ReadFile(savedPath)
+	if err != nil || string(gotBytes) != string(imgBytes) {
+		t.Fatalf("expected clipboard file at %s with %d bytes, got err=%v len=%d", savedPath, len(imgBytes), err, len(gotBytes))
 	}
 	var upStart struct {
 		UploadID string `json:"uploadId"`
 	}
-	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "clipboard.startImageUpload", map[string]any{"filename": "shot.png"}), &upStart)
-	callFacadeOK(t, ctx, r, "clipboard.appendImageUploadChunk", map[string]any{"uploadId": upStart.UploadID, "chunk": base64.StdEncoding.EncodeToString([]byte("abc"))})
-	callFacadeOK(t, ctx, r, "clipboard.appendImageUploadChunk", map[string]any{"uploadId": upStart.UploadID, "chunk": base64.StdEncoding.EncodeToString([]byte("def"))})
-	var committed struct {
-		Path  string `json:"path"`
-		Bytes int    `json:"bytes"`
+	fullB64 := base64.StdEncoding.EncodeToString([]byte("abcdef123456"))
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "clipboard.startImageUpload", map[string]any{
+		"expectedBase64Length": len(fullB64),
+		"fileName":             "shot.png",
+	}), &upStart)
+	callFacadeOK(t, ctx, r, "clipboard.appendImageUploadChunk", map[string]any{
+		"uploadId":      upStart.UploadID,
+		"offset":        0,
+		"contentBase64": fullB64[:5],
+	})
+	callFacadeOK(t, ctx, r, "clipboard.appendImageUploadChunk", map[string]any{
+		"uploadId":      upStart.UploadID,
+		"offset":        5,
+		"contentBase64": fullB64[5:],
+	})
+	var committedPath string
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "clipboard.commitImageUpload", map[string]any{"uploadId": upStart.UploadID}), &committedPath); err != nil {
+		t.Fatalf("expected string path from clipboard.commitImageUpload: %v", err)
 	}
-	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "clipboard.commitImageUpload", map[string]any{"uploadId": upStart.UploadID}), &committed)
-	if committed.Bytes != 6 {
-		t.Fatalf("expected 6 committed bytes, got %d", committed.Bytes)
+	committedBytes, err := os.ReadFile(committedPath)
+	if err != nil || string(committedBytes) != "abcdef123456" {
+		t.Fatalf("expected committed clipboard bytes 'abcdef123456' at %s, got err=%v data=%q", committedPath, err, string(committedBytes))
 	}
-	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "clipboard.startImageUpload", map[string]any{"filename": "drop.png"}), &upStart)
+	_ = json.Unmarshal(callFacadeOK(t, ctx, r, "clipboard.startImageUpload", map[string]any{"fileName": "drop.png"}), &upStart)
 	callFacadeOK(t, ctx, r, "clipboard.abortImageUpload", map[string]any{"uploadId": upStart.UploadID})
 
 	// Notifications, desktop, diagnostics, stats.

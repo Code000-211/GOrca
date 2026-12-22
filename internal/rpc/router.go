@@ -137,6 +137,8 @@ const (
 	AgentSessionRenameCapability           = "agent-session.structured.rename.v1"
 	AgentSessionRegenerateNameCapability   = "agent-session.structured.regenerate-name.v1"
 	AgentSessionDeleteCapability           = "agentSession.delete.v1"
+	AgentSessionAttachmentsCapability      = "agent-session.attachments.v1"
+	AgentSessionPhoneAttachmentsCapability = "agent-session.attachments.phone.v1"
 
 	MethodCallInParts     = "rpc.callInParts"
 	MethodReadStagedReply = "rpc.readStagedReply"
@@ -218,6 +220,8 @@ var DefaultServerCapabilities = []string{
 	AgentSessionRenameCapability,
 	AgentSessionRegenerateNameCapability,
 	AgentSessionDeleteCapability,
+	AgentSessionAttachmentsCapability,
+	AgentSessionPhoneAttachmentsCapability,
 	AutomationListHostScopeCapability,
 	AutomationOwnerFencingCapability,
 	AutomationCreateIdempotencyCapability,
