@@ -2070,3 +2070,129 @@ func TestFacadeTerminalUIInspectProcessAndListExcludesClosedTabs(t *testing.T) {
 		}
 	}
 }
+
+func TestFacadeTerminalUISplitAndTwoTerminalInputRouting(t *testing.T) {
+	d, ctx := startTestDaemonWithTerminalUI(t)
+	r := d.router
+
+	// 1. Create initial terminal tab in worktree wt-split.
+	var created struct {
+		Tab struct {
+			ID     string `json:"id"`
+			LeafID string `json:"leafId"`
+		} `json:"tab"`
+		Terminal struct {
+			Handle string `json:"handle"`
+		} `json:"terminal"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.createTerminal", map[string]any{
+		"worktreeId": "wt-split",
+		"cwd":        t.TempDir(),
+		"inMemory":   true,
+	}), &created); err != nil {
+		t.Fatalf("unmarshal createTerminal: %v", err)
+	}
+	term1 := created.Terminal.Handle
+	tabID := created.Tab.ID
+	leaf1 := created.Tab.LeafID
+	if term1 == "" || tabID == "" || leaf1 == "" {
+		t.Fatalf("expected handle, tabId, leafId, got %+v", created)
+	}
+
+	// 2. Split via upstream { terminal, direction: "vertical" } contract.
+	var splitRes struct {
+		Split struct {
+			Handle        string `json:"handle"`
+			TabID         string `json:"tabId"`
+			PaneRuntimeID int    `json:"paneRuntimeId"`
+			LeafID        string `json:"leafId"`
+		} `json:"split"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.split", map[string]any{
+		"terminal":  term1,
+		"direction": "vertical",
+	}), &splitRes); err != nil {
+		t.Fatalf("unmarshal terminal.split: %v", err)
+	}
+	term2 := splitRes.Split.Handle
+	leaf2 := splitRes.Split.LeafID
+	if term2 == "" || term2 == term1 || splitRes.Split.TabID != tabID || leaf2 == "" || leaf2 == leaf1 {
+		t.Fatalf("unexpected split response: %+v", splitRes)
+	}
+
+	// 3. session.tabs.list must project BOTH leaves sharing parentTabId & split parentLayout.
+	var snap struct {
+		Tabs []struct {
+			ID           string         `json:"id"`
+			ParentTabID  string         `json:"parentTabId"`
+			LeafID       string         `json:"leafId"`
+			PtyID        string         `json:"ptyId"`
+			Terminal     string         `json:"terminal"`
+			ParentLayout map[string]any `json:"parentLayout"`
+		} `json:"tabs"`
+		TabGroups []struct {
+			TabOrder []string `json:"tabOrder"`
+		} `json:"tabGroups"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.list", map[string]any{"worktreeId": "wt-split"}), &snap); err != nil {
+		t.Fatalf("unmarshal session.tabs.list: %v", err)
+	}
+	if len(snap.Tabs) != 2 {
+		t.Fatalf("expected 2 projected terminal leaves for split tab, got %d: %+v", len(snap.Tabs), snap.Tabs)
+	}
+	if len(snap.TabGroups) != 1 || len(snap.TabGroups[0].TabOrder) != 1 || snap.TabGroups[0].TabOrder[0] != tabID {
+		t.Fatalf("expected single parent tab in tabOrder, got %+v", snap.TabGroups)
+	}
+	seenPtys := map[string]bool{}
+	for _, tb := range snap.Tabs {
+		if tb.ParentTabID != tabID {
+			t.Fatalf("expected parentTabId=%s, got %+v", tabID, tb)
+		}
+		seenPtys[tb.Terminal] = true
+		root, _ := tb.ParentLayout["root"].(map[string]any)
+		if root["type"] != "split" {
+			t.Fatalf("expected split root in parentLayout, got %+v", tb.ParentLayout)
+		}
+	}
+	if !seenPtys[term1] || !seenPtys[term2] {
+		t.Fatalf("expected both %s and %s in projected tabs, got %+v", term1, term2, seenPtys)
+	}
+
+	// 4. terminal.send using upstream { terminal, text, enter } targets each terminal independently.
+	var sendRes struct {
+		Send struct {
+			Handle       string `json:"handle"`
+			Accepted     bool   `json:"accepted"`
+			BytesWritten int    `json:"bytesWritten"`
+		} `json:"send"`
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.send", map[string]any{
+		"terminal": term1,
+		"text":     "FIRST_INPUT",
+		"enter":    true,
+	}), &sendRes); err != nil {
+		t.Fatalf("unmarshal terminal.send term1: %v", err)
+	}
+	if !sendRes.Send.Accepted || sendRes.Send.Handle != term1 || sendRes.Send.BytesWritten != len("FIRST_INPUT\r") {
+		t.Fatalf("unexpected terminal.send term1 result: %+v", sendRes)
+	}
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "terminal.send", map[string]any{
+		"terminal": term2,
+		"text":     "SECOND_INPUT",
+		"enter":    true,
+	}), &sendRes); err != nil {
+		t.Fatalf("unmarshal terminal.send term2: %v", err)
+	}
+	if !sendRes.Send.Accepted || sendRes.Send.Handle != term2 || sendRes.Send.BytesWritten != len("SECOND_INPUT\r") {
+		t.Fatalf("unexpected terminal.send term2 result: %+v", sendRes)
+	}
+
+	// 5. Closing the second split pane collapses the tab cleanly back to term1.
+	callFacadeOK(t, ctx, r, "terminal.close", map[string]any{"terminal": term2})
+	if err := json.Unmarshal(callFacadeOK(t, ctx, r, "session.tabs.list", map[string]any{"worktreeId": "wt-split"}), &snap); err != nil {
+		t.Fatalf("unmarshal session.tabs.list after close: %v", err)
+	}
+	if len(snap.Tabs) != 1 || snap.Tabs[0].Terminal != term1 {
+		t.Fatalf("expected single surviving leaf %s after closing split pane %s, got %+v", term1, term2, snap.Tabs)
+	}
+}

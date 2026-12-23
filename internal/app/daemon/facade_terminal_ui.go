@@ -1723,26 +1723,73 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
 			ID            string `json:"id"`
+			Terminal      string `json:"terminal"`
+			Handle        string `json:"handle"`
+			PtyID         string `json:"ptyId"`
 			PaneID        string `json:"paneId"`
 			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
 			Data          string `json:"data"`
 			Text          string `json:"text"`
+			Enter         any    `json:"enter"`
+			Interrupt     any    `json:"interrupt"`
+			ClaimViewport bool   `json:"claimViewport"`
+			Client        *struct {
+				ID   string `json:"id"`
+				Type string `json:"type"`
+			} `json:"client"`
+			Viewport *struct {
+				Cols uint16 `json:"cols"`
+				Rows uint16 `json:"rows"`
+			} `json:"viewport"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID, p.Terminal, p.Handle, p.PtyID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
+		}
+		if p.Viewport != nil && p.Viewport.Cols > 0 && p.Viewport.Rows > 0 {
+			clientID := "default-client"
+			if p.Client != nil && strings.TrimSpace(p.Client.ID) != "" {
+				clientID = strings.TrimSpace(p.Client.ID)
+			}
+			if p.ClaimViewport {
+				_ = d.ptyMux.ClaimFocus(sid, inc, clientID, contracts.PtyRoleInteractive)
+			}
+			if rErr := d.ptyMux.Resize(sid, inc, clientID, p.Viewport.Cols, p.Viewport.Rows); rErr == nil {
+				d.updateTerminalDims(sid, p.Viewport.Cols, p.Viewport.Rows)
+			}
 		}
 		payload := p.Data
 		if payload == "" {
 			payload = p.Text
 		}
+		isTruthy := func(v any) bool {
+			switch x := v.(type) {
+			case bool:
+				return x
+			case float64:
+				return x != 0
+			case string:
+				lx := strings.ToLower(strings.TrimSpace(x))
+				return lx == "true" || lx == "1" || lx == "yes"
+			default:
+				return false
+			}
+		}
+		if isTruthy(p.Interrupt) {
+			payload += "\x03"
+		}
+		if isTruthy(p.Enter) {
+			payload += "\r"
+		}
 		data := []byte(payload)
-		if err := d.ptyMux.Write(sid, inc, data); err != nil {
-			return nil, err
+		if len(data) > 0 {
+			if err := d.ptyMux.Write(sid, inc, data); err != nil {
+				return nil, err
+			}
 		}
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
@@ -1756,7 +1803,18 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if sess, ok := d.ptyMux.Session(sid); ok {
 			headSeq = sess.HeadSeq()
 		}
-		return map[string]any{"ok": true, "sessionId": sid, "incarnationId": inc, "bytes": len(data), "headSeq": headSeq}, nil
+		return map[string]any{
+			"send": map[string]any{
+				"handle":       sid,
+				"accepted":     true,
+				"bytesWritten": len(data),
+			},
+			"ok":            true,
+			"sessionId":     sid,
+			"incarnationId": inc,
+			"bytes":         len(data),
+			"headSeq":       headSeq,
+		}, nil
 	})
 
 	r.Register("terminal.read", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -1898,6 +1956,9 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
 			ID            string `json:"id"`
+			Terminal      string `json:"terminal"`
+			Handle        string `json:"handle"`
+			PtyID         string `json:"ptyId"`
 			PaneID        string `json:"paneId"`
 			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
@@ -1907,7 +1968,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID, p.Terminal, p.Handle, p.PtyID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -1996,6 +2057,9 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
 			ID            string `json:"id"`
+			Terminal      string `json:"terminal"`
+			Handle        string `json:"handle"`
+			PtyID         string `json:"ptyId"`
 			PaneID        string `json:"paneId"`
 			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
@@ -2003,7 +2067,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID, p.Terminal, p.Handle, p.PtyID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -2048,6 +2112,9 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
 			ID            string `json:"id"`
+			Terminal      string `json:"terminal"`
+			Handle        string `json:"handle"`
+			PtyID         string `json:"ptyId"`
 			PaneID        string `json:"paneId"`
 			PaneKey       string `json:"paneKey"`
 			IncarnationID uint64 `json:"incarnationId"`
@@ -2055,7 +2122,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID), p.PaneID, p.PaneKey, "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID, p.Terminal, p.Handle, p.PtyID), p.PaneID, p.PaneKey, "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -2067,23 +2134,73 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		d.ptyIDsMu.Unlock()
 
 		winChanged := false
+		tabsChanged := false
 		st.mu.Lock()
 		if m, ok := st.terminals[sid]; ok {
 			if m.WindowID != "" {
 				st.removePtyFromWindowLocked(m.WindowID, sid)
 				winChanged = true
 			}
+			closedTabID := m.TabID
+			closedLeafID := firstNonEmptyTUI(m.LeafID, m.PaneID)
 			st.removeTermFromTabLocked(m.TabID, sid)
 			delete(st.paneToTerm, m.PaneID)
 			delete(st.paneToTerm, m.PaneKey)
+			if closedTabID != "" && closedLeafID != "" {
+				delete(st.paneToTerm, closedTabID+":"+closedLeafID)
+			}
 			m.Exited = true
+			m.Severed = true
 			m.UpdatedAt = time.Now().UnixMilli()
+
+			// Collapse closed pane out of a multi-pane split tab if present.
+			if closedTabID != "" {
+				if tab, exists := st.tabs[closedTabID]; exists && len(tab.PaneIDs) > 1 && closedLeafID != "" {
+					var layoutObj map[string]any
+					if len(tab.PaneLayout) > 0 {
+						_ = json.Unmarshal(tab.PaneLayout, &layoutObj)
+					}
+					if rootMap, ok := layoutObj["root"].(map[string]any); ok {
+						if collapsed, removed := removeLeafFromSplitTree(rootMap, closedLeafID); removed && collapsed != nil {
+							layoutObj["root"] = collapsed
+							if ptyMap, ok := layoutObj["ptyIdsByLeafId"].(map[string]any); ok {
+								delete(ptyMap, closedLeafID)
+							}
+							if titleMap, ok := layoutObj["titlesByLeafId"].(map[string]any); ok {
+								delete(titleMap, closedLeafID)
+							}
+							if rawRoot, merr := json.Marshal(collapsed); merr == nil {
+								remaining := extractPaneLayoutLeafIDs(rawRoot)
+								tab.PaneIDs = remaining
+								if len(remaining) > 0 && (tab.LeafID == closedLeafID || !sliceContainsString(remaining, tab.LeafID)) {
+									tab.LeafID = remaining[0]
+									layoutObj["activeLeafId"] = remaining[0]
+									if nextSID := st.paneToTerm[tab.ID+":"+remaining[0]]; nextSID != "" {
+										tab.SessionID = nextSID
+									} else if nextSID := st.paneToTerm[remaining[0]]; nextSID != "" {
+										tab.SessionID = nextSID
+									}
+								}
+							}
+							if rawLayout, merr := json.Marshal(layoutObj); merr == nil {
+								tab.PaneLayout = rawLayout
+							}
+							tab.UpdatedAt = time.Now().UnixMilli()
+							st.bumpWorktreeSnapshotLocked(tab.WorktreeID)
+							tabsChanged = true
+						}
+					}
+				}
+			}
 		}
 		if st.activeTerm == sid {
 			st.activeTerm = ""
 		}
 		st.mu.Unlock()
 		d.deleteTerminalMeta(ctx, sid)
+		if tabsChanged {
+			d.persistTabs(ctx, st)
+		}
 		if winChanged {
 			d.persistWindows(ctx, st)
 		}
@@ -2160,34 +2277,79 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("terminal.split", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SessionID string `json:"sessionId"`
-			ID        string `json:"id"`
-			Direction string `json:"direction"`
-			NewID     string `json:"newSessionId"`
-			TabID     string `json:"tabId"`
-			PaneID    string `json:"paneId"`
-			Cols      uint16 `json:"cols"`
-			Rows      uint16 `json:"rows"`
-			Cwd       string `json:"cwd"`
-			InMemory  *bool  `json:"inMemory"`
+			SessionID   string          `json:"sessionId"`
+			ID          string          `json:"id"`
+			Terminal    string          `json:"terminal"`
+			Handle      string          `json:"handle"`
+			PtyID       string          `json:"ptyId"`
+			Direction   string          `json:"direction"`
+			NewID       string          `json:"newSessionId"`
+			TabID       string          `json:"tabId"`
+			PaneID      string          `json:"paneId"`
+			NewLeafID   string          `json:"newLeafId"`
+			Command     string          `json:"command"`
+			Env         json.RawMessage `json:"env"`
+			KeepOpen    bool            `json:"keepOpen"`
+			Cols        uint16          `json:"cols"`
+			Rows        uint16          `json:"rows"`
+			Cwd         string          `json:"cwd"`
+			InMemory    *bool           `json:"inMemory"`
+			InitialSize *struct {
+				Cols uint16 `json:"cols"`
+				Rows uint16 `json:"rows"`
+			} `json:"initialSize"`
+			InheritCwd *struct {
+				Fallback string `json:"fallback"`
+			} `json:"inheritCwd"`
+			Pane *struct {
+				WorktreeID string `json:"worktreeId"`
+				TabID      string `json:"tabId"`
+				LeafID     string `json:"leafId"`
+			} `json:"pane"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		envList, err := parseEnvParam(p.Env)
+		if err != nil {
+			return nil, err
+		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		dir := strings.ToLower(strings.TrimSpace(p.Direction))
-		if dir == "" {
+		if dir != "vertical" && dir != "horizontal" {
 			dir = "horizontal"
 		}
-		parentSID := firstNonEmptyTUI(p.SessionID, p.ID)
-		var worktreeID, tabID, winID, cwd string
+		parentSID := firstNonEmptyTUI(p.SessionID, p.ID, p.Terminal, p.Handle, p.PtyID)
+		var worktreeID, tabID, sourceLeafID, winID, cwd string
 		var parentInMem bool
 		st.mu.RLock()
+		if parentSID == "" && p.Pane != nil {
+			tabID = p.Pane.TabID
+			sourceLeafID = p.Pane.LeafID
+			worktreeID = wsStripIDPrefix(p.Pane.WorktreeID)
+			if sid, ok := st.paneToTerm[tabID+":"+sourceLeafID]; ok {
+				parentSID = sid
+			} else if sid, ok := st.paneToTerm[sourceLeafID]; ok {
+				parentSID = sid
+			} else if t, ok := st.tabs[tabID]; ok && t.SessionID != "" {
+				parentSID = t.SessionID
+			}
+		}
 		if parent, ok := st.terminals[parentSID]; ok {
-			worktreeID = parent.WorktreeID
-			tabID = parent.TabID
+			worktreeID = firstNonEmptyTUI(worktreeID, parent.WorktreeID)
+			tabID = firstNonEmptyTUI(tabID, parent.TabID)
+			sourceLeafID = firstNonEmptyTUI(sourceLeafID, parent.LeafID, parent.PaneID)
 			winID = parent.WindowID
 			cwd = parent.Cwd
 			parentInMem = parent.inMemory
+		}
+		if tabID != "" {
+			if t, ok := st.tabs[tabID]; ok {
+				worktreeID = firstNonEmptyTUI(worktreeID, t.WorktreeID)
+				if sourceLeafID == "" {
+					sourceLeafID = firstNonEmptyTUI(t.LeafID, "leaf-"+t.ID)
+				}
+			}
 		}
 		st.mu.RUnlock()
 		if p.TabID != "" {
@@ -2196,27 +2358,145 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if p.Cwd != "" {
 			cwd = p.Cwd
 		}
+		if cwd == "" && p.InheritCwd != nil && p.InheritCwd.Fallback != "" {
+			cwd = p.InheritCwd.Fallback
+		}
+		if cwd == "" && worktreeID != "" {
+			cwd = d.resolveSessionWorktreeCwd(ctx, worktreeID, "")
+		}
+		cols, rows := p.Cols, p.Rows
+		if p.InitialSize != nil {
+			if cols == 0 {
+				cols = p.InitialSize.Cols
+			}
+			if rows == 0 {
+				rows = p.InitialSize.Rows
+			}
+		}
 		inMem := parentInMem
 		if p.InMemory != nil {
 			inMem = *p.InMemory
+		}
+		newLeafID := firstNonEmptyTUI(strings.TrimSpace(p.NewLeafID), strings.TrimSpace(p.PaneID))
+		if newLeafID == "" {
+			newLeafID = st.nextID("leaf")
+		}
+		paneKey := newLeafID
+		if tabID != "" {
+			paneKey = tabID + ":" + newLeafID
 		}
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
 			SessionID:  p.NewID,
 			WorktreeID: worktreeID,
 			TabID:      tabID,
-			PaneID:     p.PaneID,
+			PaneID:     newLeafID,
+			PaneKey:    paneKey,
+			LeafID:     newLeafID,
 			WindowID:   winID,
 			ParentID:   parentSID,
 			SplitDir:   dir,
+			Command:    p.Command,
+			Env:        envList,
+			KeepOpen:   p.KeepOpen,
 			Cwd:        cwd,
-			Cols:       p.Cols,
-			Rows:       p.Rows,
+			Cols:       cols,
+			Rows:       rows,
 			InMemory:   inMem,
 		})
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"terminal": snap, "direction": dir, "parentSessionId": parentSID}, nil
+
+		// Update the parent tab's PaneLayout tree so the split pane is immediately
+		// materialized in session.tabs snapshots for all connected web/mobile clients.
+		tabsUpdated := false
+		st.mu.Lock()
+		if tabID != "" {
+			if tab, ok := st.tabs[tabID]; ok {
+				if sourceLeafID == "" {
+					sourceLeafID = firstNonEmptyTUI(tab.LeafID, "leaf-"+tab.ID)
+				}
+				// Ensure the source leaf is also mapped in paneToTerm for buildParentLayoutLocked.
+				if parentSID != "" {
+					st.paneToTerm[tab.ID+":"+sourceLeafID] = parentSID
+					st.paneToTerm[sourceLeafID] = parentSID
+				}
+				st.paneToTerm[tab.ID+":"+newLeafID] = snap.SessionID
+				st.paneToTerm[newLeafID] = snap.SessionID
+
+				layoutObj := map[string]any{}
+				if len(tab.PaneLayout) > 0 {
+					_ = json.Unmarshal(tab.PaneLayout, &layoutObj)
+				}
+				var rootMap map[string]any
+				if existingRoot, ok := layoutObj["root"].(map[string]any); ok && existingRoot != nil {
+					rootMap = existingRoot
+				} else {
+					rootMap = map[string]any{"type": "leaf", "leafId": sourceLeafID}
+				}
+				newRoot, replaced := splitLeafInLayoutTree(rootMap, sourceLeafID, newLeafID, dir)
+				if !replaced {
+					newRoot = map[string]any{
+						"type":      "split",
+						"direction": dir,
+						"ratio":     0.5,
+						"first":     rootMap,
+						"second":    map[string]any{"type": "leaf", "leafId": newLeafID},
+					}
+				}
+				layoutObj["root"] = newRoot
+				layoutObj["activeLeafId"] = newLeafID
+				ptyMap, _ := layoutObj["ptyIdsByLeafId"].(map[string]any)
+				if ptyMap == nil {
+					ptyMap = map[string]any{}
+				}
+				if parentSID != "" {
+					ptyMap[sourceLeafID] = parentSID
+				}
+				ptyMap[newLeafID] = snap.SessionID
+				layoutObj["ptyIdsByLeafId"] = ptyMap
+				if rawLayout, merr := json.Marshal(layoutObj); merr == nil {
+					tab.PaneLayout = rawLayout
+				}
+				if rawRoot, merr := json.Marshal(newRoot); merr == nil {
+					if leaves := extractPaneLayoutLeafIDs(rawRoot); len(leaves) > 0 {
+						tab.PaneIDs = leaves
+					}
+				}
+				if !sliceContainsString(tab.PaneIDs, sourceLeafID) {
+					tab.PaneIDs = append([]string{sourceLeafID}, tab.PaneIDs...)
+				}
+				if !sliceContainsString(tab.PaneIDs, newLeafID) {
+					tab.PaneIDs = append(tab.PaneIDs, newLeafID)
+				}
+				tab.LeafID = newLeafID
+				tab.SessionID = snap.SessionID
+				tab.UpdatedAt = time.Now().UnixMilli()
+				st.bumpWorktreeSnapshotLocked(tab.WorktreeID)
+				tabsUpdated = true
+			}
+		}
+		st.mu.Unlock()
+		if tabsUpdated {
+			d.persistTabs(ctx, st)
+			d.publishUIEvent("session.tabs.updated", map[string]any{
+				"worktreeId": worktreeID,
+				"tabId":      tabID,
+				"leafId":     newLeafID,
+				"handle":     snap.SessionID,
+			})
+		}
+		return map[string]any{
+			"split": map[string]any{
+				"handle":        snap.SessionID,
+				"tabId":         tabID,
+				"paneRuntimeId": -1,
+				"leafId":        newLeafID,
+			},
+			"terminal":        snap,
+			"direction":       dir,
+			"parentSessionId": parentSID,
+		}, nil
 	})
 
 	r.Register("terminal.rename", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2517,12 +2797,16 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 	r.Register("terminal.openInputSession", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID     string `json:"sessionId"`
+			ID            string `json:"id"`
+			Terminal      string `json:"terminal"`
+			Handle        string `json:"handle"`
+			PtyID         string `json:"ptyId"`
 			IncarnationID uint64 `json:"incarnationId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sid, inc, err := d.resolveSessionAndInc(st, p.SessionID, "", "", "", p.IncarnationID)
+		sid, inc, err := d.resolveSessionAndInc(st, firstNonEmptyTUI(p.SessionID, p.ID, p.Terminal, p.Handle, p.PtyID), "", "", "", p.IncarnationID)
 		if err != nil {
 			return nil, err
 		}
@@ -3819,6 +4103,90 @@ func extractPaneLayoutLeafIDs(raw json.RawMessage) []string {
 	return out
 }
 
+func splitLeafInLayoutTree(node map[string]any, targetLeafID, newLeafID, direction string) (map[string]any, bool) {
+	if node == nil {
+		return nil, false
+	}
+	typ, _ := node["type"].(string)
+	switch typ {
+	case "leaf":
+		if lid, _ := node["leafId"].(string); lid == targetLeafID {
+			return map[string]any{
+				"type":      "split",
+				"direction": direction,
+				"ratio":     0.5,
+				"first":     map[string]any{"type": "leaf", "leafId": targetLeafID},
+				"second":    map[string]any{"type": "leaf", "leafId": newLeafID},
+			}, true
+		}
+		return node, false
+	case "split":
+		first, _ := node["first"].(map[string]any)
+		if newFirst, ok := splitLeafInLayoutTree(first, targetLeafID, newLeafID, direction); ok {
+			cp := map[string]any{}
+			for k, v := range node {
+				cp[k] = v
+			}
+			cp["first"] = newFirst
+			return cp, true
+		}
+		second, _ := node["second"].(map[string]any)
+		if newSecond, ok := splitLeafInLayoutTree(second, targetLeafID, newLeafID, direction); ok {
+			cp := map[string]any{}
+			for k, v := range node {
+				cp[k] = v
+			}
+			cp["second"] = newSecond
+			return cp, true
+		}
+		return node, false
+	default:
+		return node, false
+	}
+}
+
+func removeLeafFromSplitTree(node map[string]any, removeLeafID string) (map[string]any, bool) {
+	if node == nil {
+		return nil, false
+	}
+	typ, _ := node["type"].(string)
+	switch typ {
+	case "leaf":
+		if lid, _ := node["leafId"].(string); lid == removeLeafID {
+			return nil, true
+		}
+		return node, false
+	case "split":
+		first, _ := node["first"].(map[string]any)
+		second, _ := node["second"].(map[string]any)
+		if newFirst, removed := removeLeafFromSplitTree(first, removeLeafID); removed {
+			if newFirst == nil {
+				return second, true
+			}
+			cp := map[string]any{}
+			for k, v := range node {
+				cp[k] = v
+			}
+			cp["first"] = newFirst
+			return cp, true
+		}
+		if newSecond, removed := removeLeafFromSplitTree(second, removeLeafID); removed {
+			if newSecond == nil {
+				return first, true
+			}
+			cp := map[string]any{}
+			for k, v := range node {
+				cp[k] = v
+			}
+			cp["second"] = newSecond
+			return cp, true
+		}
+		return node, false
+	default:
+		return node, false
+	}
+}
+
 func (s *terminalUIState) buildParentLayoutLocked(cp *tabRecord, activeLeafID, tabTitle string) map[string]any {
 	var saved struct {
 		Root           json.RawMessage   `json:"root"`
@@ -3907,6 +4275,80 @@ func (s *terminalUIState) buildParentLayoutLocked(cp *tabRecord, activeLeafID, t
 		layout["chatLeafId"] = *saved.ChatLeafID
 	}
 	return layout
+}
+
+func (s *terminalUIState) buildSessionTabViewsLocked(t *tabRecord, groupFallback string) []any {
+	primary := s.buildSessionTabViewLocked(t, groupFallback)
+	termView, ok := primary.(sessionTerminalTabView)
+	if !ok {
+		return []any{primary}
+	}
+	rootRaw, _ := json.Marshal(termView.ParentLayout["root"])
+	leafIDs := extractPaneLayoutLeafIDs(rootRaw)
+	if len(leafIDs) <= 1 {
+		return []any{primary}
+	}
+	ptyMap, _ := termView.ParentLayout["ptyIdsByLeafId"].(map[string]string)
+	titlesMap, _ := termView.ParentLayout["titlesByLeafId"].(map[string]string)
+	activeLeafID, _ := termView.ParentLayout["activeLeafId"].(string)
+	parentTabID := firstNonEmptyTUI(termView.ParentTabID, t.ID)
+
+	out := make([]any, 0, len(leafIDs))
+	for _, lid := range leafIDs {
+		v := termView
+		v.tabRecord = termView.tabRecord.clone()
+		v.tabRecord.ID = parentTabID + "::" + lid
+		v.ParentTabID = parentTabID
+		v.LeafID = lid
+		v.tabRecord.LeafID = lid
+		sid := ptyMap[lid]
+		if sid == "" {
+			if mapped := s.paneToTerm[parentTabID+":"+lid]; mapped != "" {
+				sid = mapped
+			}
+		}
+		v.tabRecord.SessionID = sid
+		if sid != "" {
+			sCopy := sid
+			v.PtyID = &sCopy
+			var incStr string
+			var severed bool
+			var cwd string
+			if m, exists := s.terminals[sid]; exists {
+				if m.IncarnationID > 0 {
+					incStr = strconv.FormatUint(m.IncarnationID, 10)
+				}
+				severed = m.Severed
+				cwd = m.Cwd
+			}
+			v.StartupCwd = cwd
+			if !severed {
+				v.Status = "ready"
+				tCopy := sid
+				v.Terminal = &tCopy
+			} else {
+				v.Status = "pending-handle"
+				v.Terminal = nil
+			}
+			if incStr != "" {
+				v.IncarnationID = &incStr
+			} else {
+				v.IncarnationID = nil
+			}
+		} else {
+			v.PtyID = nil
+			v.Terminal = nil
+			v.IncarnationID = nil
+			v.Status = "pending-handle"
+		}
+		if lt := strings.TrimSpace(titlesMap[lid]); lt != "" {
+			v.Title = lt
+			v.tabRecord.Title = lt
+		}
+		v.IsActive = t.Active && (lid == activeLeafID)
+		out = append(out, v)
+	}
+	return out
 }
 
 func (s *terminalUIState) buildSessionTabViewLocked(t *tabRecord, groupFallback string) any {
@@ -4234,8 +4676,8 @@ func (s *terminalUIState) buildWorktreeSnapshotLocked(wtID, windowID string) ses
 			continue
 		}
 		gid := firstNonEmptyTUI(t.GroupID, meta.ActiveGroupID, "group-1")
-		view := s.buildSessionTabViewLocked(t, gid)
-		tabs = append(tabs, view)
+		views := s.buildSessionTabViewsLocked(t, gid)
+		tabs = append(tabs, views...)
 
 		if _, seen := groupTabs[gid]; !seen {
 			groupOrder = append(groupOrder, gid)
@@ -4659,7 +5101,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		for _, id := range st.tabOrder {
 			if t, ok := st.tabs[id]; ok {
 				meta := st.ensureWorktreeTabMetaLocked(t.WorktreeID)
-				out = append(out, st.buildSessionTabViewLocked(t, meta.ActiveGroupID))
+				out = append(out, st.buildSessionTabViewsLocked(t, meta.ActiveGroupID)...)
 				if !seenWT[t.WorktreeID] {
 					seenWT[t.WorktreeID] = true
 					wtOrder = append(wtOrder, t.WorktreeID)
