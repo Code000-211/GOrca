@@ -62,7 +62,9 @@ func mapThingsError(err error) error {
 	}
 	switch {
 	case errors.Is(err, things.ErrAccessDenied):
-		return fmt.Errorf("%w: %v", contracts.ErrUnauthorized, err)
+		// Never return code "unauthorized" here: Orca Web treats "unauthorized" as a
+		// revoked device pairing token and disconnects the browser session!
+		return contracts.NewCodedError("access_denied", err.Error(), nil, things.ErrAccessDenied)
 	case errors.Is(err, things.ErrPlaceNotFound),
 		errors.Is(err, things.ErrParentNotFound),
 		errors.Is(err, things.ErrThingNotFound):
@@ -634,13 +636,24 @@ func (d *Daemon) registerPlacesThingsRolesFacades(r *rpc.Router) {
 		if err := decodeParams(raw, &p); err != nil {
 			return nil, err
 		}
+		kind := things.ThingKind(strings.TrimSpace(p.Kind))
+		payload := p.Payload
+		if strings.EqualFold(string(kind), "widget") {
+			kind = things.KindPluginThing
+			if payload == nil {
+				payload = map[string]any{}
+			}
+			if _, ok := payload["type"]; !ok {
+				payload["type"] = "widget"
+			}
+		}
 		rec, err := d.Things().CreateThing(ctx, decodeCaller(p.Caller), things.CreateThingInput{
 			ID:          p.ID,
 			PlaceID:     p.PlaceID,
-			Kind:        things.ThingKind(p.Kind),
+			Kind:        kind,
 			Name:        p.Name,
 			Description: p.Description,
-			Payload:     p.Payload,
+			Payload:     payload,
 		})
 		if err != nil {
 			return nil, mapThingsError(err)
@@ -771,6 +784,79 @@ func (d *Daemon) registerPlacesThingsRolesFacades(r *rpc.Router) {
 		}
 		d.emitPlacesEvent("things.changed", map[string]any{"action": "enabled", "thingId": rec.ID, "placeId": p.PlaceID})
 		return map[string]any{"thing": rec}, nil
+	})
+
+	r.Register("things.subscribe", func(_ context.Context, call rpc.CallContext, raw json.RawMessage) (any, error) {
+		var p struct {
+			PlaceID         string          `json:"placeId,omitempty"`
+			Kind            string          `json:"kind,omitempty"`
+			IncludeDisabled bool            `json:"includeDisabled,omitempty"`
+			LocalOnly       bool            `json:"localOnly,omitempty"`
+			Caller          *rpcCallerParam `json:"caller,omitempty"`
+		}
+		if err := decodeParams(raw, &p); err != nil {
+			return nil, err
+		}
+		caller := decodeCaller(p.Caller)
+		placeID := strings.TrimSpace(p.PlaceID)
+		if placeID == "" {
+			placeID = things.GlobalPlaceID
+		}
+		kind := things.ThingKind(strings.TrimSpace(p.Kind))
+		if strings.EqualFold(string(kind), "widget") {
+			kind = things.KindPluginThing
+		}
+		resolveOpts := things.ResolveOptions{
+			Kind:            kind,
+			IncludeDisabled: p.IncludeDisabled,
+			LocalOnly:       p.LocalOnly,
+		}
+		resolveSafe := func() []things.ResolvedThing {
+			items, err := d.Things().Resolve(caller, placeID, resolveOpts)
+			if err != nil && placeID != things.GlobalPlaceID {
+				items, _ = d.Things().Resolve(caller, things.GlobalPlaceID, resolveOpts)
+			}
+			if items == nil {
+				return []things.ResolvedThing{}
+			}
+			return items
+		}
+		initial := resolveSafe()
+		if evBus := d.getEvents(); call.Emit != nil && evBus != nil {
+			evCh, unsub := evBus.Subscribe(64)
+			liveCtx := d.LiveContext()
+			emit := call.Emit
+			go func() {
+				defer unsub()
+				for {
+					select {
+					case <-liveCtx.Done():
+						return
+					case ev, ok := <-evCh:
+						if !ok {
+							return
+						}
+						if ev.Topic != "things.changed" && ev.Topic != "places.changed" {
+							continue
+						}
+						frame := map[string]any{
+							"type":    "snapshot",
+							"placeId": placeID,
+							"things":  resolveSafe(),
+							"event":   ev.Topic,
+						}
+						if !emit(frame) {
+							return
+						}
+					}
+				}
+			}()
+		}
+		return map[string]any{
+			"type":    "snapshot",
+			"placeId": placeID,
+			"things":  initial,
+		}, nil
 	})
 
 	// --- roles.* ---

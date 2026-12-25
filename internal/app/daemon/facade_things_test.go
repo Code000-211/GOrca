@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Code000-211/GORCA/internal/contracts"
 	"github.com/Code000-211/GORCA/internal/rpc"
@@ -204,5 +205,82 @@ func TestPlacesThingsRolesDaemonRPCAndSessionBoundary(t *testing.T) {
 	}
 	if allowed, _ := checkRes["allowed"].(bool); allowed {
 		t.Fatalf("private place leaked read access to global admin alice: %+v", checkRes)
+	}
+}
+
+func TestThingsSubscribeLiveWidgetUpdates(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultConfig(t.TempDir())
+	cfg.DisableWS = true
+	cfg.DisableRelay = true
+	cfg.UseMemoryKeyring = true
+	cfg.AutoImportSSHConfig = false
+	d, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New daemon: %v", err)
+	}
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("Start daemon: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Stop(context.Background()) })
+
+	pushed := make(chan map[string]any, 4)
+
+	subResp := d.Router().Dispatch(context.Background(), rpc.CallContext{
+		Scope: rpc.CallerScopeLocal,
+		Emit: func(ev any) bool {
+			raw, _ := json.Marshal(ev)
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			select {
+			case pushed <- m:
+			default:
+			}
+			return true
+		},
+	}, contracts.RPCRequest{
+		ID:     "sub-widgets-1",
+		Method: "things.subscribe",
+		Params: json.RawMessage(`{"placeId":"place:global","kind":"widget"}`),
+	})
+	if subResp.OK == nil || !*subResp.OK {
+		t.Fatalf("things.subscribe failed: %+v", subResp.Error)
+	}
+
+	// Create a widget using the convenience kind="widget" alias -> must push live snapshot!
+	_, err = callRPCMap(t, d, "things.create", map[string]any{
+		"id":      "thing:widget:calendar",
+		"placeId": things.GlobalPlaceID,
+		"kind":    "widget",
+		"name":    "Kalender",
+		"payload": map[string]any{
+			"slot": "top-right",
+			"icon": "📅",
+			"html": "<div>Kalender</div>",
+		},
+	})
+	if err != nil {
+		t.Fatalf("things.create widget: %v", err)
+	}
+
+	select {
+	case snap := <-pushed:
+		items, _ := snap["things"].([]any)
+		found := false
+		for _, raw := range items {
+			im := raw.(map[string]any)
+			th := im["thing"].(map[string]any)
+			if th["id"] == "thing:widget:calendar" {
+				ep := im["effectivePayload"].(map[string]any)
+				if ep["type"] == "widget" && ep["slot"] == "top-right" {
+					found = true
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("expected thing:widget:calendar in live push snapshot, got: %+v", snap)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for live things.subscribe push")
 	}
 }

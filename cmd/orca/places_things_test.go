@@ -73,4 +73,27 @@ func TestPlacesThingsRolesCLIEndToEnd(t *testing.T) {
 	if allowed, _ := ans["allowed"].(bool); allowed {
 		t.Fatalf("expected sessionAgent write tick to be denied, got: %+v", ans)
 	}
+
+	// 5. Widget CLI lifecycle: create (idempotent upsert), list, state set/get, remove!
+	if code, _, errOut := execCLI("widget", "create", "--id", "calendar", "--name", "Kalender", "--slot", "top-right", "--icon", "📅", "--html", "<div>Cal</div>"); code != ExitOK {
+		t.Fatalf("widget create failed (%d): %s", code, errOut)
+	}
+	// Upsert again with updated HTML
+	if code, _, errOut := execCLI("widget", "create", "--id", "calendar", "--name", "Kalender v2", "--slot", "top-right", "--html", "<div>Cal v2</div>"); code != ExitOK {
+		t.Fatalf("widget upsert failed (%d): %s", code, errOut)
+	}
+	code, outStr, errOut = execCLI("widget", "list")
+	if code != ExitOK || !strings.Contains(outStr, "Kalender v2") {
+		t.Fatalf("widget list failed (%d): out=%s err=%s", code, outStr, errOut)
+	}
+	if code, _, errOut := execCLI("widget", "state", "set", "--id", "calendar", "--data", `{"events":[{"date":"2026-12-26","title":"Sync"}]}`); code != ExitOK {
+		t.Fatalf("widget state set failed (%d): %s", code, errOut)
+	}
+	code, outStr, errOut = execCLI("widget", "state", "get", "--id", "calendar")
+	if code != ExitOK || !strings.Contains(outStr, `"title": "Sync"`) {
+		t.Fatalf("widget state get failed (%d): out=%s err=%s", code, outStr, errOut)
+	}
+	if code, _, errOut := execCLI("widget", "remove", "--id", "calendar"); code != ExitOK {
+		t.Fatalf("widget remove failed (%d): %s", code, errOut)
+	}
 }

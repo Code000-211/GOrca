@@ -188,6 +188,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runThings(cmdArgs, cfg, out)
 	case "roles":
 		return runRoles(cmdArgs, cfg, out)
+	case "widget":
+		return runWidget(cmdArgs, cfg, stdin, out)
 	}
 
 	group, ok := findGroup(cmd)
@@ -940,4 +942,5 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, "  %-22s %s\n", "places", "Browse and manage Places hierarchy (Global -> Projects -> Worktrees -> Sessions)")
 	fmt.Fprintf(w, "  %-22s %s\n", "things", "Manage Things, local overrides, and per-place disable switches")
 	fmt.Fprintf(w, "  %-22s %s\n", "roles", "Manage Roles and evaluate capability ticks / agent boundaries")
+	fmt.Fprintf(w, "  %-22s %s\n", "widget", "Create, list, update state, or remove live UI widgets in Orca slots (top-right, panel, etc.)")
 }
