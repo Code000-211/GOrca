@@ -3735,24 +3735,121 @@ func (d *Daemon) registerTerminalDaemonMethods(r *rpc.Router, st *terminalUIStat
 }
 
 func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
+	claimKeyFromItem := func(item map[string]any) string {
+		if item == nil {
+			return ""
+		}
+		kind, _ := item["kind"].(string)
+		switch kind {
+		case "bot":
+			if id, _ := item["botId"].(string); id != "" {
+				return "bot:" + id
+			}
+			if ws, _ := item["homeWorkspaceKey"].(string); ws != "" {
+				return "bot:" + ws
+			}
+		case "tab":
+			if id, _ := item["tabId"].(string); id != "" {
+				return "tab:" + id
+			}
+		case "workspace":
+			if ws, _ := item["workspaceKey"].(string); ws != "" {
+				return "workspace:" + ws
+			}
+		case "project":
+			if id, _ := item["repoId"].(string); id != "" {
+				return "project:" + id
+			}
+		case "group":
+			if id, _ := item["groupId"].(string); id != "" {
+				return "group:" + id
+			}
+		}
+		return ""
+	}
+	resolveClaimTargetWindow := func(raw json.RawMessage, fallback string) string {
+		if len(raw) == 0 || string(raw) == "null" {
+			return fallback
+		}
+		var asStr string
+		if json.Unmarshal(raw, &asStr) == nil && strings.TrimSpace(asStr) != "" {
+			if strings.TrimSpace(asStr) == "new-window" {
+				return st.nextID("window")
+			}
+			return strings.TrimSpace(asStr)
+		}
+		var asObj struct {
+			WindowKey string `json:"windowKey"`
+			WindowID  string `json:"windowId"`
+		}
+		if json.Unmarshal(raw, &asObj) == nil {
+			if k := firstNonEmptyTUI(asObj.WindowKey, asObj.WindowID); k != "" {
+				return k
+			}
+		}
+		return fallback
+	}
+
 	r.Register("window.claim", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			PtyID    string `json:"ptyId"`
-			WindowID string `json:"windowId"`
+			PtyID     string           `json:"ptyId"`
+			WindowID  string           `json:"windowId"`
+			WindowKey string           `json:"windowKey"`
+			Item      map[string]any   `json:"item"`
+			Items     []map[string]any `json:"items"`
+			Target    json.RawMessage  `json:"target"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		d.ensureTerminalUIHydrated(ctx, st)
-		inc, err := d.ownershipContract.Claim(p.PtyID, p.WindowID)
+
+		// Upstream WindowClaimParams sends { item | items, target: "new-window" | { windowKey } }.
+		if p.PtyID == "" && (p.Item != nil || len(p.Items) > 0) {
+			items := p.Items
+			if p.Item != nil {
+				items = append([]map[string]any{p.Item}, items...)
+			}
+			winKey := resolveClaimTargetWindow(p.Target, firstNonEmptyTUI(p.WindowKey, p.WindowID, "main"))
+			var lastInc uint64
+			claimedIDs := make([]string, 0, len(items))
+			for _, it := range items {
+				cid := claimKeyFromItem(it)
+				if cid == "" {
+					cid = st.nextID("claim")
+				}
+				inc, err := d.ownershipContract.Claim(cid, winKey)
+				if err != nil {
+					return map[string]any{"ok": false, "code": "commit_failed", "message": err.Error()}, nil
+				}
+				lastInc = inc
+				claimedIDs = append(claimedIDs, cid)
+			}
+			st.mu.Lock()
+			for _, cid := range claimedIDs {
+				st.addPtyToWindowLocked(winKey, cid)
+			}
+			st.mu.Unlock()
+			d.persistWindows(ctx, st)
+			d.publishUIEvent("window.claimed", map[string]any{"windowKey": winKey, "windowId": winKey, "items": claimedIDs, "incarnation": lastInc})
+			return map[string]any{
+				"ok":          true,
+				"windowKey":   winKey,
+				"windowId":    winKey,
+				"incarnation": lastInc,
+			}, nil
+		}
+
+		winID := firstNonEmptyTUI(p.WindowID, p.WindowKey)
+		inc, err := d.ownershipContract.Claim(p.PtyID, winID)
 		if err != nil {
 			return nil, err
 		}
 		var termSnap *terminalMeta
 		st.mu.Lock()
-		st.addPtyToWindowLocked(p.WindowID, p.PtyID)
+		st.addPtyToWindowLocked(winID, p.PtyID)
 		if m, ok := st.terminals[p.PtyID]; ok {
-			m.WindowID = p.WindowID
+			m.WindowID = winID
 			m.UpdatedAt = time.Now().UnixMilli()
 			cp := m.clone()
 			termSnap = &cp
@@ -3762,26 +3859,69 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		if termSnap != nil {
 			d.persistTerminalMeta(ctx, *termSnap)
 		}
-		d.publishUIEvent("window.claimed", map[string]any{"ptyId": p.PtyID, "windowId": p.WindowID, "incarnation": inc})
-		return map[string]any{"ptyId": p.PtyID, "windowId": p.WindowID, "incarnation": inc}, nil
+		d.publishUIEvent("window.claimed", map[string]any{"ptyId": p.PtyID, "windowId": winID, "incarnation": inc})
+		return map[string]any{"ok": true, "ptyId": p.PtyID, "windowId": winID, "windowKey": winID, "incarnation": inc}, nil
 	})
 
 	r.Register("window.release", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			PtyID    string `json:"ptyId"`
-			WindowID string `json:"windowId"`
+			PtyID     string           `json:"ptyId"`
+			WindowID  string           `json:"windowId"`
+			WindowKey string           `json:"windowKey"`
+			Item      map[string]any   `json:"item"`
+			Items     []map[string]any `json:"items"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		d.ensureTerminalUIHydrated(ctx, st)
-		if err := d.ownershipContract.Release(p.PtyID, p.WindowID); err != nil {
+
+		// Upstream WindowReleaseParams sends { windowKey, item? } or { items }.
+		if p.PtyID == "" && (p.WindowKey != "" || p.Item != nil || len(p.Items) > 0) {
+			winKey := firstNonEmptyTUI(p.WindowKey, p.WindowID)
+			items := p.Items
+			if p.Item != nil {
+				items = append([]map[string]any{p.Item}, items...)
+			}
+			st.mu.Lock()
+			if len(items) > 0 {
+				for _, it := range items {
+					cid := claimKeyFromItem(it)
+					if cid == "" {
+						continue
+					}
+					if winKey != "" {
+						_ = d.ownershipContract.Release(cid, winKey)
+						st.removePtyFromWindowLocked(winKey, cid)
+					} else {
+						for wk := range st.windows {
+							_ = d.ownershipContract.Release(cid, wk)
+							st.removePtyFromWindowLocked(wk, cid)
+						}
+					}
+				}
+			} else if winKey != "" {
+				if w, ok := st.windows[winKey]; ok {
+					for _, pid := range append([]string(nil), w.PtyIDs...) {
+						_ = d.ownershipContract.Release(pid, winKey)
+						st.removePtyFromWindowLocked(winKey, pid)
+					}
+				}
+			}
+			st.mu.Unlock()
+			d.persistWindows(ctx, st)
+			d.publishUIEvent("window.released", map[string]any{"windowKey": winKey, "windowId": winKey})
+			return map[string]any{"ok": true, "windowKey": winKey, "windowId": winKey}, nil
+		}
+
+		winID := firstNonEmptyTUI(p.WindowID, p.WindowKey)
+		if err := d.ownershipContract.Release(p.PtyID, winID); err != nil {
 			return nil, err
 		}
 		var termSnap *terminalMeta
 		st.mu.Lock()
-		st.removePtyFromWindowLocked(p.WindowID, p.PtyID)
-		if m, ok := st.terminals[p.PtyID]; ok && m.WindowID == p.WindowID {
+		st.removePtyFromWindowLocked(winID, p.PtyID)
+		if m, ok := st.terminals[p.PtyID]; ok && m.WindowID == winID {
 			m.WindowID = ""
 			m.UpdatedAt = time.Now().UnixMilli()
 			cp := m.clone()
@@ -3792,21 +3932,42 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		if termSnap != nil {
 			d.persistTerminalMeta(ctx, *termSnap)
 		}
-		d.publishUIEvent("window.released", map[string]any{"ptyId": p.PtyID, "windowId": p.WindowID})
-		return map[string]any{"ok": true, "ptyId": p.PtyID, "windowId": p.WindowID}, nil
+		d.publishUIEvent("window.released", map[string]any{"ptyId": p.PtyID, "windowId": winID})
+		return map[string]any{"ok": true, "ptyId": p.PtyID, "windowId": winID}, nil
 	})
 
 	r.Register("window.moveTabs", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			PtyID      string   `json:"ptyId"`
-			PtyIDs     []string `json:"ptyIds"`
-			FromWindow string   `json:"fromWindow"`
-			ToWindow   string   `json:"toWindow"`
+			PtyID      string          `json:"ptyId"`
+			PtyIDs     []string        `json:"ptyIds"`
+			TabIDs     []string        `json:"tabIds"`
+			FromWindow string          `json:"fromWindow"`
+			ToWindow   string          `json:"toWindow"`
+			Target     json.RawMessage `json:"target"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		d.ensureTerminalUIHydrated(ctx, st)
+
+		// Upstream WindowMoveTabsParams sends { hostId, workspaceKey, tabIds, target: { windowKey } }.
+		if p.PtyID == "" && len(p.PtyIDs) == 0 && len(p.TabIDs) > 0 {
+			winKey := resolveClaimTargetWindow(p.Target, firstNonEmptyTUI(p.ToWindow, "main"))
+			st.mu.Lock()
+			for _, tid := range p.TabIDs {
+				if tab, ok := st.tabs[tid]; ok {
+					tab.WindowID = winKey
+					tab.UpdatedAt = time.Now().UnixMilli()
+				}
+				st.addPtyToWindowLocked(winKey, "tab:"+tid)
+			}
+			st.mu.Unlock()
+			d.persistTabs(ctx, st)
+			d.persistWindows(ctx, st)
+			d.publishUIEvent("window.tabsMoved", map[string]any{"toWindow": winKey, "tabIds": p.TabIDs})
+			return map[string]any{"ok": true, "windowKey": winKey, "moved": len(p.TabIDs)}, nil
+		}
+
 		targets := p.PtyIDs
 		if p.PtyID != "" {
 			targets = append([]string{p.PtyID}, targets...)
@@ -3888,12 +4049,14 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("window.focus", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			WindowID string `json:"windowId"`
+			WindowID  string `json:"windowId"`
+			WindowKey string `json:"windowKey"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if p.WindowID == "" {
+		winID := firstNonEmptyTUI(p.WindowID, p.WindowKey)
+		if winID == "" {
 			return nil, fmt.Errorf("%w: windowId is required", contracts.ErrInvalidParams)
 		}
 		d.ensureTerminalUIHydrated(ctx, st)
@@ -3901,14 +4064,14 @@ func (d *Daemon) registerWindowMethods(r *rpc.Router, st *terminalUIState) {
 		if prev, ok := st.windows[st.focusedWin]; ok {
 			prev.Focused = false
 		}
-		w := st.ensureWindowLocked(p.WindowID)
+		w := st.ensureWindowLocked(winID)
 		w.Focused = true
-		st.focusedWin = p.WindowID
+		st.focusedWin = winID
 		snap := w.clone()
 		st.mu.Unlock()
 		d.persistWindows(ctx, st)
 		d.publishUIEvent("window.focused", snap)
-		return map[string]any{"ok": true, "window": snap}, nil
+		return map[string]any{"ok": true, "focused": true, "windowKey": winID, "window": snap}, nil
 	})
 
 	r.Register("window.list", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
