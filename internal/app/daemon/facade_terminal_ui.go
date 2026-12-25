@@ -209,6 +209,18 @@ type sessionBrowserTabView struct {
 	GroupID            string  `json:"groupId,omitempty"`
 }
 
+type sessionAgentTabView struct {
+	tabRecord
+	Type          string `json:"type"`
+	Title         string `json:"title"`
+	SessionID     string `json:"sessionId"`
+	Agent         string `json:"agent"`
+	AppendToGroup bool   `json:"appendToGroup,omitempty"`
+	IsActive      bool   `json:"isActive"`
+	IsPinned      bool   `json:"isPinned"`
+	GroupID       string `json:"groupId,omitempty"`
+}
+
 type sessionNonTerminalTabView struct {
 	tabRecord
 	Type               string `json:"type"`
@@ -4711,6 +4723,26 @@ func (s *terminalUIState) buildSessionTabViewLocked(t *tabRecord, groupFallback 
 			GroupID:            groupID,
 		}
 	}
+	if typ == "agent-session" {
+		sidProp, _ := cp.Props["sessionId"].(string)
+		sid := firstNonEmptyTUI(cp.SessionID, sidProp, cp.ID)
+		agent, _ := cp.Props["agent"].(string)
+		agent = firstNonEmptyTUI(agent, "micropi")
+		title := firstNonEmptyTUI(cp.Title, "Chat")
+		cp.Title = title
+		cp.SessionID = sid
+		return sessionAgentTabView{
+			tabRecord:     cp,
+			Type:          "agent-session",
+			Title:         title,
+			SessionID:     sid,
+			Agent:         agent,
+			AppendToGroup: true,
+			IsActive:      cp.Active,
+			IsPinned:      cp.Pinned,
+			GroupID:       groupID,
+		}
+	}
 	title := firstNonEmptyTUI(cp.Title, filepath.Base(cp.FilePath), typ)
 	cp.Title = title
 	view := sessionNonTerminalTabView{
@@ -4740,6 +4772,116 @@ func (s *terminalUIState) buildSessionTabViewLocked(t *tabRecord, groupFallback 
 		}
 	}
 	return view
+}
+
+// EnsureAgentSessionTab guarantees that a structured chat session has a live
+// "agent-session" tab in session.tabs so paired web/mobile/desktop clients
+// materialize and activate it via session.tabs.list and agentSession.reveal.
+func (d *Daemon) EnsureAgentSessionTab(ctx context.Context, worktreeID, sessionID, agent, title string) string {
+	st := d.getTerminalUIState()
+	wtID := wsStripIDPrefix(strings.TrimSpace(worktreeID))
+	sid := strings.TrimSpace(sessionID)
+	if st == nil || wtID == "" || sid == "" {
+		return ""
+	}
+	d.ensureTerminalUIHydrated(ctx, st)
+	now := time.Now().UnixMilli()
+	agent = firstNonEmptyTUI(strings.TrimSpace(agent), "micropi")
+	title = firstNonEmptyTUI(strings.TrimSpace(title), "Chat")
+
+	st.mu.Lock()
+	var (
+		existing *tabRecord
+		created  bool
+	)
+	for _, t := range st.tabs {
+		if t.Kind == "agent-session" && t.SessionID == sid {
+			existing = t
+			break
+		}
+	}
+	meta := st.ensureWorktreeTabMetaLocked(wtID)
+	groupID := firstNonEmptyTUI(meta.ActiveGroupID, "group-1")
+	if existing != nil {
+		if existing.WorktreeID == "" {
+			existing.WorktreeID = wtID
+		}
+		if existing.Props == nil {
+			existing.Props = map[string]any{}
+		}
+		existing.Props["sessionId"] = sid
+		if agent != "" {
+			existing.Props["agent"] = agent
+		}
+		if title != "" {
+			existing.Title = title
+		}
+		for _, other := range st.tabs {
+			if other.WorktreeID == existing.WorktreeID {
+				other.Active = other.ID == existing.ID
+			}
+		}
+		existing.Active = true
+		existing.UpdatedAt = now
+		st.activeTabs[existing.WorktreeID] = existing.ID
+		if existing.GroupID != "" {
+			meta.ActiveGroupID = existing.GroupID
+		}
+		meta.SnapshotVersion++
+	} else {
+		tabID := "agent-session:" + sid
+		if _, collision := st.tabs[tabID]; collision {
+			tabID = st.nextID("atab")
+		}
+		rec := &tabRecord{
+			ID:         tabID,
+			WorktreeID: wtID,
+			GroupID:    groupID,
+			Kind:       "agent-session",
+			Title:      title,
+			SessionID:  sid,
+			PaneIDs:    []string{},
+			Active:     true,
+			Order:      len(st.tabOrder),
+			Props: map[string]any{
+				"sessionId": sid,
+				"agent":     agent,
+			},
+			CreatedAt: now,
+			UpdatedAt: now,
+		}
+		for _, other := range st.tabs {
+			if other.WorktreeID == wtID {
+				other.Active = false
+			}
+		}
+		st.tabs[tabID] = rec
+		st.tabOrder = append(st.tabOrder, tabID)
+		st.activeTabs[wtID] = tabID
+		meta.ActiveGroupID = groupID
+		meta.SnapshotVersion++
+		existing = rec
+		created = true
+	}
+	tabID := existing.ID
+	tabView := st.buildSessionTabViewLocked(existing, groupID)
+	pubEpoch, snapVer := meta.PublicationEpoch, meta.SnapshotVersion
+	st.mu.Unlock()
+
+	d.persistTabs(ctx, st)
+	if d.events != nil {
+		topic := "session.tabs.updated"
+		if created {
+			topic = "session.tabs.created"
+		}
+		d.events.Publish(topic, map[string]any{
+			"worktreeId":       wtID,
+			"tab":              tabView,
+			"publicationEpoch": pubEpoch,
+			"snapshotVersion":  snapVer,
+		})
+	}
+	return tabID
 }
 
 // registerBrowserSessionTab records a live managed browser tab in session.tabs so
@@ -5386,6 +5528,16 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		d.ensureTerminalUIHydrated(ctx, st)
 		st.mu.Lock()
 		t, ok := st.tabs[tabID]
+		if !ok {
+			if sid := strings.TrimPrefix(tabID, "agent-session:"); sid != tabID && sid != "" {
+				for _, cand := range st.tabs {
+					if cand.Kind == "agent-session" && cand.SessionID == sid {
+						t, ok = cand, true
+						break
+					}
+				}
+			}
+		}
 		if !ok {
 			if parentTabID, keyLeafID, splitOK := splitPaneKey(tabID); splitOK {
 				if parent, parentOK := st.tabs[parentTabID]; parentOK {
@@ -6106,7 +6258,7 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		return map[string]any{"shells": choices}, nil
 	})
 
-	r.Register("session.tabs.subscribe", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("session.tabs.subscribe", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			WorktreeID string `json:"worktreeId"`
 			Worktree   string `json:"worktree"`
@@ -6115,12 +6267,123 @@ func (d *Daemon) registerSessionTabMethods(r *rpc.Router, st *terminalUIState) {
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.Worktree, p.WorktreeID))
-		return st.addSubscription("session.tabs", wtID, p.WindowID), nil
+		sub := st.addSubscription("session.tabs", wtID, p.WindowID)
+
+		type sessionTabsStreamFrame struct {
+			sessionTabsSnapshotResult
+			Type           string `json:"type"`
+			SubscriptionID string `json:"subscriptionId,omitempty"`
+			Topic          string `json:"topic,omitempty"`
+			Scope          string `json:"scope,omitempty"`
+			CreatedAt      int64  `json:"createdAt,omitempty"`
+		}
+		buildFrame := func(kind string, includeSubMeta bool) sessionTabsStreamFrame {
+			st.mu.Lock()
+			snap := st.buildWorktreeSnapshotLocked(wtID, p.WindowID)
+			st.mu.Unlock()
+			fr := sessionTabsStreamFrame{
+				sessionTabsSnapshotResult: snap,
+				Type:                      kind,
+			}
+			if includeSubMeta {
+				fr.SubscriptionID = sub.ID
+				fr.Topic = sub.Topic
+				fr.Scope = sub.Scope
+				fr.CreatedAt = sub.CreatedAt
+			}
+			return fr
+		}
+
+		initial := buildFrame("snapshot", true)
+		if evBus := d.getEvents(); call.Emit != nil && evBus != nil {
+			evCh, unsub := evBus.Subscribe(64)
+			liveCtx := d.LiveContext()
+			emit := call.Emit
+			go func() {
+				defer unsub()
+				for {
+					select {
+					case <-liveCtx.Done():
+						return
+					case ev, ok := <-evCh:
+						if !ok {
+							return
+						}
+						if !strings.HasPrefix(ev.Topic, "session.tabs.") {
+							continue
+						}
+						if !emit(buildFrame("updated", false)) {
+							return
+						}
+					}
+				}
+			}()
+		}
+		return initial, nil
 	})
 
-	r.Register("session.tabs.subscribeAll", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		return st.addSubscription("session.tabs.all", "*", ""), nil
+	r.Register("session.tabs.subscribeAll", func(ctx context.Context, call rpc.CallContext, _ json.RawMessage) (any, error) {
+		d.ensureTerminalUIHydrated(ctx, st)
+		sub := st.addSubscription("session.tabs.all", "*", "")
+		buildAll := func(includeSubMeta bool) map[string]any {
+			st.mu.Lock()
+			wtSet := make(map[string]struct{})
+			for _, t := range st.tabs {
+				if t.WorktreeID != "" {
+					wtSet[t.WorktreeID] = struct{}{}
+				}
+			}
+			wtIDs := make([]string, 0, len(wtSet))
+			for wt := range wtSet {
+				wtIDs = append(wtIDs, wt)
+			}
+			sort.Strings(wtIDs)
+			snaps := make([]sessionTabsSnapshotResult, 0, len(wtIDs))
+			for _, wt := range wtIDs {
+				snaps = append(snaps, st.buildWorktreeSnapshotLocked(wt, ""))
+			}
+			st.mu.Unlock()
+			out := map[string]any{
+				"type":          "snapshots",
+				"authoritative": true,
+				"snapshots":     snaps,
+			}
+			if includeSubMeta {
+				out["subscriptionId"] = sub.ID
+				out["topic"] = sub.Topic
+				out["scope"] = sub.Scope
+				out["createdAt"] = sub.CreatedAt
+			}
+			return out
+		}
+		initial := buildAll(true)
+		if evBus := d.getEvents(); call.Emit != nil && evBus != nil {
+			evCh, unsub := evBus.Subscribe(64)
+			liveCtx := d.LiveContext()
+			emit := call.Emit
+			go func() {
+				defer unsub()
+				for {
+					select {
+					case <-liveCtx.Done():
+						return
+					case ev, ok := <-evCh:
+						if !ok {
+							return
+						}
+						if !strings.HasPrefix(ev.Topic, "session.tabs.") {
+							continue
+						}
+						if !emit(buildAll(false)) {
+							return
+						}
+					}
+				}
+			}()
+		}
+		return initial, nil
 	})
 
 	r.Register("session.tabs.unsubscribe", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {

@@ -2787,22 +2787,71 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 			ID       string `json:"id"`
 			ChatID   string `json:"chatId"`
 			BotID    string `json:"botId"`
+			Bot      string `json:"bot"`
 			Title    string `json:"title"`
 			Owner    string `json:"owner"`
 			ParentID string `json:"parentId"`
+			Focus    bool   `json:"focus"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		id := botsAutoFirstNonEmpty(p.ID, p.ChatID, st.nextID("bchat"))
+		botID := botsAutoFirstNonEmpty(p.BotID, p.Bot)
+		var (
+			botName  string
+			botAgent string
+			folder   string
+		)
+		if botID != "" && d.botEngine != nil {
+			if b, err := d.botEngine.Get(botID); err == nil {
+				botName = b.Name
+				botAgent = b.Agent
+			} else {
+				// Allow lookup by bot name/folder if caller passed `bot: "<name>"`.
+				for _, cand := range d.botEngine.List() {
+					if strings.EqualFold(cand.Name, botID) || strings.EqualFold(cand.ID, botID) {
+						botID = cand.ID
+						botName = cand.Name
+						botAgent = cand.Agent
+						break
+					}
+				}
+			}
+		}
+
+		id := botsAutoFirstNonEmpty(p.ID, p.ChatID)
 		now := time.Now().UnixMilli()
 		st.mu.Lock()
+		// Opening a bot's Home Chat without an explicit chatId reuses its existing chatSessionId.
+		if id == "" && botID != "" {
+			if m := st.botMeta[botID]; m != nil && m.ChatSessionID != nil && strings.TrimSpace(*m.ChatSessionID) != "" {
+				id = strings.TrimSpace(*m.ChatSessionID)
+			}
+		}
+		if id == "" {
+			id = st.nextID("bchat")
+		}
+		if botID != "" {
+			m := st.botMeta[botID]
+			if m == nil {
+				m = &botUIMeta{Folder: botFolderSlug(botID, botName)}
+				st.botMeta[botID] = m
+			}
+			if m.Folder == "" {
+				m.Folder = botFolderSlug(botID, botName)
+			}
+			folder = m.Folder
+			if m.ChatSessionID == nil || strings.TrimSpace(*m.ChatSessionID) == "" {
+				sidCopy := id
+				m.ChatSessionID = &sidCopy
+			}
+		}
 		rec, ok := st.chats[id]
 		if !ok {
 			rec = &botChatRecord{
 				ID:        id,
-				BotID:     p.BotID,
-				Title:     p.Title,
+				BotID:     botID,
+				Title:     botsAutoFirstNonEmpty(p.Title, botName),
 				Owner:     p.Owner,
 				ParentID:  p.ParentID,
 				Seen:      true,
@@ -2812,8 +2861,8 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 			}
 			st.chats[id] = rec
 		} else {
-			if p.BotID != "" {
-				rec.BotID = p.BotID
+			if botID != "" {
+				rec.BotID = botID
 			}
 			if p.Title != "" {
 				rec.Title = p.Title
@@ -2825,7 +2874,35 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 		cp := *rec
 		st.mu.Unlock()
 		d.persistBotsAutoState(ctx, st)
-		return cp, nil
+
+		// Materialize the structured session + agent-session tab so Orca's native chat
+		// opens immediately without "party not found".
+		if folder == "" {
+			folder = botFolderSlug(botID, botName, id)
+		}
+		wtID := "folder:" + folder
+		if ao := d.getAgentsOrchState(); ao != nil {
+			meta := ao.ensureMaterializedSession(ctx, cp.ID, wtID, botAgent, botsAutoFirstNonEmpty(cp.Title, botName, "Bot Chat"))
+			d.EnsureAgentSessionTab(ctx, wtID, meta.ID, meta.Agent, meta.Title)
+		} else {
+			d.EnsureAgentSessionTab(ctx, wtID, cp.ID, botAgent, botsAutoFirstNonEmpty(cp.Title, botName, "Bot Chat"))
+		}
+
+		return map[string]any{
+			"id":        cp.ID,
+			"chatId":    cp.ID,
+			"sessionId": cp.ID,
+			"botId":     cp.BotID,
+			"bot":       botsAutoFirstNonEmpty(botName, cp.BotID),
+			"title":     cp.Title,
+			"owner":     cp.Owner,
+			"parentId":  cp.ParentID,
+			"seen":      cp.Seen,
+			"seenAt":    cp.SeenAt,
+			"updatedAt": cp.UpdatedAt,
+			"messages":  cp.Messages,
+			"focused":   true,
+		}, nil
 	}
 
 	r.Register("bots.chat.open", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -2839,11 +2916,50 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 		var p struct {
 			ID     string `json:"id"`
 			ChatID string `json:"chatId"`
+			BotID  string `json:"botId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		id := botsAutoFirstNonEmpty(p.ID, p.ChatID)
+		if id == "" && p.BotID != "" {
+			// Rotate the bot's Home Chat to a fresh session ID.
+			newID := st.nextID("bchat")
+			now := time.Now().UnixMilli()
+			var botName, botAgent, folder string
+			if d.botEngine != nil {
+				if b, err := d.botEngine.Get(p.BotID); err == nil {
+					botName = b.Name
+					botAgent = b.Agent
+				}
+			}
+			st.mu.Lock()
+			m := st.botMeta[p.BotID]
+			if m == nil {
+				m = &botUIMeta{Folder: botFolderSlug(p.BotID, botName)}
+				st.botMeta[p.BotID] = m
+			}
+			folder = m.Folder
+			sidCopy := newID
+			m.ChatSessionID = &sidCopy
+			st.chats[newID] = &botChatRecord{
+				ID:        newID,
+				BotID:     p.BotID,
+				Title:     botName,
+				Seen:      true,
+				SeenAt:    now,
+				UpdatedAt: now,
+				Messages:  []any{},
+			}
+			st.mu.Unlock()
+			d.persistBotsAutoState(ctx, st)
+			wtID := "folder:" + botFolderSlug(folder, p.BotID, botName)
+			if ao := d.getAgentsOrchState(); ao != nil {
+				meta := ao.ensureMaterializedSession(ctx, newID, wtID, botAgent, botsAutoFirstNonEmpty(botName, "Bot Chat"))
+				d.EnsureAgentSessionTab(ctx, wtID, meta.ID, meta.Agent, meta.Title)
+			}
+			return map[string]any{"ok": true, "id": newID, "sessionId": newID, "reset": true}, nil
+		}
 		if id == "" {
 			return nil, fmt.Errorf("%w: chat id is required", contracts.ErrInvalidParams)
 		}
@@ -2857,7 +2973,7 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 		if ok {
 			d.persistBotsAutoState(ctx, st)
 		}
-		return map[string]any{"ok": true, "id": id, "reset": ok}, nil
+		return map[string]any{"ok": true, "id": id, "sessionId": id, "reset": ok}, nil
 	})
 	r.Register("bots.chats", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		d.hydrateBotsAutoState(ctx, st)
@@ -2878,16 +2994,61 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 		sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 		return map[string]any{"chats": out}, nil
 	})
-	r.Register("bots.chatTree", func(ctx context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
+	r.Register("bots.chatTree", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		d.hydrateBotsAutoState(ctx, st)
+		var p struct {
+			BotID string `json:"botId"`
+		}
+		_ = decodeParams(params, &p)
 		st.mu.Lock()
 		nodes := make([]botChatRecord, 0, len(st.chats))
 		for _, c := range st.chats {
-			nodes = append(nodes, *c)
+			if p.BotID == "" || c.BotID == p.BotID {
+				nodes = append(nodes, *c)
+			}
+		}
+		var homeChatID string
+		if p.BotID != "" {
+			if m := st.botMeta[p.BotID]; m != nil && m.ChatSessionID != nil {
+				homeChatID = strings.TrimSpace(*m.ChatSessionID)
+			}
 		}
 		st.mu.Unlock()
 		sort.Slice(nodes, func(i, j int) bool { return nodes[i].ID < nodes[j].ID })
-		return map[string]any{"nodes": nodes}, nil
+		chats := make([]map[string]any, 0, len(nodes))
+		for _, n := range nodes {
+			isHome := homeChatID != "" && n.ID == homeChatID
+			origin := "side"
+			if isHome {
+				origin = "home"
+			}
+			chats = append(chats, map[string]any{
+				"chatId":        n.ID,
+				"sessionId":     n.ID,
+				"botId":         n.BotID,
+				"title":         botsAutoFirstNonEmpty(n.Title, "Home Chat"),
+				"origin":        origin,
+				"home":          isHome,
+				"live":          "idle",
+				"lastActiveAt":  n.UpdatedAt,
+				"unread":        false,
+				"closed":        false,
+				"tab":           true,
+				"running":       []any{},
+				"runningTotal":  0,
+				"finished":      []any{},
+				"finishedTotal": 0,
+				"failedTotal":   0,
+				"parentId":      n.ParentID,
+				"updatedAt":     n.UpdatedAt,
+				"seen":          n.Seen,
+			})
+		}
+		return map[string]any{
+			"nodes":          nodes,
+			"chats":          chats,
+			"workspaceChats": map[string]any{},
+		}, nil
 	})
 	r.Register("bots.chats.adoptContinuedHome", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		d.hydrateBotsAutoState(ctx, st)
@@ -2924,11 +3085,27 @@ func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 			st.chats[id].Owner = owner
 			st.chats[id].UpdatedAt = time.Now().UnixMilli()
 		}
+		chatsMap := make(map[string][]map[string]any)
+		for cid, rec := range st.chats {
+			if rec.BotID == "" {
+				continue
+			}
+			chatsMap[rec.BotID] = append(chatsMap[rec.BotID], map[string]any{
+				"paneKey": "structured-agent-session-" + cid,
+				"title":   botsAutoFirstNonEmpty(rec.Title, "Chat"),
+			})
+		}
 		st.mu.Unlock()
 		if ok {
 			d.persistBotsAutoState(ctx, st)
 		}
-		return map[string]any{"ok": true, "id": id, "owner": owner}, nil
+		return map[string]any{
+			"ok":         true,
+			"id":         id,
+			"owner":      owner,
+			"chats":      chatsMap,
+			"othersWork": map[string]any{},
+		}, nil
 	})
 	r.Register("bots.chats.search", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		d.hydrateBotsAutoState(ctx, st)
@@ -3519,7 +3696,7 @@ func (d *Daemon) registerBotsItemMethods(r *rpc.Router, st *botsAutoState) {
 				counts["open"]++
 			}
 		}
-		return map[string]any{"items": out, "counts": counts}, nil
+		return map[string]any{"items": out, "counts": counts, "seenEventId": "0"}, nil
 	})
 	r.Register("bots.items.show", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3676,7 +3853,7 @@ func (d *Daemon) registerBotsItemMethods(r *rpc.Router, st *botsAutoState) {
 				counts["open"]++
 			}
 		}
-		return map[string]any{"items": out, "counts": counts}, nil
+		return map[string]any{"items": out, "counts": counts, "seenEventId": "0"}, nil
 	})
 	r.Register("bots.items.owner.show", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -3738,12 +3915,16 @@ func (d *Daemon) registerBotsItemMethods(r *rpc.Router, st *botsAutoState) {
 	})
 	r.Register("bots.items.owner.opened", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID string `json:"id"`
+			ID    string `json:"id"`
+			BotID string `json:"botId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(p.ID) == "" {
+			if strings.TrimSpace(p.BotID) != "" {
+				return map[string]any{"ok": true, "botId": p.BotID, "seenEventId": "0"}, nil
+			}
 			return nil, fmt.Errorf("%w: item id is required", contracts.ErrInvalidParams)
 		}
 		st.mu.Lock()

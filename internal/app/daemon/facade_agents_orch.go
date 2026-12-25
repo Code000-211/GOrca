@@ -60,6 +60,7 @@ const (
 // d.agentRegistry, d.agentStatus, d.mcpHost, d.usage, d.rateLimits, or d.events.
 func (d *Daemon) registerAgentsOrchDomainFacades(r *rpc.Router) {
 	st := newAgentsOrchState(d)
+	d.setAgentsOrchState(st)
 	st.hydrate(context.Background())
 	d.AddCleanup(st.cleanup)
 
@@ -1590,6 +1591,133 @@ func (s *agentsOrchState) getOrLoadSession(ctx context.Context, sessionID string
 		}
 	}
 	return nil, fmt.Errorf("%w: agent session %q not found", contracts.ErrInvalidState, sessionID)
+}
+
+// resolveBotChatSession checks whether sid belongs to a Bot chat (either a record in
+// bots.auto.state.chats or a bot's home chatSessionId) and returns the canonical
+// sessionId, folder worktreeId ("folder:<slug>"), agent, and title.
+func (s *agentsOrchState) resolveBotChatSession(ctx context.Context, sid string) (sessionID, worktreeID, agent, title string, ok bool) {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return "", "", "", "", false
+	}
+	var snap botsAutoPersistedState
+	if s.d.store != nil {
+		if rec, found, err := s.d.store.GetSetting(ctx, botsAutoStateKey); err == nil && found && strings.TrimSpace(rec.ValueJSON) != "" {
+			_ = json.Unmarshal([]byte(rec.ValueJSON), &snap)
+		}
+	}
+
+	var (
+		botID     string
+		chatTitle string
+	)
+	if snap.Chats != nil {
+		if rec := snap.Chats[sid]; rec != nil {
+			botID = strings.TrimSpace(rec.BotID)
+			chatTitle = strings.TrimSpace(rec.Title)
+			ok = true
+		}
+	}
+	if botID == "" && snap.BotMeta != nil {
+		for id, m := range snap.BotMeta {
+			if m != nil && m.ChatSessionID != nil && strings.TrimSpace(*m.ChatSessionID) == sid {
+				botID = id
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok {
+		return "", "", "", "", false
+	}
+
+	var (
+		botName  string
+		botAgent string
+		folder   string
+	)
+	if botID != "" && s.d.botEngine != nil {
+		if b, err := s.d.botEngine.Get(botID); err == nil {
+			botName = strings.TrimSpace(b.Name)
+			botAgent = strings.TrimSpace(b.Agent)
+		}
+	}
+	if botID != "" && snap.BotMeta != nil {
+		if m := snap.BotMeta[botID]; m != nil {
+			folder = strings.TrimSpace(m.Folder)
+		}
+	}
+	folder = botFolderSlug(folder, botID, botName, sid)
+	worktreeID = "folder:" + folder
+	agent = firstNonEmpty(botAgent, pi.MicroPiAgentID)
+	title = firstNonEmpty(chatTitle, botName, "Bot Chat")
+	return sid, worktreeID, agent, title, true
+}
+
+// ensureMaterializedSession returns an existing aoSessionMeta or materializes a
+// persistent structured chat session (e.g. for a Bot home/thread chat) so
+// agentSession.reveal / history / send / hold all operate on it seamlessly.
+func (s *agentsOrchState) ensureMaterializedSession(ctx context.Context, sid, worktreeID, agent, title string) *aoSessionMeta {
+	ensureJournal := func(m *aoSessionMeta) {
+		if s.d.journal != nil && m != nil {
+			if _, err := s.d.journal.GetSession(m.ID); err != nil {
+				_, _ = s.d.journal.CreateSession(ctx, chat.ChatSession{
+					ID:         m.ID,
+					Title:      m.Title,
+					WorktreeID: m.WorktreeID,
+					Agent:      m.Agent,
+				})
+			}
+		}
+	}
+	if existing, err := s.getOrLoadSession(ctx, sid); err == nil && existing != nil {
+		if existing.WorktreeID == "" && worktreeID != "" {
+			s.mu.Lock()
+			existing.WorktreeID = worktreeID
+			s.mu.Unlock()
+			_ = s.persistSessionMeta(ctx, existing)
+		}
+		ensureJournal(existing)
+		if s.structured != nil {
+			s.structured.EnsureSession(existing.ID, existing.WorktreeID, existing.Agent, "", existing.Model, "")
+		}
+		return existing
+	}
+	wtID := strings.TrimSpace(worktreeID)
+	folder := strings.TrimPrefix(wtID, "folder:")
+	if folder == "" {
+		folder = botFolderSlug(sid)
+	}
+	cwd := s.d.botHomeFolderPath(folder)
+	agent = firstNonEmpty(strings.TrimSpace(agent), pi.MicroPiAgentID)
+	title = firstNonEmpty(strings.TrimSpace(title), "Bot Chat")
+	now := nowISO()
+	meta := &aoSessionMeta{
+		ID:         sid,
+		Agent:      agent,
+		Title:      title,
+		WorktreeID: wtID,
+		CWD:        cwd,
+		Status:     "idle",
+		Options:    make(map[string]any),
+		Holds:      make(map[string]string),
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	}
+	s.mu.Lock()
+	if cur := s.sessions[sid]; cur != nil {
+		meta = cur
+	} else {
+		s.sessions[sid] = meta
+	}
+	s.mu.Unlock()
+	ensureJournal(meta)
+	_ = s.persistSessionMeta(ctx, meta)
+	if s.structured != nil {
+		s.structured.EnsureSession(meta.ID, meta.WorktreeID, meta.Agent, "", meta.Model, "")
+	}
+	return meta
 }
 
 func (s *agentsOrchState) recordSubscription(topic, targetID string) aoSubscription {
@@ -4132,6 +4260,9 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			st.mu.Unlock()
 		}
 		fence, cursor, page := st.structured.EnsureSession(cp.ID, cp.WorktreeID, cp.Agent, p.TabID, cp.Model, effort)
+		if wtClean := wsStripIDPrefix(cp.WorktreeID); wtClean != "" {
+			d.EnsureAgentSessionTab(ctx, wtClean, cp.ID, cp.Agent, cp.Title)
+		}
 		var firstSub *structuredSubmission
 		if p.FirstMessage != nil && len(p.FirstMessage.Body.Blocks) > 0 {
 			text, blocks := extractBlocksText(p.FirstMessage.Body.Blocks)
@@ -4440,9 +4571,32 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		}
 		meta, err := st.getOrLoadSession(ctx, p.SessionID)
 		if err != nil {
-			return nil, err
+			// Also check Bot chats (`bchat-*`) and materialize a structured session if found.
+			if sid, wtID, agent, title, ok := st.resolveBotChatSession(ctx, p.SessionID); ok {
+				meta = st.ensureMaterializedSession(ctx, sid, wtID, agent, title)
+			} else {
+				return map[string]any{
+					"ok": false,
+					"refusal": map[string]any{
+						"code":    "agent_session_identity_required",
+						"message": err.Error(),
+					},
+				}, nil
+			}
 		}
-		return map[string]any{"revealed": true, "sessionId": meta.ID, "worktreeId": meta.WorktreeID, "cwd": meta.CWD}, nil
+		wtID := wsStripIDPrefix(meta.WorktreeID)
+		if wtID != "" {
+			d.EnsureAgentSessionTab(ctx, wtID, meta.ID, meta.Agent, meta.Title)
+		}
+		return map[string]any{
+			"ok":          true,
+			"revealed":    true,
+			"sessionId":   meta.ID,
+			"workspaceId": wtID,
+			"worktreeId":  wtID,
+			"agent":       firstNonEmpty(meta.Agent, pi.MicroPiAgentID),
+			"cwd":         meta.CWD,
+		}, nil
 	})
 
 	r.Register("agentSession.hold", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -5873,7 +6027,31 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		hs := meta.clone().HandoffStatus
 		st.mu.Unlock()
 		if hs == nil {
-			hs = map[string]any{"status": "none", "sessionId": p.SessionID}
+			hs = map[string]any{
+				"status":      "none",
+				"sessionId":   p.SessionID,
+				"owner":       "native",
+				"direction":   nil,
+				"phase":       "idle",
+				"stage":       nil,
+				"operationId": nil,
+			}
+		} else {
+			if _, ok := hs["owner"]; !ok {
+				hs["owner"] = "native"
+			}
+			if _, ok := hs["direction"]; !ok {
+				hs["direction"] = nil
+			}
+			if _, ok := hs["phase"]; !ok {
+				hs["phase"] = "idle"
+			}
+			if _, ok := hs["stage"]; !ok {
+				hs["stage"] = nil
+			}
+			if _, ok := hs["operationId"]; !ok {
+				hs["operationId"] = nil
+			}
 		}
 		return hs, nil
 	})
@@ -7700,17 +7878,35 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		st.mu.Lock()
 		addr, ok := st.orch.SessionAddresses[p.SessionID]
 		if !ok {
-			addr = fmt.Sprintf("orca://%s/session/%s", d.cfg.HostID, p.SessionID)
+			addr = "orca_session_id:" + p.SessionID
 			st.orch.SessionAddresses[p.SessionID] = addr
 		}
 		st.mu.Unlock()
 		if !ok {
 			_ = st.persistOrch(ctx)
 		}
-		return map[string]any{"sessionId": p.SessionID, "address": addr}, nil
+		return map[string]any{
+			"orcaSessionId": p.SessionID,
+			"sessionId":     p.SessionID,
+			"address":       addr,
+		}, nil
 	})
 
-	r.Register("orchestration.partyLocation", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	extractSessionIDFromParty := func(address, sessionID string) string {
+		if strings.TrimSpace(sessionID) != "" {
+			return strings.TrimSpace(sessionID)
+		}
+		a := strings.TrimSpace(address)
+		if strings.HasPrefix(a, "orca_session_id:") {
+			return strings.TrimSpace(strings.TrimPrefix(a, "orca_session_id:"))
+		}
+		if idx := strings.LastIndex(a, "/session/"); idx >= 0 {
+			return strings.TrimSpace(a[idx+len("/session/"):])
+		}
+		return ""
+	}
+
+	r.Register("orchestration.partyLocation", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			Address   string `json:"address"`
 			SessionID string `json:"sessionId"`
@@ -7718,23 +7914,98 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		sid := extractSessionIDFromParty(p.Address, p.SessionID)
+
 		st.mu.Lock()
-		defer st.mu.Unlock()
 		if p.Address != "" {
 			if pt, ok := st.orch.Parties[p.Address]; ok {
-				return *pt, nil
+				cp := *pt
+				st.mu.Unlock()
+				wtID := wsStripIDPrefix(cp.WorktreeID)
+				out := map[string]any{
+					"address":    cp.Address,
+					"sessionId":  firstNonEmpty(cp.SessionID, sid),
+					"worktreeId": wtID,
+					"hostId":     firstNonEmpty(cp.HostID, d.cfg.HostID),
+					"openedAt":   cp.OpenedAt,
+				}
+				if out["sessionId"] != "" && wtID != "" {
+					out["location"] = map[string]any{
+						"kind":       "chat",
+						"sessionId":  out["sessionId"],
+						"worktreeId": wtID,
+					}
+				} else {
+					out["location"] = nil
+				}
+				return out, nil
 			}
 		}
-		if p.SessionID != "" {
-			addr := st.orch.SessionAddresses[p.SessionID]
-			if addr != "" {
+		if sid != "" {
+			if addr := st.orch.SessionAddresses[sid]; addr != "" {
 				if pt, ok := st.orch.Parties[addr]; ok {
-					return *pt, nil
+					cp := *pt
+					st.mu.Unlock()
+					wtID := wsStripIDPrefix(cp.WorktreeID)
+					out := map[string]any{
+						"address":    cp.Address,
+						"sessionId":  sid,
+						"worktreeId": wtID,
+						"hostId":     firstNonEmpty(cp.HostID, d.cfg.HostID),
+						"openedAt":   cp.OpenedAt,
+					}
+					if wtID != "" {
+						out["location"] = map[string]any{
+							"kind":       "chat",
+							"sessionId":  sid,
+							"worktreeId": wtID,
+						}
+					} else {
+						out["location"] = nil
+					}
+					return out, nil
 				}
 			}
-			return map[string]any{"sessionId": p.SessionID, "address": addr, "hostId": d.cfg.HostID}, nil
 		}
-		return nil, fmt.Errorf("%w: party not found", contracts.ErrInvalidState)
+		st.mu.Unlock()
+
+		// Resolve directly from structured sessions or Bot chats!
+		if sid != "" {
+			if meta, err := st.getOrLoadSession(ctx, sid); err == nil {
+				wtID := wsStripIDPrefix(meta.WorktreeID)
+				addr := firstNonEmpty(p.Address, "orca_session_id:"+sid)
+				return map[string]any{
+					"location": map[string]any{
+						"kind":       "chat",
+						"sessionId":  sid,
+						"worktreeId": wtID,
+					},
+					"address":    addr,
+					"sessionId":  sid,
+					"worktreeId": wtID,
+					"hostId":     d.cfg.HostID,
+				}, nil
+			}
+			if bsid, wtID, agent, title, ok := st.resolveBotChatSession(ctx, sid); ok {
+				meta := st.ensureMaterializedSession(ctx, bsid, wtID, agent, title)
+				d.EnsureAgentSessionTab(ctx, wtID, meta.ID, meta.Agent, meta.Title)
+				addr := firstNonEmpty(p.Address, "orca_session_id:"+bsid)
+				return map[string]any{
+					"location": map[string]any{
+						"kind":       "chat",
+						"sessionId":  bsid,
+						"worktreeId": wtID,
+					},
+					"address":    addr,
+					"sessionId":  bsid,
+					"worktreeId": wtID,
+					"hostId":     d.cfg.HostID,
+				}, nil
+			}
+		}
+
+		// Per upstream OrchestrationPartyLocationResult contract: unknown party returns { location: null }.
+		return map[string]any{"location": nil, "address": p.Address, "sessionId": sid, "hostId": d.cfg.HostID}, nil
 	})
 
 	r.Register("orchestration.partyOpen", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -7746,31 +8017,69 @@ func (d *Daemon) registerOrchestrationNamespace(r *rpc.Router, st *agentsOrchSta
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		sid := extractSessionIDFromParty(p.Address, p.SessionID)
+		wtID := wsStripIDPrefix(p.WorktreeID)
+		agent := ""
+		title := ""
+
+		if sid != "" {
+			if meta, err := st.getOrLoadSession(ctx, sid); err == nil {
+				wtID = firstNonEmpty(wtID, wsStripIDPrefix(meta.WorktreeID))
+				agent = meta.Agent
+				title = meta.Title
+			} else if bsid, bwt, bagent, btitle, ok := st.resolveBotChatSession(ctx, sid); ok {
+				sid = bsid
+				wtID = firstNonEmpty(wtID, bwt)
+				agent = bagent
+				title = btitle
+				meta = st.ensureMaterializedSession(ctx, sid, wtID, agent, title)
+				wtID = wsStripIDPrefix(meta.WorktreeID)
+			}
+		}
+
 		addr := p.Address
-		if addr == "" && p.SessionID != "" {
-			addr = fmt.Sprintf("orca://%s/session/%s", d.cfg.HostID, p.SessionID)
+		if addr == "" && sid != "" {
+			addr = "orca_session_id:" + sid
 		}
 		if addr == "" {
 			addr = st.nextID("party")
 		}
+		if sid != "" && wtID != "" {
+			d.EnsureAgentSessionTab(ctx, wtID, sid, agent, title)
+		}
 		pt := aoParty{
 			Address:    addr,
-			SessionID:  p.SessionID,
-			WorktreeID: p.WorktreeID,
+			SessionID:  sid,
+			WorktreeID: wtID,
 			HostID:     d.cfg.HostID,
 			OpenedAt:   nowISO(),
 		}
 		st.mu.Lock()
 		cp := pt
 		st.orch.Parties[addr] = &cp
-		if p.SessionID != "" {
-			st.orch.SessionAddresses[p.SessionID] = addr
+		if sid != "" {
+			st.orch.SessionAddresses[sid] = addr
 		}
 		st.mu.Unlock()
 		if err := st.persistOrch(ctx); err != nil {
 			return nil, err
 		}
-		return pt, nil
+		var loc any
+		if sid != "" && wtID != "" {
+			loc = map[string]any{
+				"kind":       "chat",
+				"sessionId":  sid,
+				"worktreeId": wtID,
+			}
+		}
+		return map[string]any{
+			"location":   loc,
+			"address":    pt.Address,
+			"sessionId":  pt.SessionID,
+			"worktreeId": pt.WorktreeID,
+			"hostId":     pt.HostID,
+			"openedAt":   pt.OpenedAt,
+		}, nil
 	})
 
 	// --- Peer Mail ---

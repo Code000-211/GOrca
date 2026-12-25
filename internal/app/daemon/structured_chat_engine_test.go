@@ -223,3 +223,102 @@ done
 		t.Fatalf("expected 2 nativeChat messages from µPi JSONL, got %+v", ncRes)
 	}
 }
+
+func TestBotChatPartyLocationRevealAndAgentTab(t *testing.T) {
+	d, r, ctx := newTestAgentsOrchDaemon(t)
+	d.registerBotsAutoDomainFacades(r)
+	d.registerTerminalUIDomainFacades(r)
+
+	// 1. Create a µPi bot and open its Home Chat.
+	botRes := aoCallOK(t, ctx, r, "bots.create", map[string]any{
+		"name":  "Paco",
+		"agent": "micropi",
+	})
+	botID, _ := botRes["id"].(string)
+	if botID == "" {
+		t.Fatalf("expected bot id, got %+v", botRes)
+	}
+	openRes := aoCallOK(t, ctx, r, "bots.chat.open", map[string]any{"botId": botID})
+	chatSID, _ := openRes["sessionId"].(string)
+	if chatSID == "" {
+		t.Fatalf("expected sessionId from bots.chat.open, got %+v", openRes)
+	}
+
+	// Re-calling bots.chat.open without chatId reuses the bot's Home chatSessionId.
+	openRes2 := aoCallOK(t, ctx, r, "bots.chat.open", map[string]any{"botId": botID})
+	if openRes2["sessionId"] != chatSID {
+		t.Fatalf("expected bots.chat.open to reuse %q, got %+v", chatSID, openRes2)
+	}
+
+	// 2. Unknown party MUST return { location: null }, NEVER an RPC error ("party not found").
+	missingLoc := aoCallOK(t, ctx, r, "orchestration.partyLocation", map[string]any{
+		"address": "orca_session_id:does-not-exist",
+	})
+	if missingLoc["location"] != nil {
+		t.Fatalf("expected location=nil for unknown party, got %+v", missingLoc)
+	}
+
+	// 3. Known bot chat resolves to { location: { kind: "chat", sessionId, worktreeId } }.
+	partyLoc := aoCallOK(t, ctx, r, "orchestration.partyLocation", map[string]any{
+		"address": "orca_session_id:" + chatSID,
+	})
+	loc, _ := partyLoc["location"].(map[string]any)
+	if loc == nil || loc["kind"] != "chat" || loc["sessionId"] != chatSID || loc["worktreeId"] == "" {
+		t.Fatalf("expected chat location for bot chat, got %+v", partyLoc)
+	}
+
+	// 4. agentSession.reveal returns ok=true with workspaceId & agent and ensures the agent-session tab.
+	revealRes := aoCallOK(t, ctx, r, "agentSession.reveal", map[string]any{
+		"sessionId": chatSID,
+	})
+	if ok, _ := revealRes["ok"].(bool); !ok || revealRes["workspaceId"] != loc["worktreeId"] || revealRes["agent"] != "micropi" {
+		t.Fatalf("unexpected agentSession.reveal reply: %+v", revealRes)
+	}
+
+	// 5. session.tabs.list exposes the materialized agent-session tab and session.tabs.activate works.
+	tabsRes := aoCallOK(t, ctx, r, "session.tabs.list", map[string]any{
+		"worktreeId": loc["worktreeId"],
+	})
+	tabs, _ := tabsRes["tabs"].([]any)
+	foundTab := false
+	for _, raw := range tabs {
+		tab, _ := raw.(map[string]any)
+		if tab["type"] == "agent-session" && tab["sessionId"] == chatSID && tab["id"] == "agent-session:"+chatSID {
+			foundTab = true
+			break
+		}
+	}
+	if !foundTab {
+		t.Fatalf("expected agent-session tab with id agent-session:%s in session.tabs.list, got %+v", chatSID, tabsRes)
+	}
+	aoCallOK(t, ctx, r, "session.tabs.activate", map[string]any{
+		"worktree": "id:" + loc["worktreeId"].(string),
+		"tabId":    "agent-session:" + chatSID,
+	})
+
+	// 6. agentSession.handoffStatus reports owner="native" so Orca mounts the native chat view.
+	hsRes := aoCallOK(t, ctx, r, "agentSession.handoffStatus", map[string]any{
+		"sessionId": chatSID,
+	})
+	if hsRes["owner"] != "native" || hsRes["phase"] != "idle" {
+		t.Fatalf("expected owner=native & phase=idle from agentSession.handoffStatus, got %+v", hsRes)
+	}
+
+	// 7. session.tabs.subscribe returns an initial type="snapshot" frame with the agent-session tab.
+	subRes := aoCallOK(t, ctx, r, "session.tabs.subscribe", map[string]any{
+		"worktree": "id:" + loc["worktreeId"].(string),
+	})
+	if subRes["type"] != "snapshot" {
+		t.Fatalf("expected type=snapshot from session.tabs.subscribe, got %+v", subRes)
+	}
+	subTabs, _ := subRes["tabs"].([]any)
+	if len(subTabs) == 0 {
+		t.Fatalf("expected tabs in session.tabs.subscribe snapshot, got %+v", subRes)
+	}
+
+	// 8. bots.items.owner.list includes seenEventId so Bot Home items finish loading cleanly.
+	itemsRes := aoCallOK(t, ctx, r, "bots.items.owner.list", map[string]any{"botId": botID, "summary": true})
+	if _, ok := itemsRes["seenEventId"].(string); !ok {
+		t.Fatalf("expected string seenEventId in bots.items.owner.list, got %+v", itemsRes)
+	}
+}
