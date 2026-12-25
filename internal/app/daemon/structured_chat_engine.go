@@ -90,6 +90,7 @@ type structuredSession struct {
 	lastToolInput         string
 	latestPrompt          string
 	lastAssistantMessage  string
+	lastTurnError         string
 	status                string // "" | "working" | "idle" | "attention"
 	statusStartedAt       int64
 	updatedAt             int64
@@ -710,6 +711,21 @@ func (e *structuredChatEngine) HandlePiRecord(sessionID string, rec map[string]a
 				}
 			}
 		}
+		// Surface provider/API errors (e.g. 429 quota exceeded) cleanly instead of silently finishing empty.
+		stopReason, _ := msg["stopReason"].(string)
+		rawErrMsg, _ := msg["errorMessage"].(string)
+		if (stopReason == "error" || strings.TrimSpace(rawErrMsg) != "") && s.lastTurnError == "" {
+			cleanErr := formatPiErrorMessage(rawErrMsg)
+			if cleanErr == "" {
+				cleanErr = "Agent request failed"
+			}
+			s.lastTurnError = cleanErr
+			s.lastAssistantMessage = cleanErr
+			changed = append(changed, s.appendItemLocked("", s.currentTurnScopeLocked(), map[string]any{
+				"kind": "status",
+				"text": cleanErr,
+			}))
+		}
 		// Prepare for possible subsequent assistant message after tool execution.
 		s.activeAssistantItemID = ""
 		s.activeAssistantText.Reset()
@@ -717,6 +733,25 @@ func (e *structuredChatEngine) HandlePiRecord(sessionID string, rec map[string]a
 		s.activeReasoningItemID = ""
 		s.activeReasoningText.Reset()
 		s.activeReasoningDeltas = false
+
+	case "turn_end":
+		msg, _ := rec["message"].(map[string]any)
+		if msg != nil && s.lastTurnError == "" {
+			stopReason, _ := msg["stopReason"].(string)
+			rawErrMsg, _ := msg["errorMessage"].(string)
+			if stopReason == "error" || strings.TrimSpace(rawErrMsg) != "" {
+				cleanErr := formatPiErrorMessage(rawErrMsg)
+				if cleanErr == "" {
+					cleanErr = "Agent request failed"
+				}
+				s.lastTurnError = cleanErr
+				s.lastAssistantMessage = cleanErr
+				changed = append(changed, s.appendItemLocked("", s.currentTurnScopeLocked(), map[string]any{
+					"kind": "status",
+					"text": cleanErr,
+				}))
+			}
+		}
 
 	case "tool_execution_start":
 		callID, _ := rec["toolCallId"].(string)
@@ -799,8 +834,13 @@ func (e *structuredChatEngine) HandlePiRecord(sessionID string, rec map[string]a
 		}
 
 	case "agent_end", "agent_settled":
-		// Mark turn completed only when the whole agent run finishes (tool turns emit turn_end before continuing).
-		changed = append(changed, s.completeActiveTurnLocked("completed", "")...)
+		// Mark turn completed (or failed if provider returned an error) when the run finishes.
+		turnState := "completed"
+		if s.lastTurnError != "" {
+			turnState = "failed"
+			s.lastTurnError = ""
+		}
+		changed = append(changed, s.completeActiveTurnLocked(turnState, "")...)
 		s.status = "idle"
 		s.statusStartedAt = time.Now().UnixMilli()
 		s.lastToolName = ""
@@ -869,6 +909,70 @@ func (e *structuredChatEngine) AppendAssistantText(sessionID, text string, appen
 	sessSubs := e.snapshotSessionSubsLocked(s)
 	e.mu.Unlock()
 	e.emitBatch(sessSubs, sessionID, batchFrame)
+}
+
+// DeleteSession removes in-memory state for a deleted structured chat session.
+func (e *structuredChatEngine) DeleteSession(sessionID string) {
+	e.mu.Lock()
+	delete(e.sessions, sessionID)
+	e.mu.Unlock()
+}
+
+// formatPiErrorMessage unwraps nested JSON error payloads (e.g. Google/OpenAI 429 JSON)
+// into a concise, human-readable single-paragraph message.
+func formatPiErrorMessage(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var code float64
+	var status string
+	for depth := 0; depth < 3; depth++ {
+		if !strings.HasPrefix(s, "{") {
+			break
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(s), &obj) != nil {
+			break
+		}
+		errObj, _ := obj["error"].(map[string]any)
+		if errObj == nil {
+			errObj = obj
+		}
+		if c, ok := errObj["code"].(float64); ok && c > 0 {
+			code = c
+		}
+		if st, ok := errObj["status"].(string); ok && strings.TrimSpace(st) != "" {
+			status = strings.TrimSpace(st)
+		}
+		if msg, ok := errObj["message"].(string); ok && strings.TrimSpace(msg) != "" {
+			s = strings.TrimSpace(msg)
+			continue
+		}
+		break
+	}
+	// Keep the message concise (first 2 non-empty lines, max 320 chars).
+	var lines []string
+	for _, line := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(line)
+		if t != "" {
+			lines = append(lines, t)
+			if len(lines) >= 2 {
+				break
+			}
+		}
+	}
+	out := strings.Join(lines, " ")
+	if len(out) > 320 {
+		out = out[:317] + "..."
+	}
+	if code > 0 && status != "" {
+		return fmt.Sprintf("Fehler (%d %s): %s", int(code), status, out)
+	}
+	if code > 0 {
+		return fmt.Sprintf("Fehler (%d): %s", int(code), out)
+	}
+	return "Fehler: " + out
 }
 
 // FinishTurn transitions any running turn to completed/interrupted and emits status=idle.

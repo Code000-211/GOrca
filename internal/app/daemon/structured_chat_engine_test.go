@@ -321,4 +321,78 @@ func TestBotChatPartyLocationRevealAndAgentTab(t *testing.T) {
 	if _, ok := itemsRes["seenEventId"].(string); !ok {
 		t.Fatalf("expected string seenEventId in bots.items.owner.list, got %+v", itemsRes)
 	}
+
+	// 9. agentSession.delete removes the bot chat, clears its agent-session tab, and returns outcome="deleted".
+	sideRes := aoCallOK(t, ctx, r, "bots.chat.open", map[string]any{
+		"botId":  botID,
+		"chatId": "bchat-side-delete-me",
+		"title":  "Side Chat",
+	})
+	sideSID, _ := sideRes["sessionId"].(string)
+	if sideSID != "bchat-side-delete-me" {
+		t.Fatalf("unexpected side chat id: %+v", sideRes)
+	}
+	delRes := aoCallOK(t, ctx, r, "agentSession.delete", map[string]any{
+		"sessionId": sideSID,
+	})
+	if delRes["outcome"] != "deleted" {
+		t.Fatalf("expected outcome=deleted from agentSession.delete, got %+v", delRes)
+	}
+	chatsAfter := aoCallOK(t, ctx, r, "bots.chats", map[string]any{"botId": botID})
+	for _, raw := range chatsAfter["chats"].([]any) {
+		c, _ := raw.(map[string]any)
+		if c["id"] == sideSID {
+			t.Fatalf("deleted bot chat %q still present in bots.chats: %+v", sideSID, chatsAfter)
+		}
+	}
+	tabsAfter := aoCallOK(t, ctx, r, "session.tabs.list", map[string]any{"worktreeId": loc["worktreeId"]})
+	for _, raw := range tabsAfter["tabs"].([]any) {
+		tab, _ := raw.(map[string]any)
+		if tab["sessionId"] == sideSID {
+			t.Fatalf("deleted bot chat tab %q still present in session.tabs.list: %+v", sideSID, tabsAfter)
+		}
+	}
+}
+
+func TestStructuredChatEngineFormatsPiProviderError(t *testing.T) {
+	eng := newStructuredChatEngine()
+	eng.EnsureSession("s-err", "folder:bot-1", "micropi", "agent-session:s-err", "google/gemini-4-neon", "low")
+	eng.RecordUserTurn("s-err", "folder:bot-1", "micropi", "c-1", "fp-1", "hallo", []map[string]any{{"type": "text", "text": "hallo"}})
+
+	nestedErr := `{"error":{"message":"{\"error\":{\"code\":429,\"message\":\"You exceeded your current quota\",\"status\":\"RESOURCE_EXHAUSTED\"}}","code":429,"status":"Too Many Requests"}}`
+	eng.HandlePiRecord("s-err", map[string]any{"type": "agent_start"})
+	eng.HandlePiRecord("s-err", map[string]any{
+		"type": "message_end",
+		"message": map[string]any{
+			"role":         "assistant",
+			"content":      []any{},
+			"stopReason":   "error",
+			"errorMessage": nestedErr,
+		},
+	})
+	eng.HandlePiRecord("s-err", map[string]any{"type": "agent_end"})
+
+	page := eng.HistoryPage("s-err", "tail")
+	items, _ := page["items"].([]structuredRenderItem)
+	var sawQuotaErr, sawFailedTurn, sawRawAgentEnd bool
+	for _, it := range items {
+		switch it.Body["kind"] {
+		case "status":
+			txt, _ := it.Body["text"].(string)
+			if txt == "agent_end" {
+				sawRawAgentEnd = true
+			}
+			if txt != "" && txt != "agent_end" && len(txt) > 10 && txt[:6] == "Fehler" {
+				sawQuotaErr = true
+			}
+		case "turn":
+			if it.Body["state"] == "failed" {
+				sawFailedTurn = true
+			}
+		}
+	}
+	if !sawQuotaErr || !sawFailedTurn || sawRawAgentEnd {
+		t.Fatalf("unexpected error turn rendering: sawQuotaErr=%v sawFailedTurn=%v sawRawAgentEnd=%v items=%+v",
+			sawQuotaErr, sawFailedTurn, sawRawAgentEnd, items)
+	}
 }

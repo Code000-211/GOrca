@@ -185,6 +185,7 @@ type Daemon struct {
 	termMuxGenSeq      uint64
 	termUIState        *terminalUIState
 	agentsOrchState    *agentsOrchState
+	botsAutoState      *botsAutoState
 
 	// T-07: Option-C CDP browser pool.
 	browserPool     *browserpool.Pool
@@ -1265,6 +1266,19 @@ func (d *Daemon) setAgentsOrchState(st *agentsOrchState) {
 func (d *Daemon) getAgentsOrchState() *agentsOrchState {
 	d.ptyStreamsMu.Lock()
 	st := d.agentsOrchState
+	d.ptyStreamsMu.Unlock()
+	return st
+}
+
+func (d *Daemon) setBotsAutoState(st *botsAutoState) {
+	d.ptyStreamsMu.Lock()
+	d.botsAutoState = st
+	d.ptyStreamsMu.Unlock()
+}
+
+func (d *Daemon) getBotsAutoState() *botsAutoState {
+	d.ptyStreamsMu.Lock()
+	st := d.botsAutoState
 	d.ptyStreamsMu.Unlock()
 	return st
 }

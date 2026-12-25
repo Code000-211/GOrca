@@ -43,6 +43,7 @@ const (
 // not_implemented.
 func (d *Daemon) registerBotsAutoDomainFacades(r *rpc.Router) {
 	st := newBotsAutoStateForDaemon(d)
+	d.setBotsAutoState(st)
 	d.registerBotsAutoCleanup(st)
 
 	d.registerAutomationDomainMethods(r, st)
@@ -2779,6 +2780,59 @@ func (d *Daemon) registerBotsCoreMethods(r *rpc.Router, st *botsAutoState) {
 // =====================================================================
 // 4B. bots chats & chatTree (10 methods)
 // =====================================================================
+
+// DeleteBotChat removes a bot chat record from bots.auto.state (and clears
+// botMeta[botId].ChatSessionID if it matched), persists the state, and emits a
+// bots.changed notification so the sidebar removes the chat cleanly.
+func (d *Daemon) DeleteBotChat(ctx context.Context, sessionID string) (string, bool) {
+	st := d.getBotsAutoState()
+	sid := strings.TrimSpace(sessionID)
+	if st == nil || sid == "" {
+		return "", false
+	}
+	d.hydrateBotsAutoState(ctx, st)
+	var (
+		botID   string
+		changed bool
+	)
+	st.mu.Lock()
+	if rec, ok := st.chats[sid]; ok {
+		botID = rec.BotID
+		delete(st.chats, sid)
+		changed = true
+	}
+	for id, m := range st.botMeta {
+		if m != nil && m.ChatSessionID != nil && strings.TrimSpace(*m.ChatSessionID) == sid {
+			if botID == "" {
+				botID = id
+			}
+			m.ChatSessionID = nil
+			changed = true
+		}
+	}
+	for id, adopted := range st.homeAdopted {
+		if adopted == sid {
+			delete(st.homeAdopted, id)
+			changed = true
+		}
+	}
+	st.mu.Unlock()
+	if !changed {
+		return "", false
+	}
+	d.persistBotsAutoState(ctx, st)
+	if botID != "" {
+		d.recordBotNotice(botID, "chat_deleted", "agentSession.delete", []string{"chats"}, map[string]string{"sessionId": sid})
+	}
+	if evBus := d.getEvents(); evBus != nil {
+		evBus.Publish("bots.changed", map[string]any{
+			"botIds":    []string{botID},
+			"kinds":     []string{"chats"},
+			"sessionId": sid,
+		})
+	}
+	return botID, true
+}
 
 func (d *Daemon) registerBotsChatMethods(r *rpc.Router, st *botsAutoState) {
 	openChat := func(ctx context.Context, params json.RawMessage) (any, error) {

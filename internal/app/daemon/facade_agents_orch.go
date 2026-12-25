@@ -1171,7 +1171,7 @@ func (s *agentsOrchState) getOrCreateLiveDriver(meta *aoSessionMeta, kind, binPa
 						tool, _ := ev.Record["toolName"].(string)
 						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventToolResult, extractPiRecordText(ev.Record), tool, ev.Record)
 					case "agent_end", "agent_settled":
-						s.finishDriverTurn(meta.ID, "idle", ev.Record.Type())
+						s.finishDriverTurn(meta.ID, "idle", "")
 					}
 				case pi.EventDiagnostic:
 					if !s.closing.Load() {
@@ -2439,6 +2439,7 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 			cancel()
 		}
 		if len(discovered) > 0 {
+			defProv, defModel, defThinking := loadMicroPiDefaults()
 			// Count how many providers expose each bare model ID so ambiguous IDs
 			// (e.g. gemini-4-neon across google-ai-ultra / github-copilot / radius)
 			// carry an explicit provider/model ID that `upi --mode rpc` accepts unambiguously.
@@ -2446,6 +2447,8 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 			for _, m := range discovered {
 				idCounts[m.ID]++
 			}
+			var piModels []aoModelSpec
+			defaultIdx := -1
 			for _, m := range discovered {
 				mid := m.ID
 				label := firstNonEmpty(m.Name, m.ID)
@@ -2453,7 +2456,7 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 					mid = m.Provider + "/" + m.ID
 					label = fmt.Sprintf("%s (%s)", label, m.Provider)
 				}
-				models = append(models, aoModelSpec{
+				spec := aoModelSpec{
 					ID:               mid,
 					Agent:            pi.MicroPiAgentID,
 					Label:            label,
@@ -2462,8 +2465,22 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 					Reasoning:        m.Reasoning,
 					ThinkingLevelMap: m.ThinkingLevelMap,
 					Source:           "micropi-rpc",
-				})
+				}
+				if defModel != "" && strings.EqualFold(m.ID, defModel) && (defProv == "" || strings.EqualFold(m.Provider, defProv)) {
+					if defThinking != "" {
+						spec.DefaultEffort = defThinking
+					}
+					defaultIdx = len(piModels)
+				}
+				piModels = append(piModels, spec)
 			}
+			// Promote the user's configured µPi default model to index 0 so Orca picks it by default.
+			if defaultIdx > 0 {
+				defSpec := piModels[defaultIdx]
+				copy(piModels[1:defaultIdx+1], piModels[0:defaultIdx])
+				piModels[0] = defSpec
+			}
+			models = append(models, piModels...)
 		} else {
 			models = append(models, aoModelSpec{ID: "default", Agent: pi.MicroPiAgentID, Label: "µPi Default", Source: "structured-catalog"})
 		}
@@ -2507,6 +2524,33 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 		}
 	}
 	return models
+}
+
+// loadMicroPiDefaults reads defaultProvider/defaultModel/defaultThinkingLevel
+// from ~/.micropi/agent/settings.json (falling back to ~/.pi/agent/settings.json).
+func loadMicroPiDefaults() (provider, model, thinking string) {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return "", "", ""
+	}
+	for _, rel := range []string{
+		filepath.Join(".micropi", "agent", "settings.json"),
+		filepath.Join(".pi", "agent", "settings.json"),
+	} {
+		raw, err := os.ReadFile(filepath.Join(home, rel))
+		if err != nil {
+			continue
+		}
+		var cfg struct {
+			DefaultProvider      string `json:"defaultProvider"`
+			DefaultModel         string `json:"defaultModel"`
+			DefaultThinkingLevel string `json:"defaultThinkingLevel"`
+		}
+		if json.Unmarshal(raw, &cfg) == nil && (cfg.DefaultModel != "" || cfg.DefaultProvider != "") {
+			return strings.TrimSpace(cfg.DefaultProvider), strings.TrimSpace(cfg.DefaultModel), strings.TrimSpace(cfg.DefaultThinkingLevel)
+		}
+	}
+	return "", "", ""
 }
 
 // resolvePiModelAndProvider splits "provider/model" or resolves an unambiguous provider
@@ -4477,7 +4521,16 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := st.persistKV(ctx, aoKVSessionPref+sid, map[string]any{"deleted": true, "deletedAt": nowISO()}); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "sessionId": sid}, nil
+		if st.structured != nil {
+			st.structured.DeleteSession(sid)
+		}
+		d.DeleteBotChat(ctx, sid)
+		d.CloseAgentSessionTab(ctx, sid)
+		return map[string]any{
+			"ok":        true,
+			"outcome":   "deleted",
+			"sessionId": sid,
+		}, nil
 	})
 
 	r.Register("agentSession.rename", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {

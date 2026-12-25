@@ -4884,6 +4884,68 @@ func (d *Daemon) EnsureAgentSessionTab(ctx context.Context, worktreeID, sessionI
 	return tabID
 }
 
+// CloseAgentSessionTab removes any "agent-session" tab for sessionID from
+// session.tabs, persists tabs, and emits session.tabs.closed so live
+// subscribers drop the tab immediately.
+func (d *Daemon) CloseAgentSessionTab(ctx context.Context, sessionID string) bool {
+	st := d.getTerminalUIState()
+	sid := strings.TrimSpace(sessionID)
+	if st == nil || sid == "" {
+		return false
+	}
+	d.ensureTerminalUIHydrated(ctx, st)
+	st.mu.Lock()
+	var (
+		removedID string
+		wtID      string
+	)
+	for id, t := range st.tabs {
+		if t.Kind == "agent-session" && (t.SessionID == sid || id == "agent-session:"+sid) {
+			removedID = id
+			wtID = t.WorktreeID
+			delete(st.tabs, id)
+			break
+		}
+	}
+	if removedID == "" {
+		st.mu.Unlock()
+		return false
+	}
+	newOrder := make([]string, 0, len(st.tabOrder))
+	for _, id := range st.tabOrder {
+		if id != removedID {
+			newOrder = append(newOrder, id)
+		}
+	}
+	st.tabOrder = newOrder
+	if st.activeTabs[wtID] == removedID {
+		delete(st.activeTabs, wtID)
+		for _, id := range st.tabOrder {
+			if t := st.tabs[id]; t != nil && t.WorktreeID == wtID {
+				t.Active = true
+				st.activeTabs[wtID] = id
+				break
+			}
+		}
+	}
+	meta := st.ensureWorktreeTabMetaLocked(wtID)
+	meta.SnapshotVersion++
+	pubEpoch, snapVer := meta.PublicationEpoch, meta.SnapshotVersion
+	st.mu.Unlock()
+
+	d.persistTabs(ctx, st)
+	if d.events != nil {
+		d.events.Publish("session.tabs.closed", map[string]any{
+			"worktreeId":       wtID,
+			"tabId":            removedID,
+			"sessionId":        sid,
+			"publicationEpoch": pubEpoch,
+			"snapshotVersion":  snapVer,
+		})
+	}
+	return true
+}
+
 // registerBrowserSessionTab records a live managed browser tab in session.tabs so
 // paired web/desktop clients materialize it on session.tabs.list.
 func (d *Daemon) registerBrowserSessionTab(ctx context.Context, worktreeID, pageID, profileID, rawURL, title, targetGroupID string, activate bool) (tabID string) {
