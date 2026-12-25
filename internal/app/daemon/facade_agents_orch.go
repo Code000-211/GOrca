@@ -1137,13 +1137,16 @@ func (s *agentsOrchState) getOrCreateLiveDriver(meta *aoSessionMeta, kind, binPa
 			ConnectionConfig: cfg,
 		})
 	case "pi", pi.MicroPiAgentID:
+		launchProv, launchModel := s.resolvePiModelAndProvider(kind, meta.Model)
 		ld.driver = pi.NewDriver(pi.DriverConfig{
 			AgentID: kind,
 			Launch: pi.LaunchConfig{
 				AgentID:      kind,
 				Executable:   binPath,
 				WorktreePath: meta.CWD,
-				Model:        meta.Model,
+				Provider:     launchProv,
+				Model:        launchModel,
+				Effort:       optionString(meta.Options, "effort"),
 				SessionID:    meta.ID,
 			},
 			Approvals:     s.d.approvalBook,
@@ -2308,11 +2311,24 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 			cancel()
 		}
 		if len(discovered) > 0 {
+			// Count how many providers expose each bare model ID so ambiguous IDs
+			// (e.g. gemini-4-neon across google-ai-ultra / github-copilot / radius)
+			// carry an explicit provider/model ID that `upi --mode rpc` accepts unambiguously.
+			idCounts := make(map[string]int, len(discovered))
 			for _, m := range discovered {
+				idCounts[m.ID]++
+			}
+			for _, m := range discovered {
+				mid := m.ID
+				label := firstNonEmpty(m.Name, m.ID)
+				if idCounts[m.ID] > 1 && m.Provider != "" {
+					mid = m.Provider + "/" + m.ID
+					label = fmt.Sprintf("%s (%s)", label, m.Provider)
+				}
 				models = append(models, aoModelSpec{
-					ID:               m.ID,
+					ID:               mid,
 					Agent:            pi.MicroPiAgentID,
-					Label:            firstNonEmpty(m.Name, m.ID),
+					Label:            label,
 					Provider:         m.Provider,
 					ContextWindow:    m.ContextWindow,
 					Reasoning:        m.Reasoning,
@@ -2363,6 +2379,44 @@ func (s *agentsOrchState) buildModelCatalog(agentFilter string) []aoModelSpec {
 		}
 	}
 	return models
+}
+
+// resolvePiModelAndProvider splits "provider/model" or resolves an unambiguous provider
+// from the live µPi/Pi model catalog so `upi --mode rpc --provider <p> --model <m>`
+// never exits with "Model X is ambiguous across providers".
+func (s *agentsOrchState) resolvePiModelAndProvider(agent, rawModel string) (string, string) {
+	m := strings.TrimSpace(rawModel)
+	if m == "" || m == "default" {
+		return "", ""
+	}
+	if prov, id, ok := strings.Cut(m, "/"); ok {
+		return strings.TrimSpace(prov), strings.TrimSpace(id)
+	}
+	catalog := s.buildModelCatalog(agent)
+	preferred := []string{"google-ai-ultra", "google", "openai", "anthropic", "github-copilot"}
+	var matchedProviders []string
+	for _, entry := range catalog {
+		if entry.Provider == "" {
+			continue
+		}
+		if entry.ID == m || strings.HasSuffix(entry.ID, "/"+m) {
+			matchedProviders = append(matchedProviders, entry.Provider)
+		}
+	}
+	if len(matchedProviders) == 1 {
+		return matchedProviders[0], m
+	}
+	if len(matchedProviders) > 1 {
+		for _, pref := range preferred {
+			for _, got := range matchedProviders {
+				if got == pref {
+					return got, m
+				}
+			}
+		}
+		return matchedProviders[0], m
+	}
+	return "", m
 }
 
 func aoModelEffortsFromThinkingMap(tmap map[string]*string, reasoning bool) []aoOptionChoice {
@@ -4985,10 +5039,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 				cmd, _ := json.Marshal(map[string]any{"type": "set_thinking_level", "level": valStr})
 				_ = ld.driver.Send(ctx, cmd)
 			case "model":
-				prov, modelID := "", valStr
-				if a, b, ok := strings.Cut(valStr, "/"); ok {
-					prov, modelID = a, b
-				}
+				prov, modelID := st.resolvePiModelAndProvider(ld.kind, valStr)
 				cmd, _ := json.Marshal(map[string]any{"type": "set_model", "provider": prov, "modelId": modelID})
 				_ = ld.driver.Send(ctx, cmd)
 			}

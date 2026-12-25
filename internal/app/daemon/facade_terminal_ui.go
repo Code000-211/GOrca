@@ -3141,17 +3141,21 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 
 	r.Register("terminal.createAgentSession", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ProviderID  string          `json:"providerId"`
-			AgentID     string          `json:"agentId"`
-			Agent       string          `json:"agent"`
-			SessionID   string          `json:"sessionId"`
-			ID          string          `json:"id"`
-			WorktreeID  string          `json:"worktreeId"`
-			Worktree    string          `json:"worktree"`
-			TabID       string          `json:"tabId"`
-			PaneKey     string          `json:"paneKey"`
-			PaneID      string          `json:"paneId"`
-			LeafID      string          `json:"leafId"`
+			ProviderID  string `json:"providerId"`
+			AgentID     string `json:"agentId"`
+			Agent       string `json:"agent"`
+			SessionID   string `json:"sessionId"`
+			ID          string `json:"id"`
+			WorktreeID  string `json:"worktreeId"`
+			Worktree    string `json:"worktree"`
+			TabID       string `json:"tabId"`
+			PaneKey     string `json:"paneKey"`
+			PaneID      string `json:"paneId"`
+			LeafID      string `json:"leafId"`
+			Placement   *struct {
+				TabID  string `json:"tabId"`
+				LeafID string `json:"leafId"`
+			} `json:"placement,omitempty"`
 			WindowID    string          `json:"windowId"`
 			Title       string          `json:"title"`
 			KeepOpen    bool            `json:"keepOpen"`
@@ -3160,7 +3164,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			Shell       string          `json:"shell"`
 			Command     string          `json:"command"`
 			Args        []string        `json:"args"`
-			AgentArgs   []string        `json:"agentArgs"`
+			AgentArgs   json.RawMessage `json:"agentArgs"`
 			Prompt      string          `json:"prompt"`
 			AgentPrompt string          `json:"agentPrompt"`
 			LaunchCfg   map[string]any  `json:"launchConfig"`
@@ -3178,6 +3182,19 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err != nil {
 			return nil, err
 		}
+		var agentArgsSlice []string
+		if len(p.AgentArgs) > 0 && string(p.AgentArgs) != "null" {
+			var asSlice []string
+			if json.Unmarshal(p.AgentArgs, &asSlice) == nil {
+				agentArgsSlice = asSlice
+			} else {
+				var asStr string
+				if json.Unmarshal(p.AgentArgs, &asStr) == nil && strings.TrimSpace(asStr) != "" {
+					agentArgsSlice = strings.Fields(asStr)
+				}
+			}
+		}
+		d.ensureTerminalUIHydrated(ctx, st)
 		agentID := firstNonEmptyTUI(p.ProviderID, p.AgentID, p.Agent)
 		cols, rows := normalizeDims(p.Cols, p.Rows)
 		sid := firstNonEmptyTUI(p.SessionID, p.ID)
@@ -3186,6 +3203,24 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		}
 		wtID := wsStripIDPrefix(firstNonEmptyTUI(p.WorktreeID, p.Worktree))
 		cwd := d.resolveSessionWorktreeCwd(ctx, wtID, firstNonEmptyTUI(p.StartupCwd, p.Cwd))
+
+		// Upstream web/desktop clients rely on terminal.tabId and terminal.paneKey ("<tabId>:<leafId>")
+		// plus the mirrored tab in session.tabs.list to display and focus the launched agent terminal.
+		placementTabID, placementLeafID := "", ""
+		if p.Placement != nil {
+			placementTabID = strings.TrimSpace(p.Placement.TabID)
+			placementLeafID = strings.TrimSpace(p.Placement.LeafID)
+		}
+		tabID := firstNonEmptyTUI(p.TabID, placementTabID)
+		if tabID == "" {
+			tabID = st.nextID("tab")
+		}
+		leafID := firstNonEmptyTUI(p.LeafID, placementLeafID)
+		if leafID == "" {
+			leafID = st.nextID("leaf")
+		}
+		paneKey := firstNonEmptyTUI(p.PaneKey, tabID+":"+leafID)
+
 		hookURL := d.HookBaseURL()
 		hookToken := d.HookToken()
 		var spec *registry.LaunchSpec
@@ -3194,7 +3229,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 			if resolved, err := d.agentRegistry.ResolveLaunchSpec(registry.LaunchRequest{
 				ProviderID: agentID,
 				SessionID:  sid,
-				PaneKey:    p.PaneKey,
+				PaneKey:    paneKey,
 				WorktreeID: wtID,
 				Cols:       cols,
 				Rows:       rows,
@@ -3238,7 +3273,7 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 					p.Command,
 					p.Args,
 					lc,
-					p.AgentArgs,
+					agentArgsSlice,
 					firstNonEmptyTUI(p.AgentPrompt, p.Prompt),
 				)
 				if title == "" {
@@ -3249,10 +3284,10 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		snap, err := d.spawnTrackedTerminal(ctx, st, spawnTerminalReq{
 			SessionID:  sid,
 			WorktreeID: wtID,
-			TabID:      p.TabID,
-			PaneID:     p.PaneID,
-			PaneKey:    p.PaneKey,
-			LeafID:     p.LeafID,
+			TabID:      tabID,
+			PaneID:     firstNonEmptyTUI(p.PaneID, leafID),
+			PaneKey:    paneKey,
+			LeafID:     leafID,
 			WindowID:   p.WindowID,
 			Title:      title,
 			KeepOpen:   p.KeepOpen,
@@ -3271,7 +3306,53 @@ func (d *Daemon) registerTerminalMethods(r *rpc.Router, st *terminalUIState) {
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"terminal": snap, "launchSpec": launchSpec}, nil
+		if title == "" {
+			title = firstNonEmptyTUI(snap.Title, "Terminal")
+		}
+		// Register tab in the worktree's session tabs so refreshWebRuntimeSessionTabsSnapshot sees it!
+		now := time.Now().UnixMilli()
+		st.mu.Lock()
+		if _, exists := st.tabs[tabID]; !exists {
+			wtMeta := st.ensureWorktreeTabMetaLocked(wtID)
+			groupID := firstNonEmptyTUI(wtMeta.ActiveGroupID, "group-1")
+			for _, t := range st.tabs {
+				if t.WorktreeID == wtID {
+					t.Active = false
+				}
+			}
+			st.activeTabs[wtID] = tabID
+			wtMeta.ActiveGroupID = groupID
+			tab := &tabRecord{
+				ID:          tabID,
+				WorktreeID:  wtID,
+				WindowID:    p.WindowID,
+				GroupID:     groupID,
+				ParentTabID: tabID,
+				LeafID:      snap.LeafID,
+				Kind:        "terminal",
+				Title:       title,
+				SessionID:   snap.SessionID,
+				PaneIDs:     []string{snap.PaneID},
+				Active:      true,
+				Order:       len(st.tabOrder),
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			}
+			st.tabs[tabID] = tab
+			st.tabOrder = append(st.tabOrder, tabID)
+			st.bumpWorktreeSnapshotLocked(wtID)
+			tabView := st.buildSessionTabViewLocked(tab, groupID)
+			st.mu.Unlock()
+			d.persistTabs(ctx, st)
+			d.publishUIEvent("session.tabs.created", tabView)
+		} else {
+			st.mu.Unlock()
+		}
+		return map[string]any{
+			"terminal":    snap,
+			"disposition": "created",
+			"launchSpec":  launchSpec,
+		}, nil
 	})
 
 	r.Register("terminal.ensureAgentSession", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
