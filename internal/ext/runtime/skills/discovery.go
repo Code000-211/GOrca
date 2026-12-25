@@ -33,47 +33,71 @@ func DiscoverLocal(roots []string) ([]SkillRecord, error) {
 			}
 			continue
 		}
-		_ = filepath.WalkDir(absRoot, func(path string, d os.DirEntry, err error) error {
+		visitedDirs := make(map[string]struct{})
+		if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+			visitedDirs[realRoot] = struct{}{}
+		}
+		var scanDir func(dirPath string, depth int)
+		scanDir = func(dirPath string, depth int) {
+			if depth > 6 {
+				return
+			}
+			entries, err := os.ReadDir(dirPath)
 			if err != nil {
-				return nil
+				return
 			}
-			if d.Type()&os.ModeSymlink != 0 {
-				return nil
-			}
-			if d.IsDir() {
-				// Avoid descending into huge VCS/dependency dirs.
-				switch d.Name() {
-				case ".git", "node_modules", "vendor":
-					return filepath.SkipDir
+			for _, d := range entries {
+				full := filepath.Join(dirPath, d.Name())
+				if d.Name() == SkillFilename && d.Type()&os.ModeSymlink == 0 {
+					data, err := readBounded(full, MaxSkillMarkdownBytes+1)
+					if err != nil {
+						continue
+					}
+					meta, _, err := ParseFrontmatter(data)
+					if err != nil {
+						continue
+					}
+					key := meta.Name + "\x00" + dirPath
+					if _, dup := seen[key]; dup {
+						continue
+					}
+					seen[key] = struct{}{}
+					sum := sha256.Sum256(data)
+					records = append(records, SkillRecord{
+						Metadata: meta,
+						Source:   "local",
+						RootDir:  absRoot,
+						Path:     dirPath,
+						Digest:   "sha256:" + hex.EncodeToString(sum[:]),
+					})
+					continue
 				}
-				return nil
+				// Handle both regular subdirectories and symlinked skill directories safely.
+				isDir := d.IsDir()
+				if !isDir && d.Type()&os.ModeSymlink != 0 {
+					if fi, statErr := os.Stat(full); statErr == nil && fi.IsDir() {
+						isDir = true
+					}
+				}
+				if !isDir {
+					continue
+				}
+				switch d.Name() {
+				case ".git", "node_modules", "vendor", ".trash":
+					continue
+				}
+				realTarget, err := filepath.EvalSymlinks(full)
+				if err != nil {
+					continue
+				}
+				if _, seenDir := visitedDirs[realTarget]; seenDir {
+					continue
+				}
+				visitedDirs[realTarget] = struct{}{}
+				scanDir(full, depth+1)
 			}
-			if d.Name() != SkillFilename {
-				return nil
-			}
-			data, err := readBounded(path, MaxSkillMarkdownBytes+1)
-			if err != nil {
-				return nil
-			}
-			meta, _, err := ParseFrontmatter(data)
-			if err != nil {
-				return nil
-			}
-			key := meta.Name + "\x00" + filepath.Dir(path)
-			if _, dup := seen[key]; dup {
-				return nil
-			}
-			seen[key] = struct{}{}
-			sum := sha256.Sum256(data)
-			records = append(records, SkillRecord{
-				Metadata: meta,
-				Source:   "local",
-				RootDir:  absRoot,
-				Path:     filepath.Dir(path),
-				Digest:   "sha256:" + hex.EncodeToString(sum[:]),
-			})
-			return nil
-		})
+		}
+		scanDir(absRoot, 0)
 	}
 	sort.Slice(records, func(i, j int) bool {
 		if records[i].Metadata.Name != records[j].Metadata.Name {

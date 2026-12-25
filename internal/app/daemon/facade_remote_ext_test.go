@@ -41,6 +41,9 @@ var remoteExtExpectedCounts = map[string]int{
 
 func newRemoteExtTestDaemon(t *testing.T) (*Daemon, *rpc.Router, context.Context) {
 	t.Helper()
+	if !strings.HasPrefix(os.Getenv("HOME"), os.TempDir()) {
+		t.Setenv("HOME", t.TempDir())
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	t.Cleanup(cancel)
 
@@ -1047,8 +1050,8 @@ func TestFacadeRemoteExtBundledSkillsPlanAndExecuteLifecycle(t *testing.T) {
 	if err := json.Unmarshal(pb, &rawEntries); err != nil {
 		t.Fatalf("marshal plan skills: %v", err)
 	}
-	if len(rawEntries) != 3 {
-		t.Fatalf("expected 3 default bundled skills, got %d (%+v)", len(rawEntries), planBefore["skills"])
+	if len(rawEntries) != 4 {
+		t.Fatalf("expected 4 default bundled skills, got %d (%+v)", len(rawEntries), planBefore["skills"])
 	}
 	byName := make(map[string]map[string]any, len(rawEntries))
 	for _, entry := range rawEntries {
@@ -1073,7 +1076,7 @@ func TestFacadeRemoteExtBundledSkillsPlanAndExecuteLifecycle(t *testing.T) {
 			t.Fatalf("expected non-nil agents slice for %s, got %#v", name, op["agents"])
 		}
 	}
-	for _, want := range []string{"orca-cli", "orca-computer-use", "orchestration"} {
+	for _, want := range []string{"orca-cli", "orca-computer-use", "orchestration", "orca-places-things"} {
 		if _, exists := byName[want]; !exists {
 			t.Fatalf("missing default bundled skill %q in plan", want)
 		}
@@ -1326,5 +1329,90 @@ func TestFacadeRemoteExtSkillsDiscoverUserAgentRoots(t *testing.T) {
 	})
 	if filtered["count"] != float64(1) {
 		t.Fatalf("expected count=1 for filtered upi-skill, got %+v", filtered)
+	}
+}
+
+func TestFacadeRemoteExtBundledSkillsDeliverToAgentHomesAndDiscoverSymlinks(t *testing.T) {
+	d, r, ctx := newRemoteExtTestDaemon(t)
+	home := os.Getenv("HOME")
+	for _, dir := range []string{
+		filepath.Join(home, ".agents"),
+		filepath.Join(home, ".claude"),
+		filepath.Join(home, ".codex"),
+		filepath.Join(home, ".gemini", "config"),
+	} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	// Write a stale dummy stub into dataRoot/skills/orca-cli/SKILL.md and verify
+	// planBundledOrca detects the digest mismatch and marks it for write (not keep).
+	stalePath := filepath.Join(d.cfg.DataRoot, "skills", "orca-cli", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(stalePath), 0o755); err != nil {
+		t.Fatalf("mkdir stalePath: %v", err)
+	}
+	if err := os.WriteFile(stalePath, []byte("---\nname: orca-cli\ndescription: stale stub\n---\n"), 0o644); err != nil {
+		t.Fatalf("write stale stub: %v", err)
+	}
+
+	plan := callExtOK(t, ctx, r, "skills.planBundledOrca", map[string]any{
+		"names": []string{"orca-cli", "orca-places-things"},
+	})
+	var entries []map[string]any
+	raw, _ := json.Marshal(plan["skills"])
+	_ = json.Unmarshal(raw, &entries)
+	for _, entry := range entries {
+		op := entry["ops"].([]any)[0].(map[string]any)
+		if op["kind"] != "write" {
+			t.Fatalf("expected kind=write for %s (stale/missing), got %+v", entry["name"], op)
+		}
+	}
+
+	// Execute bundled install: must replace stale stub AND deliver real SKILL.md to all agent homes.
+	execRes := callExtOK(t, ctx, r, "skills.executeBundledOrca", map[string]any{
+		"planDigest": plan["planDigest"],
+		"request": map[string]any{
+			"names": []string{"orca-cli", "orca-places-things"},
+		},
+	})
+	if ok, _ := execRes["ok"].(bool); !ok {
+		t.Fatalf("executeBundledOrca not ok: %+v", execRes)
+	}
+
+	for _, name := range []string{"orca-cli", "orca-places-things"} {
+		for _, target := range []string{
+			filepath.Join(d.cfg.DataRoot, "skills", name, "SKILL.md"),
+			filepath.Join(home, ".agents", "skills", name, "SKILL.md"),
+			filepath.Join(home, ".claude", "skills", name, "SKILL.md"),
+			filepath.Join(home, ".codex", "skills", name, "SKILL.md"),
+			filepath.Join(home, ".gemini", "config", "skills", name, "SKILL.md"),
+		} {
+			data, err := os.ReadFile(target)
+			if err != nil {
+				t.Fatalf("expected delivered skill at %s: %v", target, err)
+			}
+			if strings.Contains(string(data), "stale stub") || len(data) < 200 {
+				t.Fatalf("expected real bundled content at %s, got %q", target, string(data))
+			}
+		}
+	}
+
+	// Create a symlinked skill in ~/.agents/skills and verify skills.discover finds it.
+	realSkillDir := filepath.Join(t.TempDir(), "external-sym-skill")
+	if err := os.MkdirAll(realSkillDir, 0o755); err != nil {
+		t.Fatalf("mkdir realSkillDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(realSkillDir, "SKILL.md"), []byte("---\nname: external-sym-skill\ndescription: Symlinked test skill\n---\n# Hi\n"), 0o644); err != nil {
+		t.Fatalf("write external SKILL.md: %v", err)
+	}
+	if err := os.Symlink(realSkillDir, filepath.Join(home, ".agents", "skills", "external-sym-skill")); err != nil {
+		t.Fatalf("symlink skill: %v", err)
+	}
+	disc := callExtOK(t, ctx, r, "skills.discover", map[string]any{
+		"names": []string{"external-sym-skill"},
+	})
+	if disc["count"] != float64(1) {
+		t.Fatalf("expected skills.discover to find symlinked skill, got %+v", disc)
 	}
 }

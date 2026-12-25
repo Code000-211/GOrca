@@ -12,6 +12,7 @@ import (
 
 	"github.com/Code000-211/GORCA/internal/auth"
 	"github.com/Code000-211/GORCA/internal/contracts"
+	"github.com/Code000-211/GORCA/internal/ext/runtime/skills"
 	"github.com/Code000-211/GORCA/internal/rpc"
 	"github.com/Code000-211/GORCA/internal/things"
 )
@@ -209,7 +210,7 @@ func (d *Daemon) syncProjectedPlacesAndThings(ctx context.Context) map[string]in
 			}
 		}
 
-		// 4. Project Managed Skills into Global.
+		// 4. Project Managed & Local/Agent-Home Skills into Global.
 		skillsMap, err := loadExtJSON(ctx, d, extKeySkillsManaged, map[string]any{})
 		if err == nil {
 			for id, rawSkill := range skillsMap {
@@ -231,6 +232,41 @@ func (d *Daemon) syncProjectedPlacesAndThings(ctx context.Context) map[string]in
 					Description: "Installed Agent Skill",
 					Payload:     payload,
 					SourceRef:   "gorca:skill:" + id,
+				}); err == nil {
+					counts["things"]++
+				}
+			}
+		}
+		scanRoots := append([]string{filepath.Join(d.cfg.DataRoot, "skills")}, agentSkillTargetRoots()...)
+		if localSkills, derr := skills.DiscoverLocal(scanRoots); derr == nil {
+			seenSkill := make(map[string]struct{}, len(localSkills))
+			for _, rec := range localSkills {
+				sname := strings.TrimSpace(rec.Metadata.Name)
+				if sname == "" {
+					continue
+				}
+				if _, dup := seenSkill[sname]; dup {
+					continue
+				}
+				seenSkill[sname] = struct{}{}
+				desc := strings.TrimSpace(rec.Metadata.Description)
+				if desc == "" {
+					desc = "Discovered Agent Skill"
+				}
+				if _, err := mgr.UpsertProjectedThing(ctx, things.CreateThingInput{
+					ID:          "thing:skill:" + sname,
+					PlaceID:     things.GlobalPlaceID,
+					Kind:        things.KindSkill,
+					Name:        sname,
+					Description: desc,
+					Payload: map[string]any{
+						"skillId":  sname,
+						"path":     rec.Path,
+						"rootDir":  rec.RootDir,
+						"digest":   rec.Digest,
+						"source":   rec.Source,
+					},
+					SourceRef: "file://" + filepath.Join(rec.Path, skills.SkillFilename),
 				}); err == nil {
 					counts["things"]++
 				}

@@ -1118,7 +1118,7 @@ func mapDaemonEventToClientEvent(ev DaemonEvent, filter map[string]struct{}) (ma
 	return payload, true
 }
 
-var defaultBundledSkillNames = []string{"orca-cli", "orca-computer-use", "orchestration"}
+var defaultBundledSkillNames = []string{"orca-cli", "orca-computer-use", "orchestration", "orca-places-things"}
 
 func isValidBundledSkillName(name string) bool {
 	if len(name) == 0 || len(name) > 64 {
@@ -1147,13 +1147,32 @@ func sha256HexLF(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func loadBundledSkillContent(name string) []byte {
-	if wd, err := os.Getwd(); err == nil {
-		dir := wd
+func (d *Daemon) loadBundledSkillContent(name string) []byte {
+	var bases []string
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		bases = append(bases, wd)
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		bases = append(bases, filepath.Dir(exe))
+	}
+	if d != nil && strings.TrimSpace(d.cfg.WebRoot) != "" {
+		bases = append(bases, filepath.Clean(d.cfg.WebRoot))
+	}
+	seen := make(map[string]struct{}, 16)
+	for _, start := range bases {
+		dir := start
 		for i := 0; i < 6; i++ {
-			candidate := filepath.Join(dir, "upstream", "skills", name, "SKILL.md")
-			if data, readErr := os.ReadFile(candidate); readErr == nil && len(data) > 0 {
-				return data
+			if _, dup := seen[dir]; !dup {
+				seen[dir] = struct{}{}
+				for _, rel := range []string{
+					filepath.Join("skills", name, "SKILL.md"),
+					filepath.Join("upstream", "skills", name, "SKILL.md"),
+				} {
+					candidate := filepath.Join(dir, rel)
+					if data, readErr := os.ReadFile(candidate); readErr == nil && len(data) > 0 {
+						return data
+					}
+				}
 			}
 			parent := filepath.Dir(dir)
 			if parent == dir {
@@ -1163,6 +1182,77 @@ func loadBundledSkillContent(name string) []byte {
 		}
 	}
 	return []byte(fmt.Sprintf("---\nname: %s\ndescription: %s bundled Orca skill.\n---\n\n# %s\n\nBundled Orca skill installed locally.\n", name, name, name))
+}
+
+// agentSkillTargetRoots returns existing agent skill home directories on this host
+// so skills installed or bundled via Orca are actually delivered to Claude, Codex,
+// Antigravity, microPi, Pi, and shared ~/.agents/skills.
+func agentSkillTargetRoots() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil
+	}
+	type candidate struct {
+		parentDir string
+		skillsDir string
+	}
+	candidates := []candidate{
+		{filepath.Join(home, ".agents"), filepath.Join(home, ".agents", "skills")},
+		{filepath.Join(home, ".claude"), filepath.Join(home, ".claude", "skills")},
+		{filepath.Join(home, ".codex"), filepath.Join(home, ".codex", "skills")},
+		{filepath.Join(home, ".gemini", "config"), filepath.Join(home, ".gemini", "config", "skills")},
+		{filepath.Join(home, ".micropi", "agent"), filepath.Join(home, ".micropi", "agent", "skills")},
+		{filepath.Join(home, ".pi", "agent"), filepath.Join(home, ".pi", "agent", "skills")},
+	}
+	var out []string
+	for _, c := range candidates {
+		if fi, err := os.Stat(c.parentDir); err == nil && fi.IsDir() {
+			out = append(out, c.skillsDir)
+		}
+	}
+	return out
+}
+
+func syncBundledSkillToAgentHomes(name string, content []byte) []string {
+	targets := agentSkillTargetRoots()
+	synced := make([]string, 0, len(targets))
+	for _, targetRoot := range targets {
+		destDir := filepath.Join(targetRoot, name)
+		// Never clobber an external user symlink at destDir.
+		if fi, err := os.Lstat(destDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			continue
+		}
+		if err := os.WriteFile(filepath.Join(destDir, skills.SkillFilename), content, 0o644); err != nil {
+			continue
+		}
+		synced = append(synced, targetRoot)
+	}
+	return synced
+}
+
+func syncManagedSkillToAgentHomes(ctx context.Context, mgr *skills.Manager, name string, overwrite bool) []string {
+	if mgr == nil {
+		return nil
+	}
+	targets := agentSkillTargetRoots()
+	synced := make([]string, 0, len(targets))
+	for _, targetRoot := range targets {
+		destDir := filepath.Join(targetRoot, name)
+		if fi, err := os.Lstat(destDir); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if err := os.MkdirAll(targetRoot, 0o755); err != nil {
+			continue
+		}
+		if err := mgr.Place(ctx, name, targetRoot, overwrite); err != nil {
+			continue
+		}
+		synced = append(synced, targetRoot)
+	}
+	return synced
 }
 
 func normalizeBundledSkillNames(raw []string, useDefaults bool) ([]string, error) {
@@ -3567,10 +3657,22 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 							providers:  []string{"claude"},
 						},
 						{
+							path:       filepath.Join(home, ".codex", "skills"),
+							label:      "Codex",
+							sourceKind: "home",
+							providers:  []string{"codex"},
+						},
+						{
+							path:       filepath.Join(home, ".gemini", "config", "skills"),
+							label:      "Antigravity",
+							sourceKind: "home",
+							providers:  []string{"antigravity", "gemini"},
+						},
+						{
 							path:       filepath.Join(home, ".agents", "skills"),
 							label:      "Shared",
 							sourceKind: "home",
-							providers:  []string{"agent-skills", "claude", "codex", "micropi", "pi"},
+							providers:  []string{"agent-skills", "claude", "codex", "antigravity", "micropi", "pi"},
 						},
 					}
 					for _, spec := range userRoots {
@@ -3759,30 +3861,46 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 		for _, name := range names {
 			skillDir := filepath.Join(root, name)
 			skillMDPath := filepath.Join(skillDir, "SKILL.md")
-			sourceBytes := loadBundledSkillContent(name)
+			sourceBytes := d.loadBundledSkillContent(name)
 			digest := sha256HexLF(sourceBytes)
 
 			var op map[string]any
 			if installedBytes, readErr := os.ReadFile(skillMDPath); readErr == nil {
 				installedDigest := sha256HexLF(installedBytes)
-				op = map[string]any{
-					"kind":   "keep",
-					"path":   skillDir,
-					"role":   "shared",
-					"agents": []string{},
-					"observed": map[string]any{
-						"kind":        "folder",
-						"entries":     []string{"SKILL.md:file"},
-						"skillDigest": installedDigest,
-					},
-					"cleanup": []any{},
+				if installedDigest == digest {
+					op = map[string]any{
+						"kind":   "keep",
+						"path":   skillDir,
+						"role":   "shared",
+						"agents": []string{"agent-skills", "claude", "codex", "antigravity", "micropi", "pi"},
+						"observed": map[string]any{
+							"kind":        "folder",
+							"entries":     []string{"SKILL.md:file"},
+							"skillDigest": installedDigest,
+						},
+						"cleanup": []any{},
+					}
+				} else {
+					op = map[string]any{
+						"kind":    "write",
+						"path":    skillDir,
+						"role":    "shared",
+						"agents":  []string{"agent-skills", "claude", "codex", "antigravity", "micropi", "pi"},
+						"content": "files",
+						"observed": map[string]any{
+							"kind":        "folder",
+							"entries":     []string{"SKILL.md:file"},
+							"skillDigest": installedDigest,
+						},
+						"cleanup": []any{},
+					}
 				}
 			} else if errors.Is(readErr, os.ErrNotExist) {
 				op = map[string]any{
 					"kind":     "write",
 					"path":     skillDir,
 					"role":     "shared",
-					"agents":   []string{},
+					"agents":   []string{"agent-skills", "claude", "codex", "antigravity", "micropi", "pi"},
 					"observed": map[string]any{"kind": "absent"},
 					"content":  "files",
 					"cleanup":  []any{},
@@ -3792,7 +3910,7 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 					"kind":     "leave",
 					"path":     skillDir,
 					"role":     "shared",
-					"agents":   []string{},
+					"agents":   []string{"agent-skills", "claude", "codex", "antigravity", "micropi", "pi"},
 					"observed": map[string]any{"kind": "unreadable"},
 					"reason":   "unreadable",
 					"cleanup":  []any{},
@@ -3864,14 +3982,23 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 			}
 		}
 		root := skillsRoot()
+		syncedAgentRoots := make(map[string]struct{})
+		for _, t := range p.TargetRoots {
+			syncedAgentRoots[t] = struct{}{}
+		}
 		outcomes := make([]map[string]any, 0, len(names))
 		for _, name := range names {
 			skillDir := filepath.Join(root, name)
 			skillMDPath := filepath.Join(skillDir, "SKILL.md")
+			content := d.loadBundledSkillContent(name)
+			sourceDigest := sha256HexLF(content)
 			_, forcedByPath := forceSet[skillDir]
 			_, forcedByName := forceSet[name]
 			forced := forcedByPath || forcedByName
-			if _, statErr := os.Stat(skillMDPath); statErr == nil && !forced {
+			if existing, readErr := os.ReadFile(skillMDPath); readErr == nil && !forced && sha256HexLF(existing) == sourceDigest {
+				for _, sr := range syncBundledSkillToAgentHomes(name, content) {
+					syncedAgentRoots[sr] = struct{}{}
+				}
 				outcomes = append(outcomes, map[string]any{
 					"name":   name,
 					"status": "ran",
@@ -3897,7 +4024,6 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 				})
 				continue
 			}
-			content := loadBundledSkillContent(name)
 			if writeErr := os.WriteFile(skillMDPath, content, 0o644); writeErr != nil {
 				outcomes = append(outcomes, map[string]any{
 					"name":   name,
@@ -3910,6 +4036,9 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 					}},
 				})
 				continue
+			}
+			for _, sr := range syncBundledSkillToAgentHomes(name, content) {
+				syncedAgentRoots[sr] = struct{}{}
 			}
 			outcomes = append(outcomes, map[string]any{
 				"name":   name,
@@ -3934,10 +4063,11 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 		if d.skillJournal != nil {
 			needsRecovery = d.skillJournal.NeedsRecovery()
 		}
-		targets := p.TargetRoots
-		if targets == nil {
-			targets = []string{}
+		targets := make([]string, 0, len(syncedAgentRoots))
+		for sr := range syncedAgentRoots {
+			targets = append(targets, sr)
 		}
+		sort.Strings(targets)
 		return map[string]any{
 			"ok":            true,
 			"scope":         scope,
@@ -4011,7 +4141,8 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 		if err := d.recordManagedSkill(ctx, st, rec); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "id": progID, "skill": rec}, nil
+		syncedTargets := syncManagedSkillToAgentHomes(ctx, d.skillManager, rec.Metadata.Name, p.Overwrite)
+		return map[string]any{"ok": true, "id": progID, "skill": rec, "syncedTargets": syncedTargets}, nil
 	})
 
 	r.Register("skills.installBundle", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4038,6 +4169,7 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 			} else {
 				installed = append(installed, rec)
 				_ = d.recordManagedSkill(ctx, st, rec)
+				_ = syncManagedSkillToAgentHomes(ctx, d.skillManager, rec.Metadata.Name, p.Overwrite)
 			}
 		}
 		for _, dir := range p.SrcDirs {
@@ -4048,6 +4180,7 @@ func (d *Daemon) registerExtSkillsFacades(r *rpc.Router) {
 			}
 			installed = append(installed, rec)
 			_ = d.recordManagedSkill(ctx, st, rec)
+			_ = syncManagedSkillToAgentHomes(ctx, d.skillManager, rec.Metadata.Name, p.Overwrite)
 		}
 		return map[string]any{"ok": len(errs) == 0, "installed": installed, "errors": errs}, nil
 	})
