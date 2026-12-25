@@ -129,6 +129,7 @@ const (
 
 	AgentSessionStructuredCapability       = "agent-session.structured.v1"
 	AgentSessionStructuredClaudeCapability = "agent-session.structured.claude.v1"
+	AgentSessionClientLaunchModeCapability = "agent-session.structured.client-launch-mode.v1"
 	AgentSessionRegisteredAgentsCapability = "agent-session.structured.registered-agents.v1"
 	AgentSessionAvailabilityCapability     = "agent-session.structured.availability.v1"
 	AgentSessionPiDialogsCapability        = "agent-session.structured.pi-dialogs.v1"
@@ -136,9 +137,25 @@ const (
 	AgentSessionRevealCapability           = "agent-session.structured.reveal.v1"
 	AgentSessionRenameCapability           = "agent-session.structured.rename.v1"
 	AgentSessionRegenerateNameCapability   = "agent-session.structured.regenerate-name.v1"
+	AgentSessionResumeHistoryCapability    = "agent-session.structured.resume-history.v1"
 	AgentSessionDeleteCapability           = "agentSession.delete.v1"
 	AgentSessionAttachmentsCapability      = "agent-session.attachments.v1"
 	AgentSessionPhoneAttachmentsCapability = "agent-session.attachments.phone.v1"
+	AgentSessionCreateOptionsCapability    = "agent-session.create-options.v1"
+	AgentSessionCreateTabIDCapability      = "agentSession.create.tab-id.v1"
+	AgentSessionCreateMessageCapability    = "agentSession.create.message.v1"
+	AgentSessionCreateOptionsModeCap       = "agentSession.create.options-mode.v1"
+	AgentSessionCommandsOnRequestCap       = "agent-session.commands-on-request.v1"
+	AgentSessionCoherentModelCatalogCap    = "agent-session.coherent-model-catalog.v1"
+	AgentSessionModelEffortDiscoveryCap    = "agent-session.model-catalog.model-efforts.v1"
+	AgentSessionAcceptedSendCapability     = "agent-session.accepted-send.v1"
+	AgentSessionPendingSendResultCap       = "agent-session.pending-send-result.v1"
+	AgentSessionItemDetailCapability       = "agent-session.item-detail.v1"
+	AgentSessionConversationOutlineCap     = "agent-session.conversation-outline.v1"
+	AgentSessionContinuationContextCap     = "agent-session.continuation-context.v1"
+	AgentSessionSessionBoundaryCap         = "agent-session.session-boundary.v1"
+	AgentSessionHostAuthorityCap           = "agent-session.host-authority.v1"
+	AgentSessionTurnItemCapability         = "agent-session.turn-item.v1"
 	PlacesThingsRolesCapability            = "places.things.roles.v1"
 
 	MethodCallInParts     = "rpc.callInParts"
@@ -213,6 +230,7 @@ var DefaultServerCapabilities = []string{
 	BotsProjectBindingCapability,
 	AgentSessionStructuredCapability,
 	AgentSessionStructuredClaudeCapability,
+	AgentSessionClientLaunchModeCapability,
 	AgentSessionRegisteredAgentsCapability,
 	AgentSessionAvailabilityCapability,
 	AgentSessionPiDialogsCapability,
@@ -220,9 +238,25 @@ var DefaultServerCapabilities = []string{
 	AgentSessionRevealCapability,
 	AgentSessionRenameCapability,
 	AgentSessionRegenerateNameCapability,
+	AgentSessionResumeHistoryCapability,
 	AgentSessionDeleteCapability,
 	AgentSessionAttachmentsCapability,
 	AgentSessionPhoneAttachmentsCapability,
+	AgentSessionCreateOptionsCapability,
+	AgentSessionCreateTabIDCapability,
+	AgentSessionCreateMessageCapability,
+	AgentSessionCreateOptionsModeCap,
+	AgentSessionCommandsOnRequestCap,
+	AgentSessionCoherentModelCatalogCap,
+	AgentSessionModelEffortDiscoveryCap,
+	AgentSessionAcceptedSendCapability,
+	AgentSessionPendingSendResultCap,
+	AgentSessionItemDetailCapability,
+	AgentSessionConversationOutlineCap,
+	AgentSessionContinuationContextCap,
+	AgentSessionSessionBoundaryCap,
+	AgentSessionHostAuthorityCap,
+	AgentSessionTurnItemCapability,
 	AutomationListHostScopeCapability,
 	AutomationOwnerFencingCapability,
 	AutomationCreateIdempotencyCapability,

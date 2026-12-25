@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Code000-211/GORCA/internal/agent/pi"
 	"github.com/Code000-211/GORCA/internal/auth"
 	"github.com/Code000-211/GORCA/internal/chat"
 	"github.com/Code000-211/GORCA/internal/contracts"
@@ -468,21 +469,95 @@ func (d *Daemon) registerChatAuthDomainFacades(r *rpc.Router) {
 // nativeChat (3)
 // ---------------------------------------------------------------------------
 
+func readPiNativeChatMessages(agent, sessionID, transcriptPath string, limit int) ([]map[string]any, bool) {
+	path := strings.TrimSpace(transcriptPath)
+	if path == "" && (agent == pi.MicroPiAgentID || agent == "pi") {
+		files, err := pi.ListAgentTranscripts(agent)
+		if err == nil {
+			for _, f := range files {
+				if strings.Contains(filepath.Base(f), sessionID) {
+					path = f
+					break
+				}
+			}
+		}
+	}
+	if path == "" {
+		return nil, false
+	}
+	tr, err := pi.ReadTranscript(path, pi.TranscriptOptions{MaxMessages: limit})
+	if err != nil || tr == nil {
+		return nil, false
+	}
+	out := make([]map[string]any, 0, len(tr.Messages))
+	for i, m := range tr.Messages {
+		role := m.Role
+		if role != "user" && role != "assistant" && role != "tool" && role != "reasoning" && role != "system" {
+			continue
+		}
+		if role == "system" {
+			continue
+		}
+		id := m.ID
+		if id == "" {
+			id = fmt.Sprintf("pi-msg-%d", i+1)
+		}
+		blocks := []map[string]any{}
+		if m.ToolName != "" {
+			blocks = append(blocks, map[string]any{
+				"type":   "tool-call",
+				"name":   m.ToolName,
+				"callId": m.ToolCallID,
+				"input":  map[string]any{},
+				"state":  "completed",
+			})
+		}
+		if strings.TrimSpace(m.Content) != "" {
+			blocks = append(blocks, map[string]any{
+				"type": "text",
+				"text": m.Content,
+			})
+		}
+		if len(blocks) == 0 {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id":        id,
+			"role":      role,
+			"source":    "transcript",
+			"timestamp": m.Timestamp,
+			"blocks":    blocks,
+		})
+	}
+	return out, true
+}
+
 func (d *Daemon) registerNativeChatFacades(r *rpc.Router) {
 	r.Register("nativeChat.readSession", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SessionID  string `json:"sessionId"`
-			AfterSeq   uint64 `json:"afterSeq"`
-			Limit      int    `json:"limit"`
-			SubagentID string `json:"subagentId"`
-			MinEntryID string `json:"minEntryId"`
-			MaxEntryID string `json:"maxEntryId"`
+			Agent          string `json:"agent"`
+			SessionID      string `json:"sessionId"`
+			TranscriptPath string `json:"transcriptPath"`
+			AfterSeq       uint64 `json:"afterSeq"`
+			Limit          int    `json:"limit"`
+			SubagentID     string `json:"subagentId"`
+			MinEntryID     string `json:"minEntryId"`
+			MaxEntryID     string `json:"maxEntryId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(p.SessionID) == "" {
+		if strings.TrimSpace(p.SessionID) == "" && strings.TrimSpace(p.TranscriptPath) == "" {
 			return nil, fmt.Errorf("%w: sessionId is required", contracts.ErrInvalidParams)
+		}
+		if p.Agent == pi.MicroPiAgentID || p.Agent == "pi" || strings.HasSuffix(strings.ToLower(p.TranscriptPath), ".jsonl") {
+			if msgs, ok := readPiNativeChatMessages(p.Agent, p.SessionID, p.TranscriptPath, p.Limit); ok {
+				return map[string]any{
+					"type":     "snapshot",
+					"messages": msgs,
+					"hasMore":  false,
+				}, nil
+			}
 		}
 		sess, err := d.journal.GetSession(p.SessionID)
 		if err != nil {
@@ -520,13 +595,26 @@ func (d *Daemon) registerNativeChatFacades(r *rpc.Router) {
 				}
 			}
 		}
-		return map[string]any{"session": sess, "events": events}, nil
+		msgs := make([]map[string]any, 0, len(events))
+		for _, ev := range events {
+			msgs = append(msgs, map[string]any{
+				"id":        fmt.Sprintf("ev-%d", ev.Seq),
+				"role":      string(ev.Role),
+				"source":    "transcript",
+				"timestamp": ev.Timestamp,
+				"blocks":    []map[string]any{{"type": "text", "text": ev.Content}},
+			})
+		}
+		return map[string]any{"session": sess, "events": events, "messages": msgs, "type": "snapshot", "hasMore": false}, nil
 	})
 
 	r.Register("nativeChat.subscribe", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
+			Agent          string `json:"agent"`
 			SubscriptionID string `json:"subscriptionId"`
 			SessionID      string `json:"sessionId"`
+			TranscriptPath string `json:"transcriptPath"`
+			Limit          int    `json:"limit"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -535,10 +623,29 @@ func (d *Daemon) registerNativeChatFacades(r *rpc.Router) {
 		if err != nil {
 			return nil, err
 		}
+		var msgs []map[string]any
+		if p.Agent == pi.MicroPiAgentID || p.Agent == "pi" || strings.HasSuffix(strings.ToLower(p.TranscriptPath), ".jsonl") {
+			if found, ok := readPiNativeChatMessages(p.Agent, p.SessionID, p.TranscriptPath, p.Limit); ok {
+				msgs = found
+			}
+		}
+		if msgs == nil {
+			msgs = []map[string]any{}
+		}
+		if call.Emit != nil {
+			call.Emit(map[string]any{
+				"type":     "snapshot",
+				"messages": msgs,
+				"hasMore":  false,
+			})
+		}
 		return map[string]any{
 			"subscriptionId": rec.ID,
 			"sessionId":      p.SessionID,
 			"subscribed":     true,
+			"type":           "snapshot",
+			"messages":       msgs,
+			"hasMore":        false,
 		}, nil
 	})
 

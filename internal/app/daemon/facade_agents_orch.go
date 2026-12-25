@@ -120,6 +120,9 @@ type agentsOrchState struct {
 
 	// Shared event subscriptions keyed by subscriptionId
 	subs map[string]*aoSubscription
+
+	// Upstream-compatible structured chat journal & live streaming engine (NativeChatView).
+	structured *structuredChatEngine
 }
 
 type aoLiveDriver struct {
@@ -533,7 +536,8 @@ func newAgentsOrchState(d *Daemon) *agentsOrchState {
 			Parties:          make(map[string]*aoParty),
 			SessionAddresses: make(map[string]string),
 		},
-		subs: make(map[string]*aoSubscription),
+		subs:       make(map[string]*aoSubscription),
+		structured: newStructuredChatEngine(),
 	}
 }
 
@@ -993,6 +997,9 @@ func (s *agentsOrchState) finishDriverTurn(sessionID, status, detail string) {
 	if liveCtx.Err() == nil {
 		_ = s.persistSessionMeta(liveCtx, cp)
 	}
+	if s.structured != nil {
+		s.structured.FinishTurn(sessionID, "completed", detail)
+	}
 	s.publish("agentSession.event", map[string]any{
 		"sessionId": sessionID,
 		"kind":      "turn_completed",
@@ -1052,6 +1059,9 @@ func (s *agentsOrchState) getOrCreateLiveDriver(meta *aoSessionMeta, kind, binPa
 				case claude.RowKindMessage:
 					if row.Role != "user" && row.Text != "" {
 						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventMessage, row.Text, "", row)
+						if s.structured != nil {
+							s.structured.AppendAssistantText(meta.ID, row.Text, false)
+						}
 					}
 				case claude.RowKindToolUse:
 					s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventToolCall, firstNonEmpty(row.Text, row.ToolName), row.ToolName, row)
@@ -1090,6 +1100,9 @@ func (s *agentsOrchState) getOrCreateLiveDriver(meta *aoSessionMeta, kind, binPa
 					}
 					if err := json.Unmarshal(params, &d); err == nil && d.Delta != "" {
 						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventMessage, d.Delta, "", d)
+						if s.structured != nil {
+							s.structured.AppendAssistantText(meta.ID, d.Delta, true)
+						}
 					}
 				case "item/completed":
 					text, toolName := extractCodexItemSummary(params)
@@ -1139,6 +1152,9 @@ func (s *agentsOrchState) getOrCreateLiveDriver(meta *aoSessionMeta, kind, binPa
 			OnEvent: func(ev pi.Event) {
 				switch ev.Kind {
 				case pi.EventRecord:
+					if s.structured != nil {
+						s.structured.HandlePiRecord(meta.ID, ev.Record)
+					}
 					switch ev.Record.Type() {
 					case "message_update", "message_end":
 						if txt := extractPiRecordText(ev.Record); txt != "" {
@@ -1150,7 +1166,7 @@ func (s *agentsOrchState) getOrCreateLiveDriver(meta *aoSessionMeta, kind, binPa
 					case "tool_execution_end":
 						tool, _ := ev.Record["toolName"].(string)
 						s.recordDriverOutput(meta.ID, chat.RoleAssistant, chat.EventToolResult, extractPiRecordText(ev.Record), tool, ev.Record)
-					case "agent_end", "turn_end":
+					case "agent_end", "agent_settled":
 						s.finishDriverTurn(meta.ID, "idle", ev.Record.Type())
 					}
 				case pi.EventDiagnostic:
@@ -3762,6 +3778,26 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if title == "" {
 			title = id
 		}
+		if strings.TrimSpace(cwd) == "" && strings.TrimSpace(worktreeID) != "" && d.store != nil {
+			if rows, err := d.store.ListWorktrees(ctx, ""); err == nil {
+				for _, wt := range rows {
+					if wt.ID == worktreeID || wt.Path == worktreeID {
+						cwd = wt.Path
+						break
+					}
+				}
+			}
+			if strings.TrimSpace(cwd) == "" {
+				if repos, err := d.store.ListRepos(ctx); err == nil {
+					for _, repo := range repos {
+						if repo.ID == worktreeID || repo.Path == worktreeID {
+							cwd = repo.Path
+							break
+						}
+					}
+				}
+			}
+		}
 		ts := nowISO()
 		meta := &aoSessionMeta{
 			ID:         id,
@@ -3796,6 +3832,9 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		st.mu.Unlock()
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
+		}
+		if st.structured != nil {
+			st.structured.EnsureSession(id, worktreeID, agent, "", model, "")
 		}
 		st.indexSessionVault(ctx, cp)
 		st.publish("agentSession.created", cp.clone())
@@ -3941,25 +3980,174 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		return cancelled
 	}
 
+	type structuredEnvelopeParam struct {
+		SessionID            string `json:"sessionId"`
+		ClientOperationID    string `json:"clientOperationId"`
+		ExpectedRuntimeFence *int   `json:"expectedRuntimeFence"`
+		PayloadFingerprint   string `json:"payloadFingerprint"`
+	}
+	type structuredSendBlockParam struct {
+		Type string `json:"type"`
+		Text string `json:"text,omitempty"`
+		Path string `json:"path,omitempty"`
+		URL  string `json:"url,omitempty"`
+		Alt  string `json:"alt,omitempty"`
+	}
+	type structuredSendBodyParam struct {
+		Kind   string                     `json:"kind"`
+		Role   string                     `json:"role"`
+		Blocks []structuredSendBlockParam `json:"blocks"`
+	}
+	extractBlocksText := func(blocks []structuredSendBlockParam) (string, []map[string]any) {
+		var parts []string
+		rawBlocks := make([]map[string]any, 0, len(blocks))
+		for _, b := range blocks {
+			switch b.Type {
+			case "text":
+				if b.Text != "" {
+					parts = append(parts, b.Text)
+				}
+				rawBlocks = append(rawBlocks, map[string]any{"type": "text", "text": b.Text})
+			case "image-ref":
+				m := map[string]any{"type": "image-ref"}
+				if b.Path != "" {
+					m["path"] = b.Path
+					parts = append(parts, fmt.Sprintf("[Attached image: %s]", b.Path))
+				}
+				if b.URL != "" {
+					m["url"] = b.URL
+				}
+				if b.Alt != "" {
+					m["alt"] = b.Alt
+				}
+				rawBlocks = append(rawBlocks, m)
+			}
+		}
+		return strings.Join(parts, "\n"), rawBlocks
+	}
+
 	r.Register("agentSession.create", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID         string `json:"id"`
-			SessionID  string `json:"sessionId"`
-			Agent      string `json:"agent"`
-			Binary     string `json:"binary"`
-			Title      string `json:"title"`
-			WorktreeID string `json:"worktreeId"`
-			CWD        string `json:"cwd"`
-			Model      string `json:"model"`
+			Envelope     *structuredEnvelopeParam `json:"envelope,omitempty"`
+			ID           string                   `json:"id"`
+			SessionID    string                   `json:"sessionId"`
+			Agent        string                   `json:"agent"`
+			Binary       string                   `json:"binary"`
+			Title        string                   `json:"title"`
+			Worktree     string                   `json:"worktree"`
+			WorktreeID   string                   `json:"worktreeId"`
+			CWD          string                   `json:"cwd"`
+			Model        string                   `json:"model"`
+			TabID        string                   `json:"tabId"`
+			Options      map[string]string        `json:"options"`
+			FirstMessage *struct {
+				ClientMessageID string                  `json:"clientMessageId"`
+				Body            structuredSendBodyParam `json:"body"`
+			} `json:"firstMessage"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return createSession(ctx, firstNonEmpty(p.SessionID, p.ID), p.Agent, p.Binary, p.Title, p.WorktreeID, p.CWD, p.Model)
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		if p.Envelope != nil && strings.TrimSpace(p.Envelope.SessionID) != "" {
+			sid = strings.TrimSpace(p.Envelope.SessionID)
+		}
+		wtID := firstNonEmpty(p.WorktreeID, p.Worktree)
+		model := p.Model
+		effort := ""
+		if p.Options != nil {
+			if m := strings.TrimSpace(p.Options["model"]); m != "" {
+				model = m
+			}
+			effort = strings.TrimSpace(p.Options["effort"])
+		}
+		cp, err := createSession(ctx, sid, p.Agent, p.Binary, p.Title, wtID, p.CWD, model)
+		if err != nil {
+			return nil, err
+		}
+		if p.Options != nil && len(p.Options) > 0 {
+			st.mu.Lock()
+			if cur := st.sessions[cp.ID]; cur != nil {
+				if cur.Options == nil {
+					cur.Options = make(map[string]any)
+				}
+				for k, v := range p.Options {
+					cur.Options[k] = v
+				}
+			}
+			st.mu.Unlock()
+		}
+		fence, cursor, page := st.structured.EnsureSession(cp.ID, cp.WorktreeID, cp.Agent, p.TabID, cp.Model, effort)
+		var firstSub *structuredSubmission
+		if p.FirstMessage != nil && len(p.FirstMessage.Body.Blocks) > 0 {
+			text, blocks := extractBlocksText(p.FirstMessage.Body.Blocks)
+			if strings.TrimSpace(text) != "" {
+				fp := ""
+				if p.Envelope != nil {
+					fp = p.Envelope.PayloadFingerprint
+				}
+				f, cur, sub := st.structured.RecordUserTurn(cp.ID, cp.WorktreeID, cp.Agent, p.FirstMessage.ClientMessageID, fp, text, blocks)
+				fence, cursor = f, cur
+				firstSub = &sub
+				_, _ = appendSessionMsg(ctx, cp.ID, text, p.FirstMessage.ClientMessageID, p.Binary, false)
+				page = st.structured.HistoryPage(cp.ID, "tail")
+			}
+		}
+		if p.Envelope != nil {
+			val := map[string]any{
+				"sessionId":                   cp.ID,
+				"fence":                       fence,
+				"page":                        page,
+				"unconfirmedClientMessageIds": []string{},
+			}
+			if p.TabID != "" {
+				val["tabId"] = p.TabID
+			}
+			if firstSub != nil {
+				val["firstMessage"] = firstSub
+			}
+			return map[string]any{
+				"ok":       true,
+				"replayed": false,
+				"fence":    fence,
+				"cursor":   cursor,
+				"value":    val,
+				"id":       cp.ID,
+				"session":  cp,
+			}, nil
+		}
+		return cp, nil
 	})
 
-	r.Register("agentSession.createSupport", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
-		return map[string]any{
+	r.Register("agentSession.createSupport", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+		var p struct {
+			Worktree string `json:"worktree"`
+			Agent    string `json:"agent"`
+		}
+		_ = decodeParams(params, &p)
+		supported := true
+		reason := ""
+		seedOptions := map[string]string{}
+		if ag := strings.ToLower(strings.TrimSpace(p.Agent)); ag != "" {
+			kind, _, _, found := st.resolveDriverBinary(ag, "")
+			if kind == "" {
+				supported = false
+				reason = "agent"
+			} else if !found {
+				supported = false
+				reason = "chat-program"
+			} else {
+				if models := st.buildModelCatalog(ag); len(models) > 0 {
+					seedOptions["model"] = models[0].ID
+					if models[0].DefaultEffort != "" {
+						seedOptions["effort"] = models[0].DefaultEffort
+					}
+				}
+			}
+		}
+		resp := map[string]any{
+			"supported":         supported,
+			"seedOptions":       seedOptions,
 			"supportedAgents":   st.buildAgentEntries(),
 			"acpDialectCount":   len(acp.AllAgentIDs()),
 			"structuredDrivers": []string{"claude", "codex", "pi", pi.MicroPiAgentID},
@@ -3967,7 +4155,11 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			"rewind":            true,
 			"queuedMessages":    true,
 			"approvalHoldMs":    approvals.HoldBudgetMs,
-		}, nil
+		}
+		if reason != "" {
+			resp["reason"] = reason
+		}
+		return resp, nil
 	})
 
 	r.Register("agentSession.ensure", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4203,6 +4395,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		var p struct {
 			SessionID string `json:"sessionId"`
 			HoldID    string `json:"holdId"`
+			HolderID  string `json:"holderId"`
 			Reason    string `json:"reason"`
 		}
 		if err := decodeParams(params, &p); err != nil {
@@ -4211,6 +4404,17 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		meta, err := st.getOrLoadSession(ctx, p.SessionID)
 		if err != nil {
 			return nil, err
+		}
+		// Upstream NativeChatView calls agentSession.hold with holderId (e.g. "desktop-chat:1")
+		// as a keep-alive lease so the daemon does not idle-reap an open chat pane.
+		// A keep-alive lease must NEVER block or queue user message delivery.
+		if strings.TrimSpace(p.HolderID) != "" {
+			return map[string]any{
+				"held":      true,
+				"holdId":    p.HolderID,
+				"holderId":  p.HolderID,
+				"sessionId": p.SessionID,
+			}, nil
 		}
 		hid := p.HoldID
 		if hid == "" {
@@ -4235,6 +4439,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		var p struct {
 			SessionID string `json:"sessionId"`
 			HoldID    string `json:"holdId"`
+			HolderID  string `json:"holderId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
@@ -4242,6 +4447,12 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		meta, err := st.getOrLoadSession(ctx, p.SessionID)
 		if err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(p.HolderID) != "" && strings.TrimSpace(p.HoldID) == "" {
+			st.mu.Lock()
+			rem := len(meta.Holds)
+			st.mu.Unlock()
+			return map[string]any{"released": true, "holderId": p.HolderID, "sessionId": p.SessionID, "remainingHolds": rem}, nil
 		}
 		st.mu.Lock()
 		if p.HoldID != "" {
@@ -4263,18 +4474,63 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 
 	r.Register("agentSession.send", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID        string `json:"id"`
-			SessionID string `json:"sessionId"`
-			Text      string `json:"text"`
-			Content   string `json:"content"`
-			Prompt    string `json:"prompt"`
-			Binary    string `json:"binary"`
-			DryRun    bool   `json:"dryRun"`
+			Envelope        *structuredEnvelopeParam `json:"envelope,omitempty"`
+			ID              string                   `json:"id"`
+			SessionID       string                   `json:"sessionId"`
+			ClientMessageID string                   `json:"clientMessageId"`
+			Body            *structuredSendBodyParam `json:"body,omitempty"`
+			Text            string                   `json:"text"`
+			Content         string                   `json:"content"`
+			Prompt          string                   `json:"prompt"`
+			Binary          string                   `json:"binary"`
+			DryRun          bool                     `json:"dryRun"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return appendSessionMsg(ctx, firstNonEmpty(p.SessionID, p.ID), firstNonEmpty(p.Text, p.Content, p.Prompt), "", p.Binary, p.DryRun)
+		sid := firstNonEmpty(p.SessionID, p.ID)
+		if p.Envelope != nil && strings.TrimSpace(p.Envelope.SessionID) != "" {
+			sid = strings.TrimSpace(p.Envelope.SessionID)
+		}
+		text := firstNonEmpty(p.Text, p.Content, p.Prompt)
+		var blocks []map[string]any
+		if p.Body != nil && len(p.Body.Blocks) > 0 {
+			bText, bRaw := extractBlocksText(p.Body.Blocks)
+			if bText != "" {
+				text = bText
+			}
+			blocks = bRaw
+		}
+		var (
+			fence  int
+			cursor map[string]any
+			sub    structuredSubmission
+		)
+		if p.Envelope != nil && st.structured != nil {
+			meta, err := st.getOrLoadSession(ctx, sid)
+			if err != nil {
+				return nil, err
+			}
+			fence, cursor, sub = st.structured.RecordUserTurn(
+				sid, meta.WorktreeID, meta.Agent,
+				p.ClientMessageID, p.Envelope.PayloadFingerprint, text, blocks,
+			)
+		}
+		resp, err := appendSessionMsg(ctx, sid, text, p.ClientMessageID, p.Binary, p.DryRun)
+		if err != nil {
+			return nil, err
+		}
+		if p.Envelope != nil {
+			resp["ok"] = true
+			resp["replayed"] = false
+			resp["fence"] = fence
+			resp["cursor"] = cursor
+			resp["value"] = map[string]any{
+				"clientMessageId": sub.ClientMessageID,
+				"submission":      sub,
+			}
+		}
+		return resp, nil
 	})
 
 	r.Register("agentSession.sendRecorded", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4301,18 +4557,34 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 
 	r.Register("agentSession.cancel", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			ID        string `json:"id"`
-			SessionID string `json:"sessionId"`
+			Envelope  *structuredEnvelopeParam `json:"envelope,omitempty"`
+			ID        string                   `json:"id"`
+			SessionID string                   `json:"sessionId"`
+			TurnID    string                   `json:"turnId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
 		sid := firstNonEmpty(p.SessionID, p.ID)
+		if p.Envelope != nil && strings.TrimSpace(p.Envelope.SessionID) != "" {
+			sid = strings.TrimSpace(p.Envelope.SessionID)
+		}
 		meta, err := st.getOrLoadSession(ctx, sid)
 		if err != nil {
 			return nil, err
 		}
-		st.stopSessionDriver(sid)
+		abortedGracefully := false
+		st.mu.Lock()
+		ld := st.drivers[sid]
+		st.mu.Unlock()
+		if ld != nil && (ld.kind == "pi" || ld.kind == pi.MicroPiAgentID) {
+			if err := ld.driver.Send(ctx, []byte(`{"type":"abort"}`)); err == nil {
+				abortedGracefully = true
+			}
+		}
+		if !abortedGracefully {
+			st.stopSessionDriver(sid)
+		}
 		cancelled := cancelSessionHolds(sid)
 		st.mu.Lock()
 		meta.Status = "idle"
@@ -4323,7 +4595,22 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "sessionId": sid, "cancelledHolds": cancelled}, nil
+		if st.structured != nil {
+			st.structured.FinishTurn(sid, "interrupted", "")
+		}
+		resp := map[string]any{"ok": true, "sessionId": sid, "cancelledHolds": cancelled}
+		if p.Envelope != nil && st.structured != nil {
+			fence, cursor, _ := st.structured.EnsureSession(sid, cp.WorktreeID, cp.Agent, "", cp.Model, "")
+			val := map[string]any{"cancelled": true}
+			if p.TurnID != "" {
+				val["turnId"] = p.TurnID
+			}
+			resp["replayed"] = false
+			resp["fence"] = fence
+			resp["cursor"] = cursor
+			resp["value"] = val
+		}
+		return resp, nil
 	})
 
 	r.Register("agentSession.continueInterrupted", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4377,6 +4664,7 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 	r.Register("agentSession.history", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID  string `json:"sessionId"`
+			Direction  string `json:"direction"`
 			AfterSeq   uint64 `json:"afterSeq"`
 			Limit      int    `json:"limit"`
 			SubagentID string `json:"subagentId"`
@@ -4399,7 +4687,14 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 				return nil, err
 			}
 		}
-		return map[string]any{"sessionId": p.SessionID, "events": evs, "count": len(evs)}, nil
+		page := st.structured.HistoryPage(p.SessionID, p.Direction)
+		return map[string]any{
+			"ok":        true,
+			"page":      page,
+			"sessionId": p.SessionID,
+			"events":    evs,
+			"count":     len(evs),
+		}, nil
 	})
 
 	r.Register("agentSession.item", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4580,8 +4875,50 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 				agent = meta.Agent
 			}
 		}
-		models := st.buildModelCatalog(agent)
-		return map[string]any{"agent": agent, "models": models, "count": len(models)}, nil
+		rawModels := st.buildModelCatalog(agent)
+		wireModels := make([]map[string]any, 0, len(rawModels))
+		defaultPiEfforts := []map[string]string{
+			{"value": "off", "label": "Off"},
+			{"value": "minimal", "label": "Minimal"},
+			{"value": "low", "label": "Low"},
+			{"value": "medium", "label": "Medium"},
+			{"value": "high", "label": "High"},
+			{"value": "xhigh", "label": "XHigh"},
+		}
+		for i, m := range rawModels {
+			efforts := make([]map[string]string, 0, len(m.Efforts))
+			for _, ef := range m.Efforts {
+				efforts = append(efforts, map[string]string{"value": ef.Value, "label": ef.Label})
+			}
+			if len(efforts) == 0 && (m.Agent == pi.MicroPiAgentID || m.Agent == "pi") {
+				efforts = defaultPiEfforts
+			}
+			label := firstNonEmpty(m.Label, m.ID)
+			entry := map[string]any{
+				"id":            m.ID,
+				"agent":         m.Agent,
+				"label":         label,
+				"isDefault":     i == 0,
+				"efforts":       efforts,
+				"provider":      m.Provider,
+				"contextWindow": m.ContextWindow,
+				"reasoning":     m.Reasoning,
+				"source":        m.Source,
+			}
+			if m.DefaultEffort != "" {
+				entry["defaultEffort"] = m.DefaultEffort
+			} else if m.Agent == pi.MicroPiAgentID || m.Agent == "pi" {
+				entry["defaultEffort"] = "medium"
+			}
+			wireModels = append(wireModels, entry)
+		}
+		return map[string]any{
+			"origin":    "probe",
+			"fetchedAt": time.Now().UnixMilli(),
+			"agent":     agent,
+			"models":    wireModels,
+			"count":     len(wireModels),
+		}, nil
 	})
 
 	r.Register("agentSession.options", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -4604,41 +4941,84 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 
 	r.Register("agentSession.setOption", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
-			SessionID string `json:"sessionId"`
-			Key       string `json:"key"`
-			Value     any    `json:"value"`
+			Envelope  *structuredEnvelopeParam `json:"envelope,omitempty"`
+			SessionID string                   `json:"sessionId"`
+			Key       string                   `json:"key"`
+			Value     any                      `json:"value"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
+		sid := p.SessionID
+		if p.Envelope != nil && strings.TrimSpace(p.Envelope.SessionID) != "" {
+			sid = strings.TrimSpace(p.Envelope.SessionID)
+		}
 		if strings.TrimSpace(p.Key) == "" {
 			return nil, fmt.Errorf("%w: key is required", contracts.ErrInvalidParams)
 		}
-		meta, err := st.getOrLoadSession(ctx, p.SessionID)
+		meta, err := st.getOrLoadSession(ctx, sid)
 		if err != nil {
 			return nil, err
 		}
+		valStr, _ := p.Value.(string)
 		st.mu.Lock()
 		if meta.Options == nil {
 			meta.Options = make(map[string]any)
 		}
 		meta.Options[p.Key] = p.Value
-		if p.Key == "model" {
-			if s, ok := p.Value.(string); ok {
-				meta.Model = s
-			}
-		} else if p.Key == "binary" {
-			if s, ok := p.Value.(string); ok {
-				meta.Binary = strings.TrimSpace(s)
-			}
+		if p.Key == "model" && valStr != "" {
+			meta.Model = valStr
+		} else if p.Key == "binary" && valStr != "" {
+			meta.Binary = strings.TrimSpace(valStr)
 		}
 		meta.UpdatedAt = nowISO()
 		cp := meta.clone()
+		ld := st.drivers[sid]
 		st.mu.Unlock()
 		if err := st.persistSessionMeta(ctx, cp); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "sessionId": p.SessionID, "key": p.Key, "value": p.Value}, nil
+		// Forward live model/thinking changes to a running upi/pi RPC subprocess.
+		if ld != nil && (ld.kind == "pi" || ld.kind == pi.MicroPiAgentID) && valStr != "" {
+			switch p.Key {
+			case "effort", "thinkingLevel":
+				cmd, _ := json.Marshal(map[string]any{"type": "set_thinking_level", "level": valStr})
+				_ = ld.driver.Send(ctx, cmd)
+			case "model":
+				prov, modelID := "", valStr
+				if a, b, ok := strings.Cut(valStr, "/"); ok {
+					prov, modelID = a, b
+				}
+				cmd, _ := json.Marshal(map[string]any{"type": "set_model", "provider": prov, "modelId": modelID})
+				_ = ld.driver.Send(ctx, cmd)
+			}
+		}
+		if st.structured != nil {
+			if p.Key == "model" {
+				st.structured.SetSessionOptions(sid, valStr, "")
+			} else if p.Key == "effort" || p.Key == "thinkingLevel" {
+				st.structured.SetSessionOptions(sid, "", valStr)
+			}
+		}
+		resp := map[string]any{"ok": true, "sessionId": sid, "key": p.Key, "value": p.Value}
+		if p.Envelope != nil && st.structured != nil {
+			fence, cursor, _ := st.structured.EnsureSession(sid, cp.WorktreeID, cp.Agent, "", cp.Model, "")
+			strOpts := make(map[string]string)
+			for k, v := range cp.Options {
+				if sv, ok := v.(string); ok {
+					strOpts[k] = sv
+				}
+			}
+			resp["replayed"] = false
+			resp["fence"] = fence
+			resp["cursor"] = cursor
+			resp["value"] = map[string]any{
+				"key":     p.Key,
+				"value":   valStr,
+				"options": strOpts,
+			}
+		}
+		return resp, nil
 	})
 
 	r.Register("agentSession.setTargetSelection", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -5771,15 +6151,39 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		return map[string]any{"ok": true, "worktreeId": p.WorktreeID, "sleptCount": len(slept)}, nil
 	})
 
-	r.Register("agentSession.subscribe", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("agentSession.subscribe", func(ctx context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sub := st.recordSubscription("agentSession", p.SessionID)
-		return map[string]any{"subscriptionId": sub.ID, "sessionId": p.SessionID}, nil
+		wsID, agentName := "", ""
+		if meta, err := st.getOrLoadSession(ctx, p.SessionID); err == nil {
+			wsID = meta.WorktreeID
+			agentName = meta.Agent
+		}
+		cmds := st.commandsForAgent(agentName)
+		wireCmds := make([]map[string]any, 0, len(cmds))
+		for _, c := range cmds {
+			name, _ := c["name"].(string)
+			desc, _ := c["description"].(string)
+			wireCmds = append(wireCmds, map[string]any{
+				"name":        strings.TrimPrefix(name, "/"),
+				"kind":        "command",
+				"description": desc,
+				"builtin":     true,
+			})
+		}
+		subID, snap := st.structured.SubscribeSession(p.SessionID, wsID, agentName, wireCmds, call.Emit)
+		_ = st.recordSubscription("agentSession", p.SessionID)
+		return map[string]any{
+			"subscriptionId": subID,
+			"sessionId":      p.SessionID,
+			"type":           snap["type"],
+			"page":           snap["page"],
+			"fence":          snap["fence"],
+		}, nil
 	})
 
 	r.Register("agentSession.subscribeAvailability", func(_ context.Context, call rpc.CallContext, _ json.RawMessage) (any, error) {
@@ -5795,14 +6199,15 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		}, nil
 	})
 
-	r.Register("agentSession.subscribeStatus", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
+	r.Register("agentSession.subscribeStatus", func(_ context.Context, call rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
 			SessionID string `json:"sessionId"`
 		}
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		sub := st.recordSubscription("agentSession.status", p.SessionID)
+		subID, snap := st.structured.SubscribeStatus(call.Emit)
+		_ = st.recordSubscription("agentSession.status", p.SessionID)
 		statuses := make(map[string]string)
 		st.mu.Lock()
 		for id, meta := range st.sessions {
@@ -5811,7 +6216,12 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 			}
 		}
 		st.mu.Unlock()
-		return map[string]any{"subscriptionId": sub.ID, "statuses": statuses}, nil
+		return map[string]any{
+			"subscriptionId": subID,
+			"type":           snap["type"],
+			"sessions":       snap["sessions"],
+			"statuses":       statuses,
+		}, nil
 	})
 
 	r.Register("agentSession.subscribeTurnCompletions", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
@@ -5832,7 +6242,9 @@ func (d *Daemon) registerAgentSessionNamespace(r *rpc.Router, st *agentsOrchStat
 		if err := decodeParams(params, &p); err != nil {
 			return nil, err
 		}
-		return map[string]any{"ok": true, "removed": st.removeSubscription(p.SubscriptionID)}, nil
+		remA := st.removeSubscription(p.SubscriptionID)
+		remB := st.structured.Unsubscribe(p.SubscriptionID)
+		return map[string]any{"ok": true, "removed": remA || remB}, nil
 	})
 }
 
