@@ -58,6 +58,7 @@ import (
 	"github.com/Code000-211/GORCA/internal/remote/transport"
 	"github.com/Code000-211/GORCA/internal/rpc"
 	"github.com/Code000-211/GORCA/internal/store"
+	"github.com/Code000-211/GORCA/internal/things"
 	"github.com/Code000-211/GORCA/internal/workspace/fs"
 	"github.com/Code000-211/GORCA/internal/workspace/gitcache"
 	"github.com/Code000-211/GORCA/internal/workspace/worktree"
@@ -231,6 +232,9 @@ type Daemon struct {
 	pluginBridge     *plugins.Bridge
 	skillManager     *skills.Manager
 	mcpHost          *mcp.Host
+
+	// ADR-0012: Lean-verified Places / Things / Roles hierarchy.
+	thingsMgr *things.Manager
 
 	// T-14: Protocol v3 router, binary mux, Unix NDJSON socket & WS + E2EE v2 server.
 	router            *rpc.Router
@@ -634,6 +638,14 @@ func (d *Daemon) Start(ctx context.Context) error {
 		EventSink: EventSink[mcp.HostEvent](d.events, "mcp.event"),
 	})
 
+	thingsMgr, err := things.NewManager(ctx, newThingsStoreAdapter(d))
+	if err != nil {
+		return fmt.Errorf("init places/things/roles manager: %w", err)
+	}
+	d.mu.Lock()
+	d.thingsMgr = thingsMgr
+	d.mu.Unlock()
+
 	// 6. Generate runtime identity + auth token + hook token, build RPC router & register all 1,367 catalog methods.
 	runtimeID := d.cfg.RuntimeID
 	if runtimeID == "" {
@@ -678,6 +690,7 @@ func (d *Daemon) Start(ctx context.Context) error {
 	d.binaryRouter = rpc.NewBinaryMuxRouter()
 	d.registerFacades()
 	d.seedSSHTargetsFromConfig(ctx)
+	d.syncProjectedPlacesAndThings(ctx)
 
 	// 7. Start loopback agent hook server, Unix NDJSON socket (0600), optional
 	//    WebSocket + E2EE v2 listener, and atomically write orca-runtime.json (0600).

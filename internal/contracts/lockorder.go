@@ -4,7 +4,7 @@ import "fmt"
 
 // GlobalLockOrderSpec is the canonical left-to-right mutex acquisition order
 // enforced across orcad (see formal/Correspondence.md section 13).
-const GlobalLockOrderSpec = "daemon.mu -> own.mu -> worktree.mu -> { pty.mu | gitcache.mu -> pool.mu | browser.pool.mu -> browser.page.execMu | approvals.mu | auth.mu | relay.mu | plugins.mu }"
+const GlobalLockOrderSpec = "daemon.mu -> own.mu -> worktree.mu -> { pty.mu | gitcache.mu -> pool.mu | browser.pool.mu -> browser.page.execMu | approvals.mu | auth.mu | relay.mu | plugins.mu | things.mu }"
 
 // LockRank encodes a mutex's position in the global lock hierarchy.
 // A goroutine holding a lock at rank R may only acquire locks with rank > R,
@@ -27,6 +27,7 @@ const (
 	RankPlugins         LockRank = 46 // plugins.mu (leaf branch)
 	RankStore           LockRank = 47 // store group-commit queue lock (never holds hot-path I/O)
 	RankOrchestration   LockRank = 48 // orchestration run.mu / token ledger.mu
+	RankThings          LockRank = 49 // things.mu (leaf branch: Places/Things/Roles manager)
 )
 
 // LockInfo describes a named lock and its parent rank in the global hierarchy.
@@ -52,6 +53,7 @@ var GlobalLocks = []LockInfo{
 	{Name: "plugins.mu", Rank: RankPlugins, Parent: RankWorktree},
 	{Name: "store.mu", Rank: RankStore, Parent: RankWorktree},
 	{Name: "orchestration.mu", Rank: RankOrchestration, Parent: RankWorktree},
+	{Name: "things.mu", Rank: RankThings, Parent: RankWorktree},
 }
 
 // CanAcquire reports whether acquiring next while holding held preserves

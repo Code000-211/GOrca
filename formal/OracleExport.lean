@@ -10,6 +10,7 @@ import OAuthPairing
 import RelayAckCursor
 import WindowOwnership
 import PluginSupervision
+import PlacesThingsRoles
 
 /-!
 # Executable Lean-4 Differential-Fuzzing Oracle Facade (`formal/OracleExport.lean`)
@@ -1666,6 +1667,253 @@ def pluginsStep (stateWire actionWire : String) : String :=
           match Orca.PluginSupervision.step s a with
           | .ok s' => okState (Plugins.encState s')
           | .error e => errResp (Plugins.encErr e)
+
+/-! ## 13. PlacesThingsRoles -/
+
+namespace Places
+open Orca.PlacesThingsRoles
+
+private def encRole : Role → String
+  | .none => "none"
+  | .viewer => "viewer"
+  | .participant => "participant"
+  | .editor => "editor"
+  | .admin => "admin"
+
+private def decRole : String → Option Role
+  | "none" => Option.some .none
+  | "viewer" => Option.some .viewer
+  | "participant" => Option.some .participant
+  | "editor" => Option.some .editor
+  | "admin" => Option.some .admin
+  | _ => Option.none
+
+private def encThingKind : ThingKind → String
+  | .instructions => "instructions"
+  | .skill => "skill"
+  | .mcpServer => "mcpServer"
+  | .sshHost => "sshHost"
+  | .providerAccount => "providerAccount"
+  | .secret => "secret"
+  | .sessionDefaults => "sessionDefaults"
+  | .document => "document"
+  | .pluginThing => "pluginThing"
+
+private def decThingKind : String → Option ThingKind
+  | "instructions" => Option.some .instructions
+  | "skill" => Option.some .skill
+  | "mcpServer" => Option.some .mcpServer
+  | "sshHost" => Option.some .sshHost
+  | "providerAccount" => Option.some .providerAccount
+  | "secret" => Option.some .secret
+  | "sessionDefaults" => Option.some .sessionDefaults
+  | "document" => Option.some .document
+  | "pluginThing" => Option.some .pluginThing
+  | _ => Option.none
+
+private def encPlaceKind : PlaceKind → String
+  | .global => "global"
+  | .project => "project"
+  | .worktree => "worktree"
+  | .session => "session"
+  | .custom => "custom"
+
+private def decPlaceKind : String → Option PlaceKind
+  | "global" => Option.some .global
+  | "project" => Option.some .project
+  | "worktree" => Option.some .worktree
+  | "session" => Option.some .session
+  | "custom" => Option.some .custom
+  | _ => Option.none
+
+private def decPrincipal (s : String) : Option Principal :=
+  match s.splitOn ":" with
+  | ["owner"] => Option.some .owner
+  | ["person", id] => id.toNat?.map .person
+  | ["sessionAgent", sid] => sid.toNat?.map .sessionAgent
+  | _ => Option.none
+
+private def encNatColonList (xs : List Nat) : String :=
+  if xs.isEmpty then "-" else String.intercalate ":" (xs.map toString)
+
+private def decNatColonList (s : String) : Option (List Nat) :=
+  if s == "-" then Option.some []
+  else (s.splitOn ":").mapM String.toNat?
+
+private def encPlace (p : Place) : String :=
+  String.intercalate ","
+    [ toString p.id
+    , encOptNat p.parentId
+    , encPlaceKind p.kind
+    , encBool p.isPrivate
+    ]
+
+private def decPlace (s : String) : Option Place := do
+  match s.splitOn "," with
+  | [idS, pidS, kS, privS] =>
+      let id ← idS.toNat?
+      let parentId ← decOptNat pidS
+      let kind ← decPlaceKind kS
+      let isPrivate ← decBool privS
+      pure { id := id, parentId := parentId, kind := kind, isPrivate := isPrivate }
+  | _ => Option.none
+
+private def encThing (t : Thing) : String :=
+  String.intercalate ","
+    [ toString t.id
+    , toString t.placeId
+    , encThingKind t.kind
+    , toString t.revision
+    , encNatColonList t.disabledInPlaces
+    ]
+
+private def decThing (s : String) : Option Thing := do
+  match s.splitOn "," with
+  | [idS, plS, kS, revS, disS] =>
+      let id ← idS.toNat?
+      let placeId ← plS.toNat?
+      let kind ← decThingKind kS
+      let revision ← revS.toNat?
+      let disabledInPlaces ← decNatColonList disS
+      pure { id := id, placeId := placeId, kind := kind, revision := revision, disabledInPlaces := disabledInPlaces }
+  | _ => Option.none
+
+private def encPlaceGrant (g : PlaceGrant) : String :=
+  String.intercalate "," [toString g.placeId, toString g.personId, encRole g.role]
+
+private def decPlaceGrant (s : String) : Option PlaceGrant := do
+  match s.splitOn "," with
+  | [plS, perS, rS] =>
+      let placeId ← plS.toNat?
+      let personId ← perS.toNat?
+      let role ← decRole rS
+      pure { placeId := placeId, personId := personId, role := role }
+  | _ => Option.none
+
+private def encThingGrant (g : ThingGrant) : String :=
+  String.intercalate "," [toString g.thingId, toString g.personId, encRole g.role]
+
+private def decThingGrant (s : String) : Option ThingGrant := do
+  match s.splitOn "," with
+  | [thS, perS, rS] =>
+      let thingId ← thS.toNat?
+      let personId ← perS.toNat?
+      let role ← decRole rS
+      pure { thingId := thingId, personId := personId, role := role }
+  | _ => Option.none
+
+private def encSemiList (enc : α → String) (xs : List α) : String :=
+  if xs.isEmpty then "-" else String.intercalate ";" (xs.map enc)
+
+private def decSemiList (dec : String → Option α) (s : String) : Option (List α) :=
+  if s == "-" then Option.some []
+  else (s.splitOn ";").mapM dec
+
+private def encErr : Err → String
+  | .accessDenied => "accessDenied"
+  | .placeNotFound => "placeNotFound"
+  | .parentNotFound => "parentNotFound"
+  | .thingNotFound => "thingNotFound"
+  | .duplicatePlaceId => "duplicatePlaceId"
+  | .duplicateThingId => "duplicateThingId"
+  | .rootImmutable => "rootImmutable"
+  | .cycleDetected => "cycleDetected"
+  | .invalidPlaceId => "invalidPlaceId"
+
+private def encState (s : State) : String :=
+  String.intercalate "|"
+    [ encSemiList encPlace s.places
+    , encSemiList encThing s.things
+    , encSemiList encPlaceGrant s.placeGrants
+    , encSemiList encThingGrant s.thingGrants
+    ]
+
+private def decState (w : String) : Option State := do
+  match w.splitOn "|" with
+  | [plS, thS, pgS, tgS] =>
+      let places ← decSemiList decPlace plS
+      let things ← decSemiList decThing thS
+      let placeGrants ← decSemiList decPlaceGrant pgS
+      let thingGrants ← decSemiList decThingGrant tgS
+      pure { places := places, things := things, placeGrants := placeGrants, thingGrants := thingGrants }
+  | _ => Option.none
+
+private def decAction (w : String) : Option Action := do
+  match w.splitOn "|" with
+  | ["createPlace", callerS, idS, parentS, kindS, privS] =>
+      let caller ← decPrincipal callerS
+      let id ← idS.toNat?
+      let parentId ← parentS.toNat?
+      let kind ← decPlaceKind kindS
+      let isPrivate ← decBool privS
+      pure (.createPlace caller id parentId kind isPrivate)
+  | ["movePlace", callerS, idS, newParentS] =>
+      let caller ← decPrincipal callerS
+      let id ← idS.toNat?
+      let newParentId ← newParentS.toNat?
+      pure (.movePlace caller id newParentId)
+  | ["setPlacePrivate", callerS, idS, privS] =>
+      let caller ← decPrincipal callerS
+      let id ← idS.toNat?
+      let isPrivate ← decBool privS
+      pure (.setPlacePrivate caller id isPrivate)
+  | ["createThing", callerS, idS, placeS, kindS] =>
+      let caller ← decPrincipal callerS
+      let id ← idS.toNat?
+      let placeId ← placeS.toNat?
+      let kind ← decThingKind kindS
+      pure (.createThing caller id placeId kind)
+  | ["updateThing", callerS, thingS, viewS] =>
+      let caller ← decPrincipal callerS
+      let thingId ← thingS.toNat?
+      let viewPlaceId ← viewS.toNat?
+      pure (.updateThing caller thingId viewPlaceId)
+  | ["moveThing", callerS, thingS, targetS] =>
+      let caller ← decPrincipal callerS
+      let thingId ← thingS.toNat?
+      let targetPlaceId ← targetS.toNat?
+      pure (.moveThing caller thingId targetPlaceId)
+  | ["deleteThing", callerS, thingS] =>
+      let caller ← decPrincipal callerS
+      let thingId ← thingS.toNat?
+      pure (.deleteThing caller thingId)
+  | ["setThingDisabledInPlace", callerS, thingS, placeS, disS] =>
+      let caller ← decPrincipal callerS
+      let thingId ← thingS.toNat?
+      let placeId ← placeS.toNat?
+      let disabled ← decBool disS
+      pure (.setThingDisabledInPlace caller thingId placeId disabled)
+  | ["grantPlaceRole", callerS, placeS, personS, roleS] =>
+      let caller ← decPrincipal callerS
+      let placeId ← placeS.toNat?
+      let personId ← personS.toNat?
+      let role ← decRole roleS
+      pure (.grantPlaceRole caller placeId personId role)
+  | ["grantThingRole", callerS, thingS, personS, roleS] =>
+      let caller ← decPrincipal callerS
+      let thingId ← thingS.toNat?
+      let personId ← personS.toNat?
+      let role ← decRole roleS
+      pure (.grantThingRole caller thingId personId role)
+  | _ => Option.none
+
+end Places
+
+@[export orca_lean_places_init]
+def placesInit (_ : UInt8) : String :=
+  Places.encState Orca.PlacesThingsRoles.init
+
+@[export orca_lean_places_step]
+def placesStep (stateWire actionWire : String) : String :=
+  match Places.decState stateWire with
+  | Option.none => badInput "placesState"
+  | Option.some s =>
+      match Places.decAction actionWire with
+      | Option.none => badInput "placesAction"
+      | Option.some a =>
+          match Orca.PlacesThingsRoles.step s a with
+          | .ok s' => okState (Places.encState s')
+          | .error e => errResp (Places.encErr e)
 
 /-! ## Version -/
 

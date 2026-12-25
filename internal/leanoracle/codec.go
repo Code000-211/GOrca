@@ -27,6 +27,7 @@ const (
 	modRelay
 	modWindow
 	modPlugins
+	modPlaces
 )
 
 // Uint64Ptr returns a pointer to v for optional Nat fields.

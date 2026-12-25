@@ -53,6 +53,7 @@ MODS=(
   RelayAckCursor
   WindowOwnership
   PluginSupervision
+  PlacesThingsRoles
 )
 
 echo "Using LEAN_BIN=$LEAN_BIN ($("$LEAN_BIN" --version))"

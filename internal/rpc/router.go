@@ -139,6 +139,7 @@ const (
 	AgentSessionDeleteCapability           = "agentSession.delete.v1"
 	AgentSessionAttachmentsCapability      = "agent-session.attachments.v1"
 	AgentSessionPhoneAttachmentsCapability = "agent-session.attachments.phone.v1"
+	PlacesThingsRolesCapability            = "places.things.roles.v1"
 
 	MethodCallInParts     = "rpc.callInParts"
 	MethodReadStagedReply = "rpc.readStagedReply"
@@ -255,6 +256,7 @@ var DefaultServerCapabilities = []string{
 	BrowserFindInPageCapability,
 	BrowserAudioMuteCapability,
 	BrowserPagePromptsCapability,
+	PlacesThingsRolesCapability,
 }
 
 // NegotiateCapabilities returns client capabilities supported by server (sorted/preserved order, deduplicated).

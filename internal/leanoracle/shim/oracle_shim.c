@@ -51,6 +51,9 @@ extern lean_object* orca_lean_window_step(lean_object*, lean_object*);
 extern lean_object* orca_lean_plugins_init(uint8_t);
 extern lean_object* orca_lean_plugins_step(lean_object*, lean_object*);
 
+extern lean_object* orca_lean_places_init(uint8_t);
+extern lean_object* orca_lean_places_step(lean_object*, lean_object*);
+
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static int g_init_rc = -1;
 
@@ -122,6 +125,7 @@ DEFINE_MOD_WRAPPERS(oauth)
 DEFINE_MOD_WRAPPERS(relay)
 DEFINE_MOD_WRAPPERS(window)
 DEFINE_MOD_WRAPPERS(plugins)
+DEFINE_MOD_WRAPPERS(places)
 
 uint8_t orca_oracle_persistence_is_sqlite_wal_reset_unsafe(
     uint64_t major, uint64_t minor, uint64_t patch) {

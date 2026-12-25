@@ -73,6 +73,10 @@ char* orca_oracle_window_step(const char* state, const char* action);
 char* orca_oracle_plugins_init(void);
 char* orca_oracle_plugins_step(const char* state, const char* action);
 
+/* 13. PlacesThingsRoles */
+char* orca_oracle_places_init(void);
+char* orca_oracle_places_step(const char* state, const char* action);
+
 #ifdef __cplusplus
 }
 #endif

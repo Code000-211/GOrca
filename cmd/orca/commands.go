@@ -182,6 +182,12 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runServe(cmdArgs, cfg, out)
 	case "call":
 		return runRawCall(cmdArgs, cfg, stdin, out)
+	case "places":
+		return runPlaces(cmdArgs, cfg, out)
+	case "things":
+		return runThings(cmdArgs, cfg, out)
+	case "roles":
+		return runRoles(cmdArgs, cfg, out)
 	}
 
 	group, ok := findGroup(cmd)
@@ -931,4 +937,7 @@ func printUsage(w io.Writer) {
 	for _, g := range Registry() {
 		fmt.Fprintf(w, "  %-22s %s\n", g.Name, g.Description)
 	}
+	fmt.Fprintf(w, "  %-22s %s\n", "places", "Browse and manage Places hierarchy (Global -> Projects -> Worktrees -> Sessions)")
+	fmt.Fprintf(w, "  %-22s %s\n", "things", "Manage Things, local overrides, and per-place disable switches")
+	fmt.Fprintf(w, "  %-22s %s\n", "roles", "Manage Roles and evaluate capability ticks / agent boundaries")
 }

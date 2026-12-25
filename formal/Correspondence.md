@@ -219,14 +219,29 @@ Upstream: `plugin-supervisor.ts`, `plugin-worker-slot-pool.ts`, `skill-pending-t
 
 Tests: `internal/ext/supervision/supervision_test.go` (6/6 public theorems + 4/4 witnesses), `internal/ext/supervision/fuzz_oracle_test.go` (`//go:build leanoracle`: `TestOracleInitAndWitnessesParity`, `FuzzPluginSupervisionOracle`).
 
+## 13. Places, Things & Roles (`formal/PlacesThingsRoles.lean`, ADR-0012)
+Package: **`internal/things/`** (`package things`)
+Design: `docs/adr/0012-places-things-roles.md` (Pi Roam Places / Things / Roles adopted for GORCA)
+
+| Lean Symbol (`Orca.PlacesThingsRoles`) | Actual Go File & Symbol | Seam / Atomicity Assumption |
+|---|---|---|
+| `Role` (`none\|viewer\|participant\|editor\|admin`), `Role.max`, `Role.min` | `internal/things/model.go`: `Role`, `Rank`, `RoleMax`, `RoleMin` | Total-order role lattice (`0..4`). |
+| `Tick` (`read\|use\|write\|hide\|admin`), `roleHasOwnTick`, `roleHasHereTick` | `internal/things/model.go`: `Tick`, `RoleHasOwnTick`, `RoleHasHereTick` | Callers check capability ticks, never raw role names. |
+| `ThingKind` (9 kinds), `ThingKind.inheritsDown`, `PlaceKind` (5 kinds) | `internal/things/model.go`: `ThingKind`, `InheritsDown`, `PlaceKind` | All config/resource kinds inherit down; `document` stays local to its Place. |
+| `Principal` (`owner\|person\|sessionAgent`), `effectivePlaceRole`, `effectiveThingRole`, `hasTick` | `internal/things/model.go`: `Principal`, `EffectivePlaceRole`, `EffectiveThingRole`, `HasTick` | Enforces Thing-Rung Cap (`≤ Participant` on inherited Things), Session-Agent ceiling (`Editor` in own session, max `Participant` above), and `isPrivate` boundary fences. |
+| `State`, `init`, `Action` (10 constructors), `step`, `invariant`, `isThingDisabledAt` | `internal/things/model.go`: `State`, `Init`, `Action`, `Step`, `Invariant`, `IsThingDisabledAt` | Exact 1:1 mirror verified against `leanoracle.StepPlaces`. |
+| Production Manager, Overrides, Inheritance Resolution & SQLite Persistence | `internal/things/manager.go`: `Manager` (`CreatePlace`, `MovePlace`, `UpdatePlace`, `CreateThing`, `UpdateThing`, `OverrideThingHere`, `SetThingDisabledInPlace`, `GrantPlaceRole`, `GrantThingRole`, `Resolve`, `PlaceTree`, `CheckAccess`) | Under leaf lock `things.mu` (`contracts.RankThings = 49`); all mutations validate via `Step` first, persist snapshots outside lock via `SnapshotStore`. |
+
+Tests: `internal/things/things_test.go` (11/11 theorems + 2/2 witnesses + Manager/Override/Disable/Persistence), `internal/things/fuzz_oracle_test.go` (`//go:build leanoracle`: `TestPlacesThingsRolesOracleWitnesses`, `FuzzPlacesThingsRolesOracle`).
+
 ---
 
-## 13. Globale Lock-Ordnung (Deadlock-Freiheit in `orcad`)
+## 14. Globale Lock-Ordnung (Deadlock-Freiheit in `orcad`)
 
 Locks dürfen in `orcad` strikt nur von links nach rechts erworben werden:
 
 ```text
-daemon.mu → own.mu → worktree.mu → { pty.mu | gitcache.mu → pool.mu | browser.pool.mu → browser.page.execMu | approvals.mu | auth.mu | relay.mu | plugins.mu }
+daemon.mu → own.mu → worktree.mu → { pty.mu | gitcache.mu → pool.mu | browser.pool.mu → browser.page.execMu | approvals.mu | auth.mu | relay.mu | plugins.mu | things.mu }
 ```
 
 - Kein Leaf-Subsystem ruft synchron rückwärts in `worktree.mu`, `own.mu` oder `daemon.mu` zurück (Events laufen über non-blocking Channels / `internal/app/daemon.EventBus`).
@@ -235,11 +250,11 @@ daemon.mu → own.mu → worktree.mu → { pty.mu | gitcache.mu → pool.mu | br
 
 ---
 
-## 14. Differential-Fuzzing via `//go:build leanoracle` (ADR-0010)
+## 15. Differential-Fuzzing via `//go:build leanoracle` (ADR-0010)
 
-Alle 12 oben aufgeführten Lean-4-Module werden zusätzlich über eine test-only Export-Schicht (`formal/OracleExport.lean` → `internal/leanoracle/` unter `//go:build leanoracle`) als ausführbares C-Orakel in `go test -tags leanoracle -fuzz=...` gegen die reine Go-Implementierung gefuzzt. Das Produktionsbinary (`cmd/orcad` mit `CGO_ENABLED=0`) bleibt vollständig cgo- und Lean-Runtime-frei.
+Alle 13 oben aufgeführten Lean-4-Module werden zusätzlich über eine test-only Export-Schicht (`formal/OracleExport.lean` → `internal/leanoracle/` unter `//go:build leanoracle`) als ausführbares C-Orakel in `go test -tags leanoracle -fuzz=...` gegen die reine Go-Implementierung gefuzzt. Das Produktionsbinary (`cmd/orcad` mit `CGO_ENABLED=0`) bleibt vollständig cgo- und Lean-Runtime-frei.
 
-## 15. Explizit `formal: tdd-only` (ohne Lean-Proof)
+## 16. Explizit `formal: tdd-only` (ohne Lean-Proof)
 
 - **Vollständiger `window.api`- & `OrcaRuntimeRpcServer`-Contract:** Code-generierte Go/TS-Typen & automatische Contract-/Golden-Tests für alle **1.557 `window.api`-Member**, **1.367 RPC-Methoden** (in **79 Namespaces**, verteilt über `internal/app/daemon/facades.go` auf 8 Live-Facade-Dateien unten, plus `Router`'s eingebautem `status.get`-Handler) und **336 Push-Events** (inkl. der **649** aufgelösten Mobile-Allowlist-Routen in `contracts.MobileRPCMethodRoutes`, ursprünglich auf 270 vor Auflösung transitiver Imports geschätzt).
 

@@ -110,6 +110,8 @@ func callInit(mod OracleModule) (string, error) {
 			ptr = C.orca_oracle_window_init()
 		case modPlugins:
 			ptr = C.orca_oracle_plugins_init()
+		case modPlaces:
+			ptr = C.orca_oracle_places_init()
 		default:
 			callErr = fmt.Errorf("leanoracle: unknown module %d", mod)
 			return
@@ -156,6 +158,8 @@ func callStep(mod OracleModule, stateWire, actionWire string) (string, error) {
 			ptr = C.orca_oracle_window_step(cs, ca)
 		case modPlugins:
 			ptr = C.orca_oracle_plugins_step(cs, ca)
+		case modPlaces:
+			ptr = C.orca_oracle_places_step(cs, ca)
 		default:
 			callErr = fmt.Errorf("leanoracle: unknown module %d", mod)
 			return

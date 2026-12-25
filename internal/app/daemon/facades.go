@@ -32,4 +32,5 @@ func (d *Daemon) registerFacades() {
 	d.registerIntegrationsDomainFacades(r)    // 222 methods (10 namespaces)
 	d.registerBotsAutoDomainFacades(r)        // 208 methods (4 namespaces)
 	d.registerRemoteExtDomainFacades(r)       // 133 methods (16 namespaces)
+	d.registerPlacesThingsRolesFacades(r)     // ADR-0012: places.*, things.*, roles.*
 }
