@@ -3908,11 +3908,21 @@ func (f *integrationsFacade) registerGoogle(r *rpc.Router) {
 		f.mu.Lock()
 		si := f.googleSignIn
 		f.mu.Unlock()
+		accounts := make([]any, 0, len(cfg.Accounts))
+		for _, a := range cfg.Accounts {
+			accounts = append(accounts, a)
+		}
+		var defaultAcct any
+		if strings.TrimSpace(cfg.DefaultAccount) != "" {
+			defaultAcct = cfg.DefaultAccount
+		}
 		return map[string]any{
+			"client":         nil,
 			"connected":      cfg.Connected && tok != "",
 			"hasToken":       tok != "",
-			"defaultAccount": cfg.DefaultAccount,
-			"accounts":       cfg.Accounts,
+			"defaultAccount": defaultAcct,
+			"accounts":       accounts,
+			"bots":           []any{},
 			"botConnected":   cfg.BotConnected,
 			"signIn":         si,
 			"updatedAt":      cfg.UpdatedAt,
@@ -4547,7 +4557,7 @@ func (f *integrationsFacade) registerWebhooks(r *rpc.Router) {
 			items = append(items, entry)
 		}
 		f.mu.Unlock()
-		return map[string]any{"webhooks": items}, nil
+		return map[string]any{"webhooks": items, "hooks": items}, nil
 	})
 
 	r.Register("webhooks.card", func(ctx context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {

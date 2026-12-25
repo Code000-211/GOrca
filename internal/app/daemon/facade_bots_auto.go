@@ -4735,7 +4735,29 @@ func (d *Daemon) registerBotsToolsAndSkillMethods(r *rpc.Router, st *botsAutoSta
 		if d.mcpHost != nil {
 			hostServers = d.mcpHost.Servers()
 		}
-		return map[string]any{"tools": out, "hostMcpServers": mcpCopy, "mcpServers": hostServers}, nil
+		botAgent := "claude"
+		if p.BotID != "" && d.botEngine != nil {
+			if b, err := d.botEngine.Get(p.BotID); err == nil && strings.TrimSpace(b.Agent) != "" {
+				botAgent = b.Agent
+			}
+		}
+		own := make([]map[string]any, 0, len(out))
+		for _, t := range out {
+			own = append(own, map[string]any{
+				"id":     t.ID,
+				"name":   botsAutoFirstNonEmpty(t.Name, t.ID),
+				"detail": t.Kind,
+				"remote": t.Kind == "remote" || t.Kind == "http" || t.Kind == "sse",
+			})
+		}
+		return map[string]any{
+			"agent":          botAgent,
+			"own":            own,
+			"inherited":      []any{},
+			"tools":          out,
+			"hostMcpServers": mcpCopy,
+			"mcpServers":     hostServers,
+		}, nil
 	})
 	r.Register("bots.tools.add", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -4863,10 +4885,13 @@ func (d *Daemon) registerBotsToolsAndSkillMethods(r *rpc.Router, st *botsAutoSta
 		st.mu.Lock()
 		probs := append([]map[string]any(nil), st.toolProblems[key]...)
 		st.mu.Unlock()
-		if probs == nil {
-			probs = []map[string]any{}
+		probMap := make(map[string]any, len(probs))
+		for _, pr := range probs {
+			if name, _ := pr["name"].(string); name != "" {
+				probMap[name] = pr
+			}
 		}
-		return map[string]any{"problems": probs}, nil
+		return map[string]any{"problems": probMap}, nil
 	})
 	r.Register("bots.tools.cancelProblems", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
@@ -5784,7 +5809,14 @@ func (d *Daemon) registerBotsIntegrationConnectorMethods(r *rpc.Router, st *bots
 	r.Register("bots.composio.status", func(_ context.Context, _ rpc.CallContext, _ json.RawMessage) (any, error) {
 		st.mu.Lock()
 		defer st.mu.Unlock()
+		keyState := "none"
+		if st.composioState.HasKey {
+			keyState = "ok"
+		}
 		return map[string]any{
+			"key":             keyState,
+			"limit":           nil,
+			"added":           len(st.composioState.Connections) > 0 || len(st.composioState.Apps) > 0,
 			"status":          st.composioState.Status,
 			"hasKey":          st.composioState.HasKey,
 			"keyDeclined":     st.composioState.KeyDeclined,
@@ -5938,7 +5970,7 @@ func (d *Daemon) registerBotsIntegrationConnectorMethods(r *rpc.Router, st *bots
 			out = append(out, botsAutoCloneMapAny(c))
 		}
 		st.mu.Unlock()
-		return map[string]any{"connections": out}, nil
+		return map[string]any{"connections": out, "pending": []any{}}, nil
 	})
 	r.Register("bots.composio.disconnect", func(_ context.Context, _ rpc.CallContext, params json.RawMessage) (any, error) {
 		var p struct {
